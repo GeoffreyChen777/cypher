@@ -64,11 +64,27 @@ impl Bots {
         Ok(())
     }
 
-    fn write_result_body(&self, work: &BotWork, result: &PlanResult) -> Result<(), EngineError> {
+    /// Write `planBodies[work.id].result` into `work.chat_id`'s doc unless an
+    /// intact `PlanResult` with the exact same `text` is already stored there.
+    /// Returns the stored rev (reusing the existing rev on a hit without
+    /// appending a duplicate Loro op or flushing sync).
+    fn write_result_body(
+        &self,
+        work: &BotWork,
+        result: &PlanResult,
+    ) -> Result<String, EngineError> {
         let handle = self.inner.doc_host.open(&work.chat_id)?;
+        if let Some(existing) = handle
+            .doc()
+            .plan_body(&work.id)
+            .and_then(|bodies| bodies.result)
+            .filter(|existing| existing.matches_text(&result.text))
+        {
+            return Ok(existing.rev);
+        }
         handle.doc().put_plan_result(&work.id, result)?;
         self.inner.doc_host.flush_chat_sync(&work.chat_id);
-        Ok(())
+        Ok(result.rev.clone())
     }
 
     /// `work`'s bodies as the host trusts them (intact parts only); `None`
@@ -107,7 +123,8 @@ impl Bots {
             .cut_result(text, now_ms)
             .map_err(|over| EngineError::Other(format!("The result is too long: {over}.")))?;
         if let Some(body) = &body {
-            self.write_result_body(&row, body)?;
+            let rev = self.write_result_body(&row, body)?;
+            row.result_rev = Some(rev);
         }
         Ok((row.result, row.result_rev))
     }
@@ -262,5 +279,127 @@ mod tests {
         let found = orphans(&bodies, |id| id == "kept-row", now);
         // The newest part's age counts: a result written just now keeps it.
         assert_eq!(found, ["old", "torn"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn write_result_body_is_idempotent_across_retries_with_fresh_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = std::sync::Arc::new(crate::HarnessRegistry::new());
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry, p::HarnessId::Mock, None).unwrap();
+        let chat_id = "topic-idem";
+        core.workspace
+            .create_chat(chat_id, None, Some(core.device_id.as_str()), None, None)
+            .unwrap();
+        let handle = core.doc_host.open(chat_id).unwrap();
+
+        let row = BotWork {
+            steered: Vec::new(),
+            id: "w-idem".into(),
+            bot_id: "b-1".into(),
+            kind: p::WorkKind::Delegate,
+            context_entry_id: None,
+            worktree: Some(true),
+            title: "更新示例文档".into(),
+            instruction: "请完成重构".into(),
+            summary: None,
+            steps: vec![p::WorkStep {
+                id: "1".into(),
+                title: "执行".into(),
+                project: None,
+                detail: Some("官".repeat(2_000)),
+                state: p::StepState::Done,
+                sessions: vec![],
+                note: None,
+                started_at: Some(1),
+                ended_at: Some(2),
+                session_choice: Default::default(),
+            }],
+            state: p::WorkState::Done,
+            chat_id: chat_id.into(),
+            tool_call_id: None,
+            thread_chat_id: None,
+            created_at: 1,
+            started_at: Some(1),
+            ended_at: Some(2),
+            result: None,
+            decision: None,
+            stop_requested_at: None,
+            notify: true,
+            time_limit_minutes: None,
+            time_added_minutes: None,
+            warned_at: None,
+            coordinator_choice: Default::default(),
+            body_rev: None,
+            result_rev: None,
+            level: None,
+            proposed_level: None,
+            level_quote: None,
+            applied_level: None,
+            last_seen_at: None,
+        };
+
+        let full_text = "完".repeat(2_500);
+        let (preview_1, rev_1) = core
+            .bots
+            .result_fields(row.clone(), &full_text, 1_000)
+            .expect("first result body write");
+        let rev_1 = rev_1.expect("long CJK result writes PlanResult body");
+        assert!(preview_1.as_deref().unwrap().ends_with('…'));
+        let vv_1 = handle.doc().doc().oplog_vv();
+
+        // Retry 5s later with a fresh timestamp and identical text: reuses
+        // existing rev and appends ZERO new Loro ops to the chat doc.
+        let (preview_2, rev_2) = core
+            .bots
+            .result_fields(row.clone(), &full_text, 6_000)
+            .expect("idempotent retry");
+        assert_eq!(rev_2.as_deref(), Some(rev_1.as_str()));
+        assert_eq!(preview_2, preview_1);
+        assert_eq!(
+            handle.doc().doc().oplog_vv(),
+            vv_1,
+            "duplicate retry must not append another Loro op"
+        );
+        let stored = handle.doc().plan_body(&row.id).unwrap().result.unwrap();
+        assert_eq!(stored.at, 1_000);
+        assert_eq!(stored.rev, rev_1);
+
+        // Changed text writes a new PlanResult with a fresh rev.
+        let updated_text = "新".repeat(2_500);
+        let (_, rev_3) = core
+            .bots
+            .result_fields(row.clone(), &updated_text, 11_000)
+            .expect("updated result body write");
+        let rev_3 = rev_3.expect("updated rev");
+        assert_ne!(rev_3, rev_1);
+        assert_ne!(handle.doc().doc().oplog_vv(), vv_1);
+        let stored = handle.doc().plan_body(&row.id).unwrap().result.unwrap();
+        assert_eq!(stored.text, updated_text);
+        assert_eq!(stored.rev, rev_3);
+
+        // A tampered (non-intact) stored result with matching text is repaired.
+        let mut tampered = stored.clone();
+        tampered.rev = "0000000000000000".into();
+        handle.doc().put_plan_result(&row.id, &tampered).unwrap();
+        let vv_tampered = handle.doc().doc().oplog_vv();
+        let (_, rev_4) = core
+            .bots
+            .result_fields(row.clone(), &updated_text, 16_000)
+            .expect("repair tampered body");
+        let rev_4 = rev_4.expect("repaired rev");
+        assert_ne!(rev_4, "0000000000000000");
+        assert_ne!(handle.doc().doc().oplog_vv(), vv_tampered);
+        assert!(
+            handle
+                .doc()
+                .plan_body(&row.id)
+                .unwrap()
+                .result
+                .unwrap()
+                .is_intact()
+        );
+
+        core.shutdown().await;
     }
 }

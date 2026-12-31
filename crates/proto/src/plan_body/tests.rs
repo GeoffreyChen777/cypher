@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    DETAIL_MAX, INSTRUCTION_MAX, PLAN_DETAILS_MAX, RESULT_MAX, StepState, WORK_ROW_MAX, WorkState,
+    DETAIL_MAX, INSTRUCTION_MAX, PLAN_DETAILS_MAX, PLAN_RESULT_HEADROOM, RESULT_MAX, StepState,
+    WORK_ROW_MAX, WorkState,
 };
 
 fn step(id: &str, detail: Option<&str>) -> WorkStep {
@@ -56,7 +57,7 @@ fn work(instruction: &str, steps: Vec<WorkStep>) -> BotWork {
 }
 
 fn row_units(work: &BotWork) -> usize {
-    serde_json::to_string(work).unwrap().encode_utf16().count()
+    work.sealed_row_units()
 }
 
 fn details(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -220,7 +221,7 @@ fn the_instruction_is_cut_at_its_body_cap() {
 #[test]
 fn a_plan_that_fits_gets_no_body() {
     let mut row = work(
-        &"指".repeat(INSTRUCTION_MAX),
+        &"i".repeat(INSTRUCTION_MAX),
         vec![
             step("1", Some(&"d".repeat(PLAN_DETAILS_MAX - 1))),
             step("2", Some("x")),
@@ -231,6 +232,115 @@ fn a_plan_that_fits_gets_no_body() {
     assert_eq!(row.cut_plan(1), Ok(None));
     assert_eq!(row, full, "nothing cut, nothing changed");
     assert_eq!(row.body_rev, None);
+    assert!(row.sealed_row_units() <= WORK_ROW_MAX - PLAN_RESULT_HEADROOM);
+}
+
+#[test]
+fn cut_plan_reserves_sealed_headroom_so_completion_preserves_unbacked_detail() {
+    // A CJK plan that stays within the sealed plan budget gets no PlanBody,
+    // yet still settles with lifecycle fields + a long CJK result without
+    // truncating its unbacked detail.
+    let detail = "设".repeat(2_200);
+    let mut row = work("请更新示例文档并验证", vec![step("1", Some(&detail))]);
+    assert_eq!(row.cut_plan(1), Ok(None));
+    assert_eq!(row.body_rev, None);
+    assert!(row.sealed_row_units() <= WORK_ROW_MAX - PLAN_RESULT_HEADROOM);
+
+    row.state = WorkState::Done;
+    row.started_at = Some(10);
+    row.ended_at = Some(20);
+    row.notify = true;
+    row.steps[0].state = StepState::Done;
+    row.steps[0].sessions.push("0".repeat(36));
+    row.steps[0].started_at = Some(10);
+    row.steps[0].ended_at = Some(20);
+    let full_result = "完".repeat(2_500);
+    let result = row
+        .cut_result(&full_result, 20)
+        .unwrap()
+        .expect("result cut");
+    assert_eq!(result.text, full_result);
+    assert_eq!(row.result_rev.as_deref(), Some(result.rev.as_str()));
+    assert!(row.sealed_row_units() <= WORK_ROW_MAX);
+    // The unbacked detail stays completely intact and the result still keeps a
+    // meaningful preview (far more than 1 char).
+    assert_eq!(row.steps[0].detail.as_deref(), Some(detail.as_str()));
+    assert!(
+        row.result.as_deref().unwrap().chars().count() > 100,
+        "result preview kept room: {:?}",
+        row.result.as_deref().map(|s| s.chars().count())
+    );
+}
+
+#[test]
+fn cjk_plan_under_char_caps_but_over_sealed_plan_budget_gets_a_body() {
+    // 3,200 CJK chars is <= PLAN_DETAILS_MAX (4,000), but seals to >12,800
+    // units: `cut_plan` backs it in PlanBody and leaves completion headroom.
+    let detail = "设".repeat(3_200);
+    let mut row = work("请完成首页重构🚀", vec![step("1", Some(&detail))]);
+    let body = row
+        .cut_plan(10)
+        .unwrap()
+        .expect("sealed plan budget cuts CJK detail into PlanBody");
+    assert_eq!(body.details["1"], detail);
+    assert_eq!(row.body_rev.as_deref(), Some(body.rev.as_str()));
+    assert!(row.sealed_row_units() <= WORK_ROW_MAX - PLAN_RESULT_HEADROOM);
+
+    let full_result = format!("已完成全部改动🚀\n\"verified\" {}", "果".repeat(2_000));
+    let res = row
+        .cut_result(&full_result, 20)
+        .unwrap()
+        .expect("cut result");
+    assert_eq!(res.text, full_result);
+    assert!(row.sealed_row_units() <= WORK_ROW_MAX);
+    let bodies = WorkBodies {
+        plan: Some(body),
+        result: Some(res),
+    };
+    let text = PlanText::of(&row, Some(&bodies));
+    assert_eq!(text.detail(0), Some(detail.as_str()));
+    assert_eq!(text.result.as_deref(), Some(full_result.as_str()));
+}
+
+#[test]
+fn legacy_stuck_rows_with_4000_cjk_detail_settle_cleanly_with_or_without_body_rev() {
+    for body_rev in [None, Some("0123456789abcdef".to_string())] {
+        let mut row = work(
+            &"指".repeat(500),
+            vec![step("1", Some(&"设".repeat(PLAN_DETAILS_MAX)))],
+        );
+        row.body_rev = body_rev.clone();
+        row.state = WorkState::Done;
+        row.started_at = Some(1);
+        row.ended_at = Some(2);
+        row.notify = true;
+        let full_result = "结".repeat(RESULT_MAX);
+        let result = row
+            .cut_result(&full_result, 2)
+            .unwrap()
+            .expect("result cut into PlanResult");
+        assert_eq!(result.text, full_result);
+        assert_eq!(row.result_rev.as_deref(), Some(result.rev.as_str()));
+        assert!(
+            row.sealed_row_units() <= WORK_ROW_MAX,
+            "body_rev={body_rev:?}: {}",
+            row.sealed_row_units()
+        );
+        // Subsequent clamp (as `edit_work` runs) keeps it valid and stable.
+        let before = row.clone();
+        row.clamp();
+        assert_eq!(row, before);
+    }
+}
+
+#[test]
+fn plan_result_matches_text_requires_intact_exact_match() {
+    let result = PlanResult::new("全部完成".into(), 42);
+    assert!(result.matches_text("全部完成"));
+    assert!(!result.matches_text("部分完成"));
+    let mut tampered = result.clone();
+    tampered.rev = "0000000000000000".into();
+    assert!(!tampered.matches_text("全部完成"));
 }
 
 #[test]

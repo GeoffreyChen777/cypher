@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::bot_records::clip;
+use crate::bot_records::{PLAN_RESULT_HEADROOM, WORK_ROW_MAX, clip};
 use crate::{BotWork, WorkStep};
 
 /// The steps' details together, in characters, in one plan's body. No step
@@ -251,6 +251,13 @@ impl PlanResult {
     pub fn matches(&self, rev: Option<&str>) -> bool {
         rev.is_some_and(|rev| !rev.is_empty() && rev == self.rev)
     }
+
+    /// Whether this result body is intact and holds the exact `text`, so a
+    /// retry can reuse its stored [`Self::rev`] without appending a duplicate
+    /// body op.
+    pub fn matches_text(&self, text: &str) -> bool {
+        self.is_intact() && self.text == text
+    }
 }
 
 /// `planBodies[workId]`: what one work item keeps in the chat doc. Either
@@ -331,7 +338,15 @@ impl BotWork {
         }
         let instruction = self.instruction.clone();
         let full_steps: Vec<WorkStep> = self.steps.clone();
-        self.clamp();
+        // Reserve sealed headroom when creating a work row without a result so
+        // completion fields (`endedAt`, `resultRev`, and a readable result
+        // preview) fit later without truncating an unbacked detail.
+        let plan_budget = if self.result.is_none() {
+            WORK_ROW_MAX.saturating_sub(PLAN_RESULT_HEADROOM)
+        } else {
+            WORK_ROW_MAX
+        };
+        self.clamp_to(plan_budget);
         let cut = self.instruction != instruction
             || self.steps.len() != full_steps.len()
             || self
@@ -349,7 +364,7 @@ impl BotWork {
         let body = PlanBody::new(instruction, details, at_ms);
         self.body_rev = Some(body.rev.clone());
         // The rev takes a little room of its own.
-        self.clamp();
+        self.clamp_to(plan_budget);
         Ok(Some(body))
     }
 

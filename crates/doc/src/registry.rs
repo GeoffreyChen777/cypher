@@ -661,6 +661,287 @@ impl RegistryDoc {
         }]);
     }
 
+    fn probe_op_units(
+        &self,
+        kind: &str,
+        id: &str,
+        op: OpKind,
+        set: &BTreeMap<String, Value>,
+    ) -> usize {
+        let probe = RowOp {
+            kind: kind.to_string(),
+            id: id.to_string(),
+            op,
+            set: Some(set.clone()),
+            // Fixed-width HLC for this device: `{13}-{6}-{device_id}`.
+            hlc: format!("0000000000000-000000-{}", self.device_id),
+            clocks: None,
+        };
+        op_units(&probe)
+    }
+
+    fn fits_record_and_edge(
+        &self,
+        kind: &str,
+        id: &str,
+        op: OpKind,
+        set: &BTreeMap<String, Value>,
+    ) -> bool {
+        check_record(kind, id, set).is_ok()
+            && self.probe_op_units(kind, id, op, set) <= EDGE_OP_MAX_UNITS
+    }
+
+    /// Pack an already-sealed field map into one or more per-op chunks that
+    /// each stay under [`RECORD_MAX_BYTES`] (or, for a single atomic field
+    /// group, under [`EDGE_OP_MAX_UNITS`]).
+    fn pack_sealed_chunks(
+        &self,
+        kind: &str,
+        id: &str,
+        op: OpKind,
+        set: BTreeMap<String, Value>,
+    ) -> PackedSealedChunks {
+        if set.is_empty() {
+            return PackedSealedChunks::default();
+        }
+        if self.fits_record_and_edge(kind, id, op, &set) {
+            return PackedSealedChunks {
+                chunks: vec![set],
+                skipped: Vec::new(),
+            };
+        }
+        let groups = partition_sealed_groups(kind, set);
+        let mut chunks: Vec<BTreeMap<String, Value>> = Vec::new();
+        let mut skipped: Vec<(Vec<String>, usize)> = Vec::new();
+        let mut current: BTreeMap<String, Value> = BTreeMap::new();
+        for group in groups {
+            let chunk_op = if chunks.is_empty() && current.is_empty() {
+                op
+            } else if op == OpKind::Upsert {
+                OpKind::Update
+            } else {
+                op
+            };
+            let single_units = self.probe_op_units(kind, id, chunk_op, &group);
+            if single_units > EDGE_OP_MAX_UNITS {
+                skipped.push((group.keys().cloned().collect(), single_units));
+                continue;
+            }
+            if !current.is_empty() {
+                let mut candidate = current.clone();
+                candidate.extend(group.iter().map(|(k, v)| (k.clone(), v.clone())));
+                let merge_op = if chunks.is_empty() {
+                    op
+                } else if op == OpKind::Upsert {
+                    OpKind::Update
+                } else {
+                    op
+                };
+                if self.fits_record_and_edge(kind, id, merge_op, &candidate) {
+                    current = candidate;
+                    continue;
+                }
+                chunks.push(std::mem::take(&mut current));
+            }
+            current = group;
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+        PackedSealedChunks { chunks, skipped }
+    }
+
+    fn enqueue_chunks(
+        &mut self,
+        kind: &str,
+        id: &str,
+        op: OpKind,
+        chunks: Vec<BTreeMap<String, Value>>,
+    ) -> bool {
+        if chunks.is_empty() {
+            return false;
+        }
+        let mut ops = Vec::with_capacity(chunks.len());
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let chunk_op = if index == 0 || op != OpKind::Upsert {
+                op
+            } else {
+                OpKind::Update
+            };
+            let hlc = self.next_hlc();
+            ops.push(RowOp {
+                kind: kind.to_string(),
+                id: id.to_string(),
+                op: chunk_op,
+                set: Some(chunk),
+                hlc,
+                clocks: None,
+            });
+        }
+        self.enqueue_ops(ops);
+        true
+    }
+
+    /// Write an already-sealed set, splitting per-field ops when the combined
+    /// write exceeds [`RECORD_MAX_BYTES`] / [`EDGE_OP_MAX_UNITS`] and skipping
+    /// any single field that exceeds [`EDGE_OP_MAX_UNITS`] on its own rather
+    /// than enqueueing an unpushable batch. Returns `true` when at least one
+    /// op was enqueued.
+    fn write_sealed_ops(
+        &mut self,
+        kind: &str,
+        id: &str,
+        op: OpKind,
+        set: BTreeMap<String, Value>,
+    ) -> bool {
+        let packed = self.pack_sealed_chunks(kind, id, op, set);
+        for (fields, units) in packed.skipped {
+            tracing::warn!(
+                kind,
+                row = id,
+                ?fields,
+                units,
+                cap = EDGE_OP_MAX_UNITS,
+                "e2e: skipped sealing a field over the Edge per-op cap to avoid wedging sync"
+            );
+        }
+        self.enqueue_chunks(kind, id, op, packed.chunks)
+    }
+
+    /// Like [`Self::write_sealed_ops`], but fails with [`DocError::Schema`]
+    /// before enqueueing anything if any single atomic field group exceeds
+    /// [`EDGE_OP_MAX_UNITS`].
+    fn write_checked_split(
+        &mut self,
+        kind: &str,
+        id: &str,
+        op: OpKind,
+        set: BTreeMap<String, Value>,
+    ) -> Result<(), DocError> {
+        let packed = self.pack_sealed_chunks(kind, id, op, set);
+        if let Some((fields, units)) = packed.skipped.into_iter().next() {
+            return Err(DocError::Schema(format!(
+                "{kind} row {id} field(s) {fields:?} is {units} characters after sealing; the \
+                 registry op cap is {EDGE_OP_MAX_UNITS}"
+            )));
+        }
+        self.enqueue_chunks(kind, id, op, packed.chunks);
+        Ok(())
+    }
+
+    fn has_oversized_sealed_group(
+        &self,
+        kind: &str,
+        id: &str,
+        op: OpKind,
+        sealed: &BTreeMap<String, Value>,
+    ) -> bool {
+        if self.fits_record_and_edge(kind, id, op, sealed) {
+            return false;
+        }
+        partition_sealed_groups(kind, sealed.clone())
+            .into_iter()
+            .any(|group| !self.fits_record_and_edge(kind, id, op, &group))
+    }
+
+    /// Fit oversized fields of `kind` (`sessions`, `botWork`, `botExchanges`)
+    /// before sealing when a single field group exceeds [`RECORD_MAX_BYTES`],
+    /// so `reseal_row` and `write_held` can seal legacy rows cleanly instead
+    /// of skipping them or enqueueing an unpushable batch.
+    fn fit_oversized_fields(
+        &self,
+        kind: &str,
+        id: &str,
+        base_plain: &BTreeMap<String, Value>,
+        key_row: Option<&sealing::KeyRow>,
+        set: &mut BTreeMap<String, Value>,
+    ) -> bool {
+        if kind == KIND_SESSIONS {
+            let Some(mut runs) = set
+                .get("subagents")
+                .and_then(|v| serde_json::from_value::<Vec<SubagentRun>>(v.clone()).ok())
+            else {
+                return false;
+            };
+            let mut changed = false;
+            for _ in 0..4 {
+                let single = BTreeMap::from([("subagents".to_string(), json!(&runs))]);
+                let sealed_single =
+                    sealing::seal_set(kind, id, single, key_row, self.sealer.as_ref()).set;
+                if self.fits_record_and_edge(kind, id, OpKind::Update, &sealed_single) {
+                    break;
+                }
+                let Ok(units) = json_units(&sealed_single) else {
+                    break;
+                };
+                let Ok(list) = json_units(&runs) else {
+                    break;
+                };
+                let over = (units + kind.len() + id.len()).saturating_sub(RECORD_MAX_BYTES);
+                // Shrink plain list by at least the UTF-8/base64 sealed excess.
+                let room = list.saturating_sub(over.max(1));
+                let fitted = fit_subagents(&runs, room);
+                if fitted == runs {
+                    break;
+                }
+                runs = fitted;
+                changed = true;
+            }
+            if changed && let Ok(value) = serde_json::to_value(&runs) {
+                set.insert("subagents".into(), value);
+            }
+            return changed;
+        }
+        if kind == cypher_proto::KIND_BOT_WORK {
+            let mut merged = base_plain.clone();
+            merged.extend(set.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let Ok(mut work) = serde_json::from_value::<cypher_proto::BotWork>(Value::Object(
+                merged.into_iter().collect(),
+            )) else {
+                return false;
+            };
+            work.clamp();
+            let Ok(Value::Object(clamped)) = serde_json::to_value(&work) else {
+                return false;
+            };
+            let mut changed = false;
+            for (k, v) in set.iter_mut() {
+                let next = clamped.get(k).cloned().unwrap_or(Value::Null);
+                if *v != next {
+                    *v = next;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        if kind == cypher_proto::KIND_BOT_EXCHANGES {
+            let mut merged = base_plain.clone();
+            merged.extend(set.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let Ok(mut exchange) = serde_json::from_value::<cypher_proto::BotExchange>(
+                Value::Object(merged.into_iter().collect()),
+            ) else {
+                return false;
+            };
+            exchange.clamp();
+            let Ok(Value::Object(clamped)) = serde_json::to_value(&exchange) else {
+                return false;
+            };
+            let mut changed = false;
+            for (k, v) in set.iter_mut() {
+                if cypher_proto::BotExchange::OWNER_FIELDS.contains(&k.as_str()) {
+                    continue;
+                }
+                let next = clamped.get(k).cloned().unwrap_or(Value::Null);
+                if *v != next {
+                    *v = next;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        false
+    }
+
     fn delete_row_ops(&mut self, keys: &[(&str, &str)]) {
         let hlc = self.next_hlc();
         let ops = keys
@@ -866,6 +1147,7 @@ impl RegistryDoc {
             if !sealing::can_write(key_row.as_ref(), self.sealer.as_ref()) {
                 continue;
             }
+            let mut set = set;
             let mut sealed = sealing::seal_set(
                 kind,
                 id,
@@ -876,25 +1158,26 @@ impl RegistryDoc {
             if !sealed.held.is_empty() {
                 continue;
             }
-            // A session's subagent list is fitted to the record cap as its
-            // full writes are (`write_session`).
-            if kind == KIND_SESSIONS
-                && let Some(runs) = set
-                    .get("subagents")
-                    .and_then(|runs| serde_json::from_value::<Vec<SubagentRun>>(runs.clone()).ok())
-                && let (Ok(units), Ok(list)) = (json_units(&sealed.set), json_units(&runs))
-                && units > RECORD_MAX_BYTES
-            {
-                let fitted = fit_subagents(&runs, RECORD_MAX_BYTES.saturating_sub(units - list));
-                let mut set = set;
-                if let Ok(fitted) = serde_json::to_value(fitted) {
-                    set.insert("subagents".into(), fitted);
+            if self.has_oversized_sealed_group(kind, id, OpKind::Update, &sealed.set) {
+                let base_plain = sealing::open_row(
+                    kind,
+                    id,
+                    &raw.fields,
+                    &raw.clocks,
+                    key_row.as_ref(),
+                    self.sealer.as_ref(),
+                )
+                .map(|opened| opened.fields)
+                .unwrap_or_else(|| raw.fields.clone());
+                if self.fit_oversized_fields(kind, id, &base_plain, key_row.as_ref(), &mut set) {
+                    sealed =
+                        sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref());
                 }
-                sealed = sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref());
             }
             self.held.remove(&row);
-            self.write_raw(kind, id, OpKind::Update, sealed.set);
-            written += 1;
+            if self.write_sealed_ops(kind, id, OpKind::Update, sealed.set) {
+                written += 1;
+            }
         }
         if written > 0 {
             tracing::info!(rows = written, "e2e: sealed values held for a key written");
@@ -978,7 +1261,7 @@ impl RegistryDoc {
         ) else {
             return false;
         };
-        let set: BTreeMap<String, Value> = opened
+        let mut set: BTreeMap<String, Value> = opened
             .reseal
             .iter()
             .filter_map(|field| {
@@ -991,10 +1274,21 @@ impl RegistryDoc {
         if set.is_empty() {
             return false;
         }
-        let sealed = sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref()).set;
+        let mut sealed = sealing::seal_set(
+            kind,
+            id,
+            set.clone(),
+            key_row.as_ref(),
+            self.sealer.as_ref(),
+        )
+        .set;
+        if self.has_oversized_sealed_group(kind, id, OpKind::Update, &sealed)
+            && self.fit_oversized_fields(kind, id, &opened.fields, key_row.as_ref(), &mut set)
+        {
+            sealed = sealing::seal_set(kind, id, set, key_row.as_ref(), self.sealer.as_ref()).set;
+        }
         if sealed.keys().any(|field| field.ends_with("Sealed")) {
-            self.write_raw(kind, id, OpKind::Update, sealed);
-            return true;
+            return self.write_sealed_ops(kind, id, OpKind::Update, sealed);
         }
         false
     }
@@ -1028,7 +1322,7 @@ impl RegistryDoc {
         }
         set.insert("e2e".into(), serde_json::to_value(&e2e)?);
         let sealed = self.seal_for_write(kind, id, set);
-        self.write_raw(kind, id, OpKind::Update, sealed);
+        self.write_sealed_ops(kind, id, OpKind::Update, sealed);
         for (dependent_kind, dependent_id) in self.rows_keyed_by(kind, id) {
             self.reseal_row(&dependent_kind, &dependent_id);
         }
@@ -2120,7 +2414,8 @@ impl RegistryDoc {
         {
             set.insert("e2e".into(), serde_json::to_value(e2e)?);
         }
-        self.write(KIND_BOTS, &bot.id.clone(), OpKind::Upsert, set);
+        let sealed = self.seal_for_write(KIND_BOTS, &bot.id, set);
+        self.write_checked_split(KIND_BOTS, &bot.id, OpKind::Upsert, sealed)?;
         Ok(())
     }
 
@@ -2265,7 +2560,8 @@ impl RegistryDoc {
         if set.is_empty() {
             return Ok(true);
         }
-        self.write(KIND_BOTS, bot_id, OpKind::Update, set);
+        let sealed = self.seal_for_write(KIND_BOTS, bot_id, set);
+        self.write_checked_split(KIND_BOTS, bot_id, OpKind::Update, sealed)?;
         Ok(true)
     }
 
@@ -2608,6 +2904,46 @@ fn short(text: &str, max: usize) -> String {
 }
 
 // ── field helpers ───────────────────────────────────────────────────────────
+
+/// Packed per-op sealed field chunks plus any single atomic field groups that
+/// exceeded [`EDGE_OP_MAX_UNITS`] on their own and must never be enqueued.
+#[derive(Default)]
+struct PackedSealedChunks {
+    chunks: Vec<BTreeMap<String, Value>>,
+    skipped: Vec<(Vec<String>, usize)>,
+}
+
+/// Split a sealed field map into atomic write units: plain fields first (so
+/// `id`, `botId`, and `e2e` lead on upserts/switches), then each sealed
+/// `(field, fieldSealed)` pair kept together so both keys always share one op
+/// and one HLC clock.
+fn partition_sealed_groups(
+    kind: &str,
+    mut set: BTreeMap<String, Value>,
+) -> Vec<BTreeMap<String, Value>> {
+    let mut sealed_groups = Vec::new();
+    if let Some(rule) = cypher_e2e::fields::rule(kind) {
+        for sf in rule.sealed {
+            let sealed_key = cypher_e2e::fields::sealed_name(sf.field);
+            let mut group = BTreeMap::new();
+            if let Some(v) = set.remove(sf.field) {
+                group.insert(sf.field.to_string(), v);
+            }
+            if let Some(v) = set.remove(&sealed_key) {
+                group.insert(sealed_key, v);
+            }
+            if !group.is_empty() {
+                sealed_groups.push(group);
+            }
+        }
+    }
+    let mut groups: Vec<BTreeMap<String, Value>> = set
+        .into_iter()
+        .map(|(k, v)| BTreeMap::from([(k, v)]))
+        .collect();
+    groups.extend(sealed_groups);
+    groups
+}
 
 /// The largest record write accepted (UTF-16 units), under the Edge's 16 Ki per-op cap
 /// with room for the op envelope.

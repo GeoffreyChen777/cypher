@@ -27,7 +27,7 @@ use cypher_proto::{
 
 use super::Bots;
 use crate::EngineError;
-use crate::host::workspace_host::{Fields, WorkspaceHost};
+use crate::host::workspace_host::{Fields, WorkspaceHost, record_fields};
 use crate::pi::runtime::PiRuntimePaths;
 use crate::util::{lock, new_id, off_runtime};
 
@@ -1371,10 +1371,12 @@ impl Bots {
         }
     }
 
-    /// Change one work row under the row lock and write the host's fields
-    /// back; `None` when the row is gone. The owner's fields are never
-    /// written here. No doc I/O happens under the lock: a body is written
-    /// before, and its rev handed to `edit`.
+    /// Change one work row under the row lock and write only the changed
+    /// host-owned fields back; `None` when the row is gone. The owner's fields
+    /// are never written here, unchanged fields are not re-encrypted or resent,
+    /// removed optional fields are cleared with `Value::Null`, and a no-op edit
+    /// skips the registry write altogether. No doc I/O happens under the lock:
+    /// a body is written before, and its rev handed to `edit`.
     pub(super) fn edit_work<T>(
         &self,
         work_id: &str,
@@ -1385,6 +1387,7 @@ impl Bots {
         let Some(mut work) = ws.record::<BotWork>(p::KIND_BOT_WORK, work_id) else {
             return Ok(None);
         };
+        let before = record_fields(&work, Fields::Except(BotWork::OWNER_FIELDS))?;
         let was_running = work.state == WorkState::Running;
         let out = edit(&mut work);
         // However it ended (finish_work, a settled run, Stop): its chat is
@@ -1398,12 +1401,11 @@ impl Bots {
             work.notify = true;
         }
         work.clamp();
-        ws.put_record(
-            p::KIND_BOT_WORK,
-            work_id,
-            &work,
-            Fields::Except(BotWork::OWNER_FIELDS),
-        )?;
+        let after = record_fields(&work, Fields::Except(BotWork::OWNER_FIELDS))?;
+        let delta = diff_record_maps(&before, &after);
+        if !delta.is_empty() && !ws.update_record(p::KIND_BOT_WORK, work_id, delta)? {
+            return Ok(None);
+        }
         Ok(Some(out))
     }
 
@@ -1411,6 +1413,27 @@ impl Bots {
     pub(crate) fn folder(&self, bot_id: &str) -> std::path::PathBuf {
         self.inner.root.join(bot_id)
     }
+}
+
+/// Field-level delta between two serialized registry record maps: changed or
+/// newly added keys carry their `after` values, keys removed in `after` carry
+/// explicit `Value::Null`, and unchanged keys are omitted.
+fn diff_record_maps(
+    before: &serde_json::Map<String, serde_json::Value>,
+    after: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut delta = serde_json::Map::new();
+    for (key, value) in after {
+        if before.get(key) != Some(value) {
+            delta.insert(key.clone(), value.clone());
+        }
+    }
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            delta.insert(key.clone(), serde_json::Value::Null);
+        }
+    }
+    delta
 }
 
 /// Whether `path` is `root` or inside it (by components, so `/a/bc` is not
@@ -1675,5 +1698,42 @@ mod tests {
             size: 100_000,
         };
         assert_eq!(topic_context_percent(1024, Some(usage)), 72);
+    }
+
+    #[test]
+    fn diff_record_maps_emits_only_changes_and_explicit_null_for_removals() {
+        let mut work: BotWork = serde_json::from_value(serde_json::json!({
+            "id": "w1",
+            "botId": "b1",
+            "title": "Large title",
+            "instruction": "Large instruction",
+            "summary": "Keep or clear",
+            "state": "running",
+            "chatId": "c1",
+            "createdAt": 1,
+            "resultRev": "0123456789abcdef",
+            "decision": { "approve": true, "at": 1 }
+        }))
+        .unwrap();
+        let before = record_fields(&work, Fields::Except(BotWork::OWNER_FIELDS)).unwrap();
+
+        // Identical map -> empty delta.
+        assert!(diff_record_maps(&before, &before).is_empty());
+
+        // Single field update + removed optional field + owner field ignored.
+        work.warned_at = Some(999);
+        work.result_rev = None;
+        work.summary = None;
+        work.last_seen_at = Some(555);
+        let after = record_fields(&work, Fields::Except(BotWork::OWNER_FIELDS)).unwrap();
+        let delta = diff_record_maps(&before, &after);
+        assert_eq!(
+            serde_json::Value::Object(delta),
+            serde_json::json!({
+                "warnedAt": 999,
+                "resultRev": null,
+                "summary": null,
+            })
+        );
     }
 }

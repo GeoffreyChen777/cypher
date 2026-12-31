@@ -61,9 +61,14 @@ pub const DETAIL_MAX: usize = 400;
 pub const PLAN_DETAILS_MAX: usize = 4_000;
 /// A step's progress note.
 pub const STEP_NOTE_MAX: usize = 200;
-/// The largest work row written, in UTF-16 units of its JSON (the registry
-/// refuses a row over 14 Ki).
+/// The largest work row written, in E2E-sealed UTF-16 units of its JSON
+/// (matching `cypher_doc`'s `check_record`, which refuses a row over 14 Ki).
 pub const WORK_ROW_MAX: usize = 13_800;
+/// Sealed UTF-16 headroom reserved when [`BotWork::cut_plan`] creates a row
+/// without a result, so adding lifecycle fields (`decision`, `startedAt`,
+/// `endedAt`, `resultRev`, step sessions) and a readable result preview on
+/// completion fits without truncating an unbacked detail.
+pub const PLAN_RESULT_HEADROOM: usize = 2_800;
 pub const INSTRUCTION_MAX: usize = 1_500;
 pub const RESULT_MAX: usize = 2_000;
 pub const NOTE_MAX: usize = 1_000;
@@ -153,14 +158,161 @@ pub fn check_review_text(text: &str) -> Result<(), String> {
     refuse_over(text, ANSWER_MAX, "The answer", "an answer", "send it again")
 }
 
-/// What `c` takes in serde_json's output, in UTF-16 units.
-fn json_units(c: char) -> usize {
+/// E2E field envelope overhead (28-byte header + 16-byte ChaCha20-Poly1305
+/// tag) and prefix (`"e2e1:"`), matching `cypher_e2e::envelope`.
+const E2E_ENVELOPE_OVERHEAD: usize = 28 + 16;
+const E2E_FIELD_PREFIX_LEN: usize = 5;
+const ELLIPSIS_UTF8_BYTES: usize = '…'.len_utf8();
+
+/// UTF-16 units of `"e2e1:" + base64url(envelope)` (quotes excluded) for a
+/// JSON value of `plaintext_utf8_len` bytes, matching
+/// `cypher_e2e::envelope::sealed_field_units`.
+pub(crate) fn sealed_field_units(plaintext_utf8_len: usize) -> usize {
+    (4 * (plaintext_utf8_len + E2E_ENVELOPE_OVERHEAD)).div_ceil(3) + E2E_FIELD_PREFIX_LEN
+}
+
+/// What `c` takes inside a serde_json string in UTF-8 bytes.
+fn json_utf8_bytes(c: char) -> usize {
     match c {
         '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
         c if c < ' ' => 6,
-        c => c.len_utf16(),
+        c => c.len_utf8(),
     }
 }
+
+fn json_str_utf8_bytes(text: &str) -> usize {
+    text.chars().map(json_utf8_bytes).sum()
+}
+
+/// Whether replacing a suffix of `text` with `'…'` can shrink its JSON UTF-8
+/// byte weight while keeping at least 1 character.
+fn can_shorten_for_sealed(text: &str) -> bool {
+    text.chars().take(2).count() > 1 && json_str_utf8_bytes(text) > ELLIPSIS_UTF8_BYTES
+}
+
+/// Shorten `text` (ending with `'…'`) enough to save at least
+/// `over_sealed_units` after base64url sealing, down to `"…"` (1 char) if
+/// needed. Returns `true` when `text` strictly shrank in JSON UTF-8 bytes.
+fn shorten_for_sealed(text: &mut String, over_sealed_units: usize) -> bool {
+    let before_bytes = json_str_utf8_bytes(text);
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 1 || before_bytes <= ELLIPSIS_UTF8_BYTES {
+        return false;
+    }
+    let need_bytes = (3 * over_sealed_units).div_ceil(4).max(1);
+    let target_kept = before_bytes
+        .saturating_sub(need_bytes)
+        .saturating_sub(ELLIPSIS_UTF8_BYTES);
+    let mut keep = 0;
+    let mut kept_bytes = 0;
+    for &c in &chars[..chars.len() - 1] {
+        let weight = json_utf8_bytes(c);
+        if kept_bytes + weight > target_kept {
+            break;
+        }
+        kept_bytes += weight;
+        keep += 1;
+    }
+    let next: String = chars[..keep]
+        .iter()
+        .copied()
+        .chain(std::iter::once('…'))
+        .collect();
+    if json_str_utf8_bytes(&next) >= before_bytes {
+        return false;
+    }
+    *text = next;
+    true
+}
+
+/// Stand-in shape for exact E2E-sealed UTF-16 accounting of registry records.
+#[derive(Clone, Copy)]
+enum SealedStandIn {
+    /// `StandIn::Omit` / `StandIn::Null` -> `null` (4 UTF-16 units).
+    Null,
+    /// `StandIn::Keep { keep, set: &[] }` -> projected JSON object.
+    Keep(&'static [&'static str]),
+}
+
+fn json_utf16_units(value: &serde_json::Value) -> usize {
+    serde_json::to_string(value).map_or(0, |json| json.encode_utf16().count())
+}
+
+fn json_str_utf16_units(text: &str) -> usize {
+    serde_json::to_string(text).map_or(text.encode_utf16().count() + 2, |json| {
+        json.encode_utf16().count()
+    })
+}
+
+/// Exact UTF-16 wire size of a registry record after
+/// `cypher_e2e::fields::seal_fields`, matching `cypher_doc`'s `check_record`:
+/// `serde_json::to_string(&sealed_fields).encode_utf16().count() + kind.len() + id.len()`.
+fn sealed_record_units(
+    kind: &str,
+    id: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+    sealed_fields: &[(&str, SealedStandIn)],
+) -> usize {
+    let mut entry_count = 0usize;
+    let mut entries_units = 0usize;
+
+    let mut add_entry = |key: &str, val_units: usize| {
+        entry_count += 1;
+        entries_units += json_str_utf16_units(key) + 1 + val_units;
+    };
+
+    for (field, value) in map {
+        if let Some((_, stand_in)) = sealed_fields.iter().find(|(name, _)| name == field) {
+            let sealed_key = format!("{field}Sealed");
+            if value.is_null() {
+                add_entry(field, 4);
+                add_entry(&sealed_key, 4);
+            } else {
+                let plaintext_bytes = serde_json::to_string(value).map_or(0, |json| json.len());
+                // Sealed value is an ASCII JSON string `"e2e1:<b64url>"` (+2 quotes).
+                add_entry(&sealed_key, sealed_field_units(plaintext_bytes) + 2);
+                let stand_in_units = match stand_in {
+                    SealedStandIn::Null => 4,
+                    SealedStandIn::Keep(keep) => match value {
+                        serde_json::Value::Object(obj) => {
+                            let projected: serde_json::Map<String, serde_json::Value> = keep
+                                .iter()
+                                .filter_map(|k| obj.get(*k).map(|v| ((*k).to_string(), v.clone())))
+                                .collect();
+                            json_utf16_units(&serde_json::Value::Object(projected))
+                        }
+                        other => json_utf16_units(other),
+                    },
+                };
+                add_entry(field, stand_in_units);
+            }
+        } else {
+            add_entry(field, json_utf16_units(value));
+        }
+    }
+
+    let object_units = 2 + entries_units + entry_count.saturating_sub(1);
+    object_units + kind.len() + id.len()
+}
+
+/// Sealed fields of `botWork` (mirrors `cypher_e2e::fields::SEALED_FIELDS`).
+const BOT_WORK_SEALED_FIELDS: &[(&str, SealedStandIn)] = &[
+    ("title", SealedStandIn::Null),
+    ("instruction", SealedStandIn::Null),
+    ("summary", SealedStandIn::Null),
+    ("steps", SealedStandIn::Null),
+    ("result", SealedStandIn::Null),
+    ("steered", SealedStandIn::Null),
+    ("levelQuote", SealedStandIn::Null),
+    ("decision", SealedStandIn::Keep(&["approve", "at"])),
+];
+
+/// Sealed fields of `botExchanges` (mirrors `cypher_e2e::fields::SEALED_FIELDS`).
+const BOT_EXCHANGE_SEALED_FIELDS: &[(&str, SealedStandIn)] = &[
+    ("question", SealedStandIn::Null),
+    ("answer", SealedStandIn::Null),
+    ("review", SealedStandIn::Keep(&["send", "at"])),
+];
 
 fn clip_opt(text: &Option<String>, max: usize) -> Option<String> {
     text.as_deref()
@@ -679,11 +831,18 @@ impl BotWork {
             .map(|started| started + i64::from(self.limit_minutes(fallback)) * 60_000)
     }
 
-    /// Cap every text to fit the row. Over a cap, `instruction`, the steps'
-    /// details and `result` become previews (an ellipsis marks each cut);
+    /// Cap every text to fit the row in E2E-sealed UTF-16 units
+    /// (`<= WORK_ROW_MAX`). Over a cap, `instruction`, the steps' details and
+    /// `result` become previews (an ellipsis marks each cut);
     /// [`Self::cut_plan`] and [`Self::cut_result`] keep the full text as a
     /// body when that happens.
     pub fn clamp(&mut self) {
+        self.clamp_to(WORK_ROW_MAX);
+    }
+
+    /// Like [`Self::clamp`], fitting the row to at most `max_units` E2E-sealed
+    /// UTF-16 units.
+    pub(crate) fn clamp_to(&mut self, max_units: usize) {
         self.coordinator_choice.clamp();
         self.context_entry_id = clip_opt(&self.context_entry_id, TITLE_MAX);
         self.level_quote = clip_opt(&self.level_quote, LEVEL_QUOTE_MAX);
@@ -712,7 +871,7 @@ impl BotWork {
             let keep = longest.chars().count().saturating_sub(over);
             *longest = clip(longest, keep.max(1));
         }
-        self.fit_row();
+        self.fit_row(max_units);
     }
 
     /// The steps' details together, in characters.
@@ -724,44 +883,74 @@ impl BotWork {
             .sum()
     }
 
-    /// The row's size as the registry measures it.
-    fn row_units(&self) -> usize {
-        serde_json::to_string(self).map_or(0, |json| json.encode_utf16().count())
+    /// Exact UTF-16 wire size of this row after E2E field sealing, matching
+    /// `cypher_e2e::fields::seal_fields` + `cypher_doc`'s `check_record`.
+    pub fn sealed_row_units(&self) -> usize {
+        let Ok(serde_json::Value::Object(map)) = serde_json::to_value(self) else {
+            return 0;
+        };
+        sealed_record_units(KIND_BOT_WORK, &self.id, &map, BOT_WORK_SEALED_FIELDS)
     }
 
-    /// A last resort for text the caps let through but whose JSON runs long
-    /// (escaped newlines, quotes and control characters): shorten the
-    /// result, then the longest detail, until the row is one the registry
-    /// takes. Each cut takes off what the row is over as JSON, not as
-    /// characters, so a detail of six-unit escapes loses only what it must.
-    fn fit_row(&mut self) {
-        for _ in 0..16 {
-            let units = self.row_units();
-            if units <= WORK_ROW_MAX {
+    /// Fit the row within `max_units` E2E-sealed UTF-16 units. Priority order:
+    /// `result` (down to 1 char, since `cut_result` keeps the full text in
+    /// `planBodies[id].result`), then longest `steps[*].detail` (by JSON UTF-8
+    /// byte weight, down to 1 char), then `instruction` (also in `PlanBody`),
+    /// then `summary`, then longest `steps[*].note`, then `level_quote` /
+    /// step `title` / `title` as ultimate backstop.
+    fn fit_row(&mut self, max_units: usize) {
+        for _ in 0..64 {
+            let units = self.sealed_row_units();
+            if units <= max_units {
                 return;
             }
-            let over = units - WORK_ROW_MAX + 16;
-            let shorten = |text: &mut String| {
-                let chars: Vec<char> = text.chars().collect();
-                // The ellipsis that marks the cut costs one unit back.
-                let (mut keep, mut freed) = (chars.len(), 0);
-                while keep > 1 && freed < over + 1 {
-                    keep -= 1;
-                    freed += json_units(chars[keep]);
-                }
-                *text = chars[..keep].iter().chain(['…'].iter()).collect();
-            };
-            match self.result.as_mut().filter(|r| r.chars().count() > 200) {
-                Some(result) => shorten(result),
-                None => match self
+            let over = units - max_units;
+            let shrunk =
+                if let Some(result) = self.result.as_mut().filter(|r| can_shorten_for_sealed(r)) {
+                    shorten_for_sealed(result, over)
+                } else if let Some(detail) = self
                     .steps
                     .iter_mut()
                     .filter_map(|step| step.detail.as_mut())
-                    .max_by_key(|detail| detail.chars().count())
+                    .filter(|detail| can_shorten_for_sealed(detail))
+                    .max_by_key(|detail| json_str_utf8_bytes(detail))
                 {
-                    Some(detail) if detail.chars().count() > 1 => shorten(detail),
-                    _ => return,
-                },
+                    shorten_for_sealed(detail, over)
+                } else if can_shorten_for_sealed(&self.instruction) {
+                    shorten_for_sealed(&mut self.instruction, over)
+                } else if let Some(summary) =
+                    self.summary.as_mut().filter(|s| can_shorten_for_sealed(s))
+                {
+                    shorten_for_sealed(summary, over)
+                } else if let Some(note) = self
+                    .steps
+                    .iter_mut()
+                    .filter_map(|step| step.note.as_mut())
+                    .filter(|note| can_shorten_for_sealed(note))
+                    .max_by_key(|note| json_str_utf8_bytes(note))
+                {
+                    shorten_for_sealed(note, over)
+                } else if let Some(quote) = self
+                    .level_quote
+                    .as_mut()
+                    .filter(|q| can_shorten_for_sealed(q))
+                {
+                    shorten_for_sealed(quote, over)
+                } else if let Some(step_title) = self
+                    .steps
+                    .iter_mut()
+                    .map(|step| &mut step.title)
+                    .filter(|title| can_shorten_for_sealed(title))
+                    .max_by_key(|title| json_str_utf8_bytes(title))
+                {
+                    shorten_for_sealed(step_title, over)
+                } else if can_shorten_for_sealed(&self.title) {
+                    shorten_for_sealed(&mut self.title, over)
+                } else {
+                    false
+                };
+            if !shrunk {
+                return;
             }
         }
     }
@@ -2236,9 +2425,46 @@ pub struct BotExchange {
 impl BotExchange {
     pub const OWNER_FIELDS: &'static [&'static str] = &["review"];
 
+    /// Exact E2E-sealed UTF-16 wire size of the host-written fields
+    /// (`Fields::Except(OWNER_FIELDS)`), matching `check_record`.
+    pub fn sealed_host_row_units(&self) -> usize {
+        let Ok(serde_json::Value::Object(mut map)) = serde_json::to_value(self) else {
+            return 0;
+        };
+        for owner in Self::OWNER_FIELDS {
+            map.remove(*owner);
+        }
+        sealed_record_units(
+            KIND_BOT_EXCHANGES,
+            &self.id,
+            &map,
+            BOT_EXCHANGE_SEALED_FIELDS,
+        )
+    }
+
     pub fn clamp(&mut self) {
         self.question = clip(&self.question, ANSWER_MAX / 2);
         self.answer = clip_opt(&self.answer, ANSWER_MAX);
+        // Fit host-owned fields (`question` + `answer`) under the sealed
+        // registry budget so E2E workspaces never fail `check_record`.
+        for _ in 0..8 {
+            let units = self.sealed_host_row_units();
+            if units <= WORK_ROW_MAX {
+                return;
+            }
+            let over = units - WORK_ROW_MAX;
+            let shrunk =
+                if let Some(answer) = self.answer.as_mut().filter(|a| can_shorten_for_sealed(a)) {
+                    shorten_for_sealed(answer, over)
+                } else if can_shorten_for_sealed(&self.question) {
+                    shorten_for_sealed(&mut self.question, over)
+                } else {
+                    false
+                };
+            if !shrunk {
+                return;
+            }
+        }
     }
 
     pub fn awaiting_review(&self) -> bool {
@@ -2573,13 +2799,18 @@ mod tests {
         work.clamp();
         let units = serde_json::to_string(&work).unwrap().encode_utf16().count();
         assert!(units < 14 * 1024, "{units}");
+        assert!(
+            work.sealed_row_units() <= WORK_ROW_MAX,
+            "sealed {}",
+            work.sealed_row_units()
+        );
         assert_eq!(work.title.chars().count(), TITLE_MAX);
         assert!(work.title.ends_with('…'));
         assert!(work.details_len() <= PLAN_DETAILS_MAX);
 
         // Text whose JSON runs long (every character escaped), with every
         // step noted and the most sessions a work starts: still a row the
-        // registry takes.
+        // registry takes even after E2E sealing.
         work.result = Some("\"".repeat(RESULT_MAX));
         work.instruction = "\"".repeat(INSTRUCTION_MAX);
         // The most sessions any workspace may let a plan start, and the
@@ -2615,6 +2846,11 @@ mod tests {
         work.clamp();
         let units = serde_json::to_string(&work).unwrap().encode_utf16().count();
         assert!(units <= WORK_ROW_MAX, "{units}");
+        assert!(
+            work.sealed_row_units() <= WORK_ROW_MAX,
+            "sealed {}",
+            work.sealed_row_units()
+        );
         assert_eq!(
             work.session_ids().count(),
             SESSIONS_PER_WORK_CAP as usize,
@@ -3145,6 +3381,21 @@ mod tests {
             step.ended_at = None;
             work
         };
+        // One ASCII step detail at `PLAN_DETAILS_MAX` with normal ASCII fields
+        // keeps every detail character even under E2E sealed accounting.
+        let ascii_detail = "d".repeat(PLAN_DETAILS_MAX);
+        let mut ascii_work = proposed(&ascii_detail);
+        ascii_work.title = "t".repeat(TITLE_MAX);
+        ascii_work.instruction = "i".repeat(INSTRUCTION_MAX);
+        ascii_work.summary = Some("s".repeat(DETAIL_MAX));
+        ascii_work.steps[0].title = "x".repeat(STEP_TITLE_MAX);
+        ascii_work.clamp();
+        assert!(ascii_work.sealed_row_units() <= WORK_ROW_MAX);
+        assert_eq!(
+            ascii_work.steps[0].detail.as_deref(),
+            Some(ascii_detail.as_str())
+        );
+
         // `PLAN_DETAILS_MAX` characters of `unit`, between letters so that
         // clamp's trim takes none of them.
         let detail = |unit: &str| {
@@ -3154,34 +3405,36 @@ mod tests {
         for unit in ["\"", "\n", "\"\n\\\t"] {
             let detail = detail(unit);
             assert_eq!(detail.chars().count(), PLAN_DETAILS_MAX);
+            // Escaped text + all-quote other fields exceeds the sealed row
+            // budget: `fit_row` trims only as much as needed.
             let mut work = proposed(&detail);
             work.clamp();
-            let units = work.row_units();
+            let units = work.sealed_row_units();
             assert!(units <= WORK_ROW_MAX, "{unit:?}: {units}");
             assert!(
-                work.steps[0].detail.as_deref() == Some(detail.as_str()),
-                "{unit:?}: a proposal keeps its detail ({units} units)"
+                units > WORK_ROW_MAX - 40,
+                "{unit:?}: cut too much ({units})"
             );
-            // Ended, with every field filled in, it runs over even without
-            // its result: the result goes, then only as much of the detail
-            // as the row is over.
+            // Ended, with every field filled in: `result` gives way first
+            // (all the way down to `"…"`), then `detail`.
             let mut work = ended(&detail);
             work.clamp();
-            let units = work.row_units();
+            let units = work.sealed_row_units();
             assert!(units <= WORK_ROW_MAX, "{unit:?} ended: {units}");
             assert!(
                 units > WORK_ROW_MAX - 40,
                 "{unit:?}: cut too much ({units})"
             );
-            assert!(work.result.as_ref().is_some_and(|r| r.chars().count() <= 2));
+            assert_eq!(work.result.as_deref(), Some("…"));
             assert!(work.steps[0].detail.as_ref().unwrap().ends_with('…'));
         }
-        // Control characters escape to six units each (`\u0001`): more than
-        // the row holds, so the detail gives way, but only so far.
+        // Control characters escape to six bytes each (`\u0001`): more than
+        // the sealed row holds, so the detail gives way cleanly without
+        // over-cutting.
         let control = detail("\u{1}");
         for mut work in [proposed(&control), ended(&control)] {
             work.clamp();
-            let units = work.row_units();
+            let units = work.sealed_row_units();
             assert!(units <= WORK_ROW_MAX, "control characters: {units}");
             assert!(units > WORK_ROW_MAX - 40, "cut too much ({units})");
         }
@@ -3209,11 +3462,11 @@ mod tests {
             context_entry_id: None,
             worktree: None,
             title: "t".repeat(TITLE_MAX),
-            instruction: "指".repeat(INSTRUCTION_MAX),
+            instruction: "i".repeat(INSTRUCTION_MAX),
             summary: Some("s".repeat(DETAIL_MAX)),
             steps: vec![
-                step(&"设".repeat(1_500)),
-                step(&"计".repeat(1_500)),
+                step(&"a".repeat(1_500)),
+                step(&"b".repeat(1_500)),
                 step(&"d".repeat(PLAN_DETAILS_MAX - 3_000)),
             ],
             state: WorkState::Proposed,
@@ -3241,7 +3494,163 @@ mod tests {
         };
         let before = work.clone();
         work.clamp();
-        assert_eq!(work, before, "nothing within the caps is cut");
+        assert!(work.sealed_row_units() <= WORK_ROW_MAX);
+        assert_eq!(work, before, "nothing within the sealed caps is cut");
+    }
+
+    #[test]
+    fn sealed_clamping_converges_for_cjk_emoji_escapes_and_legacy_stuck_rows() {
+        let make_work = |detail: String, instruction: String, result: Option<String>| BotWork {
+            steered: vec!["s".repeat(36); 2],
+            id: "00000000-0000-0000-0000-000000000042".into(),
+            bot_id: "00000000-0000-0000-0000-000000000001".into(),
+            kind: WorkKind::Delegate,
+            context_entry_id: Some("entry-1".into()),
+            worktree: Some(true),
+            title: "更新示例文档页面结构并补充多端演示与回归验证".into(),
+            instruction,
+            summary: Some("更新示例文档结构并补充交互演示与测试覆盖。".into()),
+            steps: vec![WorkStep {
+                id: "1".into(),
+                title: "更新示例文档".into(),
+                project: Some("space-1".into()),
+                detail: Some(detail),
+                state: StepState::Done,
+                sessions: vec!["00000000-0000-0000-0000-000000000099".into()],
+                note: Some("已完成构建与回归检查".into()),
+                started_at: Some(1_798_700_000_000),
+                ended_at: Some(1_798_701_000_000),
+                session_choice: Default::default(),
+            }],
+            state: WorkState::Done,
+            chat_id: "topic-1".into(),
+            tool_call_id: Some("tc-1".into()),
+            thread_chat_id: None,
+            created_at: 1_798_700_000_000,
+            started_at: Some(1_798_700_000_000),
+            ended_at: Some(1_798_701_000_000),
+            result,
+            decision: Some(PlanDecision {
+                approve: true,
+                at: 1_798_700_000_000,
+            }),
+            stop_requested_at: None,
+            notify: true,
+            time_limit_minutes: Some(60),
+            time_added_minutes: None,
+            warned_at: None,
+            coordinator_choice: Default::default(),
+            body_rev: None,
+            result_rev: Some("0123456789abcdef".into()),
+            level: None,
+            proposed_level: Some(SandboxLevel::WorkspaceWrite),
+            level_quote: None,
+            applied_level: Some(SandboxLevel::WorkspaceWrite),
+            last_seen_at: None,
+        };
+
+        // Reproduces the production stuck-row shape: ~4,000 CJK detail + ~2,000 CJK result.
+        let mut legacy = make_work(
+            "官".repeat(4_000),
+            "重".repeat(800),
+            Some("完".repeat(2_000)),
+        );
+        assert!(legacy.sealed_row_units() > WORK_ROW_MAX);
+        legacy.clamp();
+        assert!(
+            legacy.sealed_row_units() <= WORK_ROW_MAX,
+            "sealed units {}",
+            legacy.sealed_row_units()
+        );
+        // Priority: result shrank first (down to "…"), then detail shrank to fit;
+        // instruction stayed intact because detail gave enough room.
+        assert_eq!(legacy.result.as_deref(), Some("…"));
+        assert!(legacy.steps[0].detail.as_deref().unwrap().ends_with('…'));
+        assert_eq!(legacy.instruction, "重".repeat(800));
+
+        // Mixed CJK + 4-byte emoji + escaped JSON characters.
+        let mixed_unit = "你好🚀\"\\\n\u{0007}";
+        let mixed_detail: String = mixed_unit.chars().cycle().take(3_500).collect();
+        let mixed_instruction: String = mixed_unit.chars().cycle().take(1_500).collect();
+        let mixed_result: String = mixed_unit.chars().cycle().take(2_000).collect();
+        let mut mixed = make_work(mixed_detail, mixed_instruction, Some(mixed_result));
+        mixed.clamp();
+        assert!(
+            mixed.sealed_row_units() <= WORK_ROW_MAX,
+            "mixed sealed units {}",
+            mixed.sealed_row_units()
+        );
+        assert!(
+            mixed.sealed_row_units() > WORK_ROW_MAX - 64,
+            "tight fit: {}",
+            mixed.sealed_row_units()
+        );
+
+        // When result and details alone aren't enough, instruction gives way next,
+        // then summary/note as backstop.
+        let mut heavy_instruction =
+            make_work("短".into(), "指".repeat(1_500), Some("果".repeat(2_000)));
+        heavy_instruction.summary = Some("摘".repeat(400));
+        heavy_instruction.steps = (0..PLAN_STEPS_MAX)
+            .map(|i| WorkStep {
+                id: i.to_string(),
+                title: "步".repeat(STEP_TITLE_MAX),
+                project: None,
+                detail: Some("细".repeat(400)),
+                state: StepState::Done,
+                sessions: vec![],
+                note: Some("注".repeat(STEP_NOTE_MAX)),
+                started_at: Some(1),
+                ended_at: Some(2),
+                session_choice: Default::default(),
+            })
+            .collect();
+        heavy_instruction.clamp();
+        assert!(
+            heavy_instruction.sealed_row_units() <= WORK_ROW_MAX,
+            "heavy sealed units {}",
+            heavy_instruction.sealed_row_units()
+        );
+    }
+
+    #[test]
+    fn bot_exchange_clamp_fits_sealed_row_budget() {
+        let mut exchange = BotExchange {
+            id: "ex-1".into(),
+            bot_id: "bot-1".into(),
+            connection_id: "conn-1".into(),
+            direction: ExchangeDirection::Incoming,
+            question: "问".repeat(ANSWER_MAX / 2),
+            answer: Some("答".repeat(ANSWER_MAX)),
+            state: ExchangeState::Answered,
+            asked_at: 1,
+            answered_at: Some(2),
+            review: None,
+        };
+        assert!(exchange.sealed_host_row_units() > WORK_ROW_MAX);
+        exchange.clamp();
+        assert!(
+            exchange.sealed_host_row_units() <= WORK_ROW_MAX,
+            "sealed {}",
+            exchange.sealed_host_row_units()
+        );
+        assert!(exchange.answer.as_deref().unwrap().ends_with('…'));
+
+        // Even pure ASCII at both caps (4,000 + 8,000) exceeds 14 KiB once sealed.
+        let mut ascii = BotExchange {
+            question: "q".repeat(ANSWER_MAX / 2),
+            answer: Some("a".repeat(ANSWER_MAX)),
+            ..exchange
+        };
+        assert!(ascii.sealed_host_row_units() > WORK_ROW_MAX);
+        ascii.clamp();
+        assert!(ascii.sealed_host_row_units() <= WORK_ROW_MAX);
+        assert_eq!(
+            ascii.question.len(),
+            ANSWER_MAX / 2,
+            "answer shrinks before question"
+        );
+        assert!(ascii.answer.as_deref().unwrap().ends_with('…'));
     }
 
     #[test]
