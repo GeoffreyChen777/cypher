@@ -523,7 +523,7 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    /// Settings → Providers → Antigravity (beta): the device's agy, the
+    /// Settings → Providers → Antigravity: the device's agy, the
     /// Cypher plugin (Connect turns Antigravity on), the account and the
     /// permission control it needs.
     pub(super) fn render_agy_dialog(
@@ -552,8 +552,7 @@ impl ProvidersPage {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(widgets::row_title(theme, "Antigravity"))
-                            .child(widgets::badge(theme, "Beta")),
+                            .child(widgets::row_title(theme, "Antigravity")),
                     )
                     .child(caption(
                         theme,

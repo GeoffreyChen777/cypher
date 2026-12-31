@@ -89,7 +89,7 @@ test("agy's commands: one table; Cypher passes through exactly the class-2 runti
   // `shared`: Cypher's table has the name (the user has `/<name>` in Cypher).
   const cypherNames = new Set(commands.table.map((row) => row.name));
   for (const name of AGY_COMMANDS) assert.equal(AGY_COMMAND_TABLE[name].shared, cypherNames.has(name), name);
-  assert.deepEqual(AGY_SHARED_COMMANDS, ["compact", "goal"]);
+  assert.deepEqual(AGY_SHARED_COMMANDS, ["compact", "usage", "goal"]);
 });
 
 test("agy's commands Cypher does not run are refused with what Cypher has, and named in the prompt line so the model never suggests them", () => {

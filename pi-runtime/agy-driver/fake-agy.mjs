@@ -22,15 +22,21 @@ const log = (entry) => {
 };
 log({ argv: process.argv.slice(2), env: { socket: process.env.CYPHER_AGY_SOCKET ?? null, hook: process.env.CYPHER_AGY_HOOK ?? null } });
 
-const CONFIG = (model = "gemini-4-hydrogen", level = "high", mode = "default") => [
+const THOUGHT_LEVELS = process.env.FAKE_AGY_THOUGHT_LEVELS
+  ? process.env.FAKE_AGY_THOUGHT_LEVELS.split(",").map((s) => s.trim()).filter(Boolean)
+  : ["low", "medium", "high", "xhigh"];
+const AGY_VERSION = process.env.FAKE_AGY_VERSION || "1.5.25";
+const DEFAULT_LEVEL = process.env.FAKE_AGY_DEFAULT_LEVEL || (THOUGHT_LEVELS.includes("high") ? "high" : THOUGHT_LEVELS[0]);
+const CONFIG = (model = "gemini-4-hydrogen", level = DEFAULT_LEVEL, mode = "default") => [
   { id: "model", name: "Model", category: "model", type: "select", currentValue: model, options: [{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }] },
-  { id: "thought_level", name: "Thinking Level", category: "thought_level", type: "select", currentValue: level, options: ["low", "medium", "high", "xhigh"].map((value) => ({ value, name: value })) },
+  { id: "thought_level", name: "Thinking Level", category: "thought_level", type: "select", currentValue: level, options: THOUGHT_LEVELS.map((value) => ({ value, name: value })) },
   { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: mode, options: ["default", "accept-edits", "auto", "plan"].map((value) => ({ value, name: value })) },
 ];
-const state = { model: "gemini-4-hydrogen", level: "high", mode: "default" };
+const state = { model: "gemini-4-hydrogen", level: DEFAULT_LEVEL, mode: "default" };
 const sessions = new Map();
 let nextSession = 1;
 let nextCall = 1;
+let nextStep = 1;
 let nextRequest = 1000;
 const waiting = new Map();
 let running; // the newest prompt: { id, cancel(), steer(), finished }
@@ -256,7 +262,22 @@ async function prompt(frame) {
   const { sessionId, prompt: parts } = frame.params;
   const session = sessions.get(sessionId);
   const text = parts.filter((part) => part.type === "text").map((part) => part.text).join("");
-  log({ prompt: { text, images: parts.filter((part) => part.type === "image").length } });
+  const images = parts.filter((part) => part.type === "image");
+  const audios = parts.filter((part) => part.type === "audio");
+  const resources = parts.filter((part) => part.type === "resource");
+  log({
+    prompt: {
+      text,
+      images: images.length,
+      imageTypes: images.map((p) => p.mimeType),
+      audios: audios.map((p) => ({ mimeType: p.mimeType, bytes: Buffer.from(p.data ?? "", "base64").length })),
+      resources: resources.map((p) => ({
+        uri: p.resource?.uri,
+        mimeType: p.resource?.mimeType,
+        bytes: Buffer.from(p.resource?.blob ?? "", "base64").length,
+      })),
+    },
+  });
   // A second prompt mid-turn (out1 turn 6, live 2026-12-08): agy answers the FIRST prompt end_turn at
   // once (~11 ms) while the model call in progress streams on to its end; the queued prompt is read
   // at the next model call. Here: the first prompt's remaining lines are its model call, then its
@@ -302,8 +323,24 @@ async function prompt(frame) {
       const [name, ...json] = tail.split(" ");
       return [name, json.length ? JSON.parse(json.join(" ")) : {}];
     };
-    if (word === "say") update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: tail } });
-    else if (word === "tool") {
+    if (text.trim().toLowerCase() === "/usage") {
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Context usage: 12k / 1M tokens\nAccount quota: 95% remaining" },
+        ...(process.env.FAKE_AGY_MESSAGE_IDS ? { messageId: `step-${nextStep++}` } : {}),
+      });
+      break;
+    }
+    if (word === "say") {
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: tail },
+        ...(process.env.FAKE_AGY_MESSAGE_IDS ? { messageId: `step-${nextStep++}` } : {}),
+      });
+    } else if (word === "say-id") {
+      const [mid, ...msg] = rest;
+      update(sessionId, { sessionUpdate: "agent_message_chunk", messageId: mid, content: { type: "text", text: msg.join(" ") } });
+    } else if (word === "tool") {
       if ((await toolCall(session, ...parse()))?.rejected) break;
     }
     else if (word === "rogue") await toolCall(session, ...parse(), { rogue: true });
@@ -311,6 +348,9 @@ async function prompt(frame) {
     else if (word === "mcp") {
       const [name, args] = parse();
       if ((await toolCall(session, `mcp_cypher_${name}`, args))?.rejected) break;
+    } else if (word === "lazy") {
+      const [name, args] = parse();
+      if ((await toolCall(session, "call_mcp_tool", { ServerName: "cypher", ToolName: name, Arguments: args }))?.rejected) break;
     } else if (word === "ask") {
       const id = `call_${nextCall++}`;
       update(sessionId, { sessionUpdate: "tool_call", toolCallId: id, name: "ask_question", args: {}, status: "in_progress", kind: "other" });
@@ -334,12 +374,32 @@ async function handle(frame) {
   const method = frame.method;
   const params = frame.params ?? {};
   switch (method) {
-    case "initialize":
-      return send({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, close: {}, fork: {} }, auth: { logout: {} } }, agentInfo: { name: "Antigravity ACP Server", version: "1.5.25" }, authMethods: [{ id: "oauth-personal" }, { id: "oauth-business" }, { id: "gemini-api-key" }, { id: "agent-platform" }] } });
+    case "initialize": {
+      const richMedia = Boolean(process.env.FAKE_AGY_AUDIO) || AGY_VERSION !== "1.5.25";
+      return send({
+        id: frame.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            promptCapabilities: { image: true, ...(richMedia ? { audio: true, embeddedContext: true } : {}) },
+            sessionCapabilities: { resume: {}, close: {}, fork: {} },
+            ...(richMedia ? { mcpCapabilities: { http: true } } : {}),
+            auth: { logout: {} },
+          },
+          agentInfo: { name: "Antigravity ACP Server", version: AGY_VERSION },
+          authMethods: [{ id: "oauth-personal" }, { id: "oauth-business" }, { id: "gemini-api-key" }, { id: "agent-platform" }],
+        },
+      });
+    }
     case "session/new":
     case "session/resume":
     case "session/fork": {
       if (process.env.FAKE_AGY_SIGNED_OUT) return send({ id: frame.id, error: { code: -32000, message: "Authentication required" } });
+      if (method === "session/fork" && process.env.FAKE_AGY_FORK_REJECT && params?._meta?.jetbrains?.air?.fork?.messageId) {
+        const mid = params._meta.jetbrains.air.fork.messageId;
+        return send({ id: frame.id, error: { code: -32602, message: `fork point message "${mid}" is not a message of this agent` } });
+      }
       if (process.env.FAKE_AGY_REJECT_HTTP_MCP && (params.mcpServers ?? []).some((item) => item?.type === "http")) {
         return send({ id: frame.id, error: { code: -32602, message: "Unsupported MCP server transport: http" } });
       }
@@ -348,6 +408,9 @@ async function handle(frame) {
       return send({ id: frame.id, result: { sessionId: id, configOptions: CONFIG(state.model, state.level, state.mode), _meta: { antigravity: { tier: "free-tier" } } } });
     }
     case "session/set_config_option":
+      if (params.configId === "thought_level" && !THOUGHT_LEVELS.includes(params.value)) {
+        return send({ id: frame.id, error: { code: -32602, message: `thought level "${params.value}" is not offered` } });
+      }
       state[params.configId === "thought_level" ? "level" : params.configId] = params.value;
       send({ id: frame.id, result: { configOptions: CONFIG(state.model, state.level, state.mode) } });
       return update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: CONFIG(state.model, state.level, state.mode) });

@@ -268,6 +268,7 @@ mod tests {
         assert_eq!(Runtime::of(cypher_proto::HarnessId::Antigravity), Some(Agy));
         let class = |name: &str| table::find(name).unwrap().class_on(Agy);
         assert_eq!(class("compact"), 2);
+        assert_eq!(class("usage"), 2);
         for name in [
             "goal",
             "permissions",
@@ -289,6 +290,15 @@ mod tests {
             assert_eq!(class(name), 3, "{name}");
         }
         assert_eq!(route(Agy, "/compact focus"), Route::Runtime);
+        assert_eq!(route(Agy, "/usage"), Route::Runtime);
+        assert!(matches!(
+            route(Runtime::Pi, "/usage"),
+            Route::Unavailable(_)
+        ));
+        assert!(matches!(
+            route(Runtime::Claude, "/usage"),
+            Route::Unavailable(_)
+        ));
         assert_eq!(route(Agy, "/explain status"), Route::Runtime);
         assert_eq!(route(Agy, "/scripts off"), Route::Runtime);
         assert!(matches!(route(Agy, "/fast on"), Route::Unavailable(_)));
@@ -327,5 +337,8 @@ mod tests {
         let compact = rows.iter().find(|row| row.name == "compact").unwrap();
         assert_eq!(compact.run.as_deref(), Some("agy:compact"));
         assert_eq!(compact.unavailable, None);
+        let usage = rows.iter().find(|row| row.name == "usage").unwrap();
+        assert_eq!(usage.run.as_deref(), Some("agy:usage"));
+        assert_eq!(usage.unavailable, None);
     }
 }

@@ -329,6 +329,9 @@ struct RunLoop<'r> {
     /// (updated when a parked/live run advances to a steered turn).
     active_prompt: String,
     active_message_id: String,
+    /// Harness-native session id observed in this run (used to scope recorded
+    /// Antigravity ACP `messageId`s in `NativeStore`).
+    current_session_id: Option<String>,
 }
 
 /// The visible text a turn's tally keeps for the no-progress fingerprint.
@@ -482,6 +485,7 @@ impl<'r> RunLoop<'r> {
             goal_tally: Default::default(),
             active_prompt,
             active_message_id,
+            current_session_id: None,
         }
     }
 
@@ -971,6 +975,51 @@ impl<'r> RunLoop<'r> {
     /// transient. A helper that is down hard fails the retry too and surfaces
     /// its crash text (the harness appends exit status + stderr).
     fn try_startup_retry(&mut self, event: &AgentEvent) -> bool {
+        // Antigravity per-turn `session/fork` fallback: when agy rejects the
+        // `messageId` (e.g. `-32602`) or is `< 1.5.28`, clear `pending_fork`,
+        // arm `PendingHandoff`, unbind the session, and retry once with a
+        // handoff brief before any error is published to the user.
+        if self.scope.harness_id == HarnessId::Antigravity
+            && self
+                .resume_state
+                .as_ref()
+                .is_some_and(|state| !state.startup_retry)
+            && !self.saw_session_started
+            && self.seg.folded.is_empty()
+            && !self.interrupted
+            && let AgentEvent::Done {
+                status: DoneStatus::Errored,
+                error: Some(err),
+                ..
+            } = event
+            && let Some(reason) = err.strip_prefix(cypher_harness::agy::AGY_FORK_FALLBACK_PREFIX)
+            && let Some(retry) = self.retry_request.take()
+            && let Some(resume_state) = self.resume_state.take()
+        {
+            tracing::info!(
+                chat = %self.scope.chat_id,
+                %reason,
+                "Antigravity per-turn session/fork fell back; retrying with handoff brief"
+            );
+            let engine = SessionsEngine {
+                inner: self.scope.inner.clone(),
+            };
+            engine.rebind_harness_session(self.scope.chat_id, None, self.scope.run_cwd);
+            if let Some(store) = self.scope.inner.native.get() {
+                store.update(self.scope.chat_id, |state| {
+                    state.pending_fork = None;
+                    state.agy_message_session = None;
+                    state.agy_message_ids.clear();
+                    state.pending_handoff = Some(crate::session::native::PendingHandoff {
+                        to: crate::session::native::RUNTIME_AGY.to_owned(),
+                        from: Some(crate::session::native::RUNTIME_AGY.to_owned()),
+                        since: 0,
+                    });
+                });
+            }
+            spawn_startup_retry(&self.scope, retry, resume_state);
+            return true;
+        }
         if self
             .resume_state
             .as_ref()
@@ -1049,6 +1098,9 @@ impl<'r> RunLoop<'r> {
                 session_id, cwd, ..
             } => {
                 self.saw_session_started = true;
+                if !session_id.is_empty() {
+                    self.current_session_id = Some(session_id.clone());
+                }
                 // The event's own cwd (where the harness actually created the
                 // session) scopes the stored id, not the request's.
                 inner.remember_harness_session(chat_id, session_id, cwd);
@@ -1057,6 +1109,9 @@ impl<'r> RunLoop<'r> {
                 session_id: Some(session_id),
                 ..
             } => {
+                if !session_id.is_empty() {
+                    self.current_session_id = Some(session_id.clone());
+                }
                 inner.remember_harness_session(chat_id, session_id, self.scope.run_cwd);
             }
             AgentEvent::InputRequested {
@@ -1090,18 +1145,49 @@ impl<'r> RunLoop<'r> {
             // The model's display name rides beside its id when a listing
             // named it (round 7, A12); the strip falls back to the id.
             AgentEvent::AssistantMessageCompleted {
-                model: Some(model), ..
-            } if !self
-                .seg
-                .models
-                .iter()
-                .any(|seen| seen.model == model.model && seen.requested == model.requested) =>
-            {
-                let mut model = model.clone();
-                if model.label.is_none() {
-                    model.label = inner.registry.model_label(&model.model);
+                model,
+                harness_message_id,
+                ..
+            } => {
+                if let Some(model) = model
+                    && !self
+                        .seg
+                        .models
+                        .iter()
+                        .any(|seen| seen.model == model.model && seen.requested == model.requested)
+                {
+                    let mut model = model.clone();
+                    if model.label.is_none() {
+                        model.label = inner.registry.model_label(&model.model);
+                    }
+                    self.seg.models.push(model);
                 }
-                self.seg.models.push(model);
+                // Record Antigravity's ACP `messageId` (agy 1.5.28+) against
+                // this assistant segment's doc entry id so fork/rewind can cut
+                // natively via `session/fork`.
+                if self.scope.harness_id == HarnessId::Antigravity
+                    && let Some(agy_msg_id) =
+                        harness_message_id.as_deref().filter(|s| !s.is_empty())
+                    && let Some(store) = inner.native.get()
+                {
+                    let session_id = self
+                        .current_session_id
+                        .clone()
+                        .or_else(|| inner.known_harness_session(chat_id).map(|(id, _)| id))
+                        .filter(|id| !id.is_empty());
+                    if let Some(session_id) = session_id {
+                        let entry_id = self.seg.entry_id.clone();
+                        store.update(chat_id, |state| {
+                            if state.agy_message_session.as_deref() != Some(session_id.as_str()) {
+                                state.agy_message_session = Some(session_id.clone());
+                                state.agy_message_ids.clear();
+                            }
+                            state
+                                .agy_message_ids
+                                .insert(entry_id, agy_msg_id.to_owned());
+                        });
+                    }
+                }
             }
             _ => {}
         }

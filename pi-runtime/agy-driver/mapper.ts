@@ -124,6 +124,14 @@ export class AgyMapper {
   private steers: { wait: "end" | "next"; replied: boolean; crossed: boolean }[] = [];
   /** A steer already crossed in the model call now streaming (one per call, `update`). */
   private callCrossed = false;
+  /** Latest agy ACP `messageId` (e.g. `"step-5"`, agy 1.5.28+) seen on chunks in the active assistant segment. */
+  private segmentAgyMessageId: string | undefined;
+  /**
+   * Queue of agy `messageId`s snapshotted at each segment boundary (`steered` or `done`), consumed in
+   * order by `Driver.completeMessage`. Snapshotting before `mapUpdate` processes the next segment's
+   * first chunk guarantees a steer boundary always records the PREVIOUS segment's `messageId`.
+   */
+  private completedAgyMessageIds: (string | undefined)[] = [];
 
   constructor(options: MapperOptions) {
     this.options = options;
@@ -149,6 +157,13 @@ export class AgyMapper {
     this.modelBusy = true;
     this.steers = [];
     this.callCrossed = false;
+    this.segmentAgyMessageId = undefined;
+    this.completedAgyMessageIds = [];
+  }
+
+  /** Consume the agy ACP `messageId` snapshotted for the assistant segment ending now. */
+  takeAgyMessageId(): string | undefined {
+    return this.completedAgyMessageIds.shift();
   }
 
   /** Whether a call was shown (its id has a row) — the driver's layer-4 check reads the hook record, not this. */
@@ -199,12 +214,14 @@ export class AgyMapper {
   private mapUpdate(update: Json): Line[] {
     switch (update?.sessionUpdate) {
       case "agent_message_chunk": {
+        if (typeof update.messageId === "string" && update.messageId) this.segmentAgyMessageId = update.messageId;
         const text = update.content?.type === "text" ? String(update.content.text ?? "") : "";
         if (!text) return [];
         this.turnText += text;
         return [event({ type: "textDelta", text })];
       }
       case "agent_thought_chunk": {
+        if (typeof update.messageId === "string" && update.messageId) this.segmentAgyMessageId = update.messageId;
         const text = update.content?.type === "text" ? String(update.content.text ?? "") : "";
         return text ? [event({ type: "reasoningDelta", text })] : [];
       }
@@ -354,6 +371,8 @@ export class AgyMapper {
   private steeredLine(): Line {
     // The turn's result keeps each answer its own paragraph (a reply list does not run on into the next).
     if (this.turnText && !this.turnText.endsWith("\n\n")) this.turnText += "\n\n";
+    this.completedAgyMessageIds.push(this.segmentAgyMessageId);
+    this.segmentAgyMessageId = undefined;
     const prev = this.current;
     return event({ type: "steered", assistantMessageId: prev, nextAssistantMessageId: this.rotate() });
   }
@@ -394,6 +413,8 @@ export class AgyMapper {
   }
 
   private endTurn(): void {
+    this.completedAgyMessageIds.push(this.segmentAgyMessageId);
+    this.segmentAgyMessageId = undefined;
     this.inFlight = [];
     this.turnText = "";
     this.compacting = false;

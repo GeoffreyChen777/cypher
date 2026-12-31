@@ -3,13 +3,13 @@
  * against Cypher's ONE command table (owner decision d-22766745f5: Cypher owns the `/` menu) and
  * the tool split (docs/development/agy-tool-split.md). One row per command, three columns:
  *
- * - `offered`: agy runs it in a Cypher chat. Only `/compact` (passed through as a prompt; the
+ * - `offered`: agy runs it in a Cypher chat. `/compact` and `/usage` (passed through as a prompt; the
  *   Rust harness's `agy::AGY_COMMANDS` start config `nativeCommands` must name exactly these, and
- *   the engine's table lists it as `agy:compact`, commands-v1.json). Every other one is refused
- *   when typed and named in the prompt line as "not here".
+ *   the engine's table lists them as `agy:compact` and `agy:usage`, commands-v1.json). Every other
+ *   one is refused when typed and named in the prompt line as "not here".
  * - `shared`: Cypher's table has a command of the same name, so the user does have `/<name>` in
- *   Cypher (Cypher's, not agy's): `/compact`, and `/goal` (the engine's goal, commands.md §3;
- *   agy's own `/goal` never runs). These may be mentioned; the mapper's command list keeps them.
+ *   Cypher (Cypher's, not agy's): `/compact`, `/usage`, and `/goal` (the engine's goal, commands.md
+ *   §3; agy's own `/goal` never runs). These may be mentioned; the mapper's command list keeps them.
  * - `instead`: what Cypher has for it, said when the user types it and in the prompt line.
  *
  * A command agy announces later that has no row is hidden and refused like an unshared row.
@@ -20,6 +20,7 @@ export type AgyCommandRow = { offered: boolean; shared: boolean; instead: string
 
 export const AGY_COMMAND_TABLE: Record<string, AgyCommandRow> = {
   compact: { offered: true, shared: true, instead: "" },
+  usage: { offered: true, shared: true, instead: "" },
   goal: { offered: false, shared: true, instead: "Cypher's own /goal runs here instead." },
   schedule: { offered: false, shared: false, instead: "Timed and recurring work is a Cypher routine, created in a Cypher workspace." },
   browser: { offered: false, shared: false, instead: "There is no browser agent in Cypher's Antigravity chats." },
@@ -39,7 +40,7 @@ export const AGY_COMMANDS = Object.keys(AGY_COMMAND_TABLE);
 export const AGY_OFFERED_COMMANDS = AGY_COMMANDS.filter((name) => AGY_COMMAND_TABLE[name]!.offered);
 
 /** The agy commands that are also Cypher commands, in Cypher's table order (commands-v1.json): the mapper's command list. */
-export const AGY_SHARED_COMMANDS = ["compact", "goal"].filter((name) => AGY_COMMAND_TABLE[name]?.shared);
+export const AGY_SHARED_COMMANDS = ["compact", "usage", "goal"].filter((name) => AGY_COMMAND_TABLE[name]?.shared);
 
 /** What the user reads when they type an agy command Cypher doesn't run. */
 export function refusedCommandText(name: string): string {

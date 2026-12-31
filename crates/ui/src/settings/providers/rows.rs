@@ -373,7 +373,7 @@ impl ProvidersPage {
         more
     }
 
-    /// The Antigravity (beta) group: its row from the host's `AgyStatus`,
+    /// The Antigravity group: its row from the host's `AgyStatus`,
     /// with Manage opening its dialog. `None` until the status is read, or
     /// from a host without Antigravity (an older engine).
     pub(super) fn antigravity_group(
@@ -400,7 +400,6 @@ impl ProvidersPage {
                     .items_center()
                     .gap(px(8.0))
                     .child(widgets::row_title(theme, "Antigravity").text_size(px(14.0)))
-                    .child(widgets::badge(theme, "Beta"))
                     .child(
                         status_pill(theme, state, label)
                             .debug_selector(|| "provider-agy-status".into()),

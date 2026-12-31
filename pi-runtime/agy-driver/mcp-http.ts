@@ -36,6 +36,8 @@ export interface McpHttpTool {
   name: string;
   description: string;
   inputSchema: unknown;
+  /** Optional MCP tool metadata (e.g. `{ "antigravity/alwaysLoad": true }` on agy 1.5.26+). */
+  _meta?: Record<string, unknown>;
 }
 
 export interface McpHttpServerOptions {

@@ -481,6 +481,7 @@ impl PiRun {
                     assistant_message_id: completed,
                     model: ev.get("message").and_then(answered_model),
                     usage: message_usage(usage),
+                    harness_message_id: None,
                 },
             )
             .await

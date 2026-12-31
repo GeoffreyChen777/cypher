@@ -2,7 +2,7 @@
 // page, read only. Every provider the device has is a row, in the desktop's
 // order and words (crates/ui/src/settings/providers/model.rs, on the shared
 // protocol/vectors/provider-rows-v1.json): Claude Code, the subscription
-// sign-ins, Antigravity (beta, whose detail is AntigravityDetailView), then
+// sign-ins, Antigravity (whose detail is AntigravityDetailView), then
 // the gateways. The phone never connects or signs a provider in
 // (docs/design/antigravity.md §Q7): that is done on the computer.
 
@@ -277,7 +277,7 @@ struct ProviderStateMark: View {
     }
 }
 
-/// The Antigravity row: its name with a Beta mark, its state and caption
+/// The Antigravity row: its name, its state and caption
 /// (`AntigravityStatus.rowStatus`, `rowDetail`).
 struct AntigravityProviderRow: View {
     let status: AntigravityStatus
@@ -286,12 +286,6 @@ struct AntigravityProviderRow: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text("Antigravity")
-                Text("Beta")
-                    .font(.caption2)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .overlay(Capsule().stroke(Theme.textMuted.opacity(0.4)))
-                    .foregroundStyle(Theme.textMuted)
                 Spacer(minLength: 8)
                 ProviderStateMark(state: status.rowStatus.state, label: status.rowStatus.label)
             }

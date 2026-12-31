@@ -83,6 +83,18 @@ export const AGY_POINTERS = {
   listing: `This tool is turned off in Cypher. List, find and search files with ${BASH} (\`ls\`, \`find\`, \`rg\`).`,
   marketplace: "The plugin marketplace and plugin accounts are not available in Cypher.",
   browser: `There is no browser in Cypher's Antigravity chats. Use search_web, or fetch a page with \`curl\` through ${BASH}.`,
+  plan: "Plan mode is not available in Cypher. Write your plan directly in a message, or use update_steps to track steps.",
+  memory: (cypherTools: readonly string[]) =>
+    cypherTools.includes("memory")
+      ? `Antigravity's built-in memory tools are not available in Cypher. Use ${AGY_CYPHER_PREFIX}memory instead.`
+      : "Antigravity's built-in memory tools are not available in Cypher. Cypher manages its own memory.",
+  bots: "Antigravity's built-in bot tools are not available in Cypher. Use Cypher's Workspace tools instead.",
+  computer: (cypherTools: readonly string[]) => {
+    const cu = cypherTools.filter((tool) => tool.startsWith("desktop_"));
+    return cu.length
+      ? `Antigravity's built-in desktop tools are not available in Cypher. Use Cypher's Computer Use tools (${cu.map((tool) => `${AGY_CYPHER_PREFIX}${tool}`).join(", ")}) instead.`
+      : "Antigravity's built-in desktop tools are not available in Cypher. Enable Computer Use in Cypher if you need desktop control.";
+  },
 } as const;
 
 /** Kept for the hook's answer to a call inside one of agy's own subagents (driver.ts). */
@@ -110,9 +122,14 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   // does. Decided as Pi's web_search through the tool gate (the owner's web setting; asked once per chat,
   // "Allow for this chat" holds), not as a read and not on every call (owner's decision, round 7 A7).
   code_search: { as: "tool", pi: "web_search" },
-  // Images land in the conversation's artifact folder (agy's own scratch, writable like the
-  // workspace: driver.ts `artifactDir`); the reference images it is given are reads.
+  // Images and generated audio land in the conversation's artifact folder (agy's own scratch,
+  // writable like the workspace: driver.ts `artifactDir`); any reference images are reads.
   generate_image: { as: "image", reads: ["ImagePaths"] },
+  generate_music: { as: "image", reads: [] },
+  generate_speech: { as: "image", reads: [] },
+  // Deprecated file-edit tools kept as writes for older/compatibility registries.
+  multi_replace_file_content: { as: "files", pi: "edit", capability: "write", path: ["TargetFile", "Path", "FilePath"] },
+  notebook_edit: { as: "files", pi: "edit", capability: "write", path: ["Path", "NotebookPath", "TargetFile"] },
   // MCP resources: Cypher's own server has none; an owner server's go through Pi's tool gate.
   list_resources: { as: "resource", server: ["ServerName"] },
   read_resource: { as: "resource", server: ["ServerName"] },
@@ -137,14 +154,28 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   // the shell pointer rather than a card on every call (owner's recommendation, round 6 A7).
   read_terminal: { as: "deny", reason: AGY_POINTERS.shell },
   manage_task: { as: "deny", reason: AGY_POINTERS.task },
+  wait: { as: "deny", reason: AGY_POINTERS.task },
   invoke_subagent: { as: "deny", reason: AGY_POINTERS.subagent },
   define_subagent: { as: "deny", reason: AGY_POINTERS.subagent },
   manage_subagents: { as: "deny", reason: AGY_POINTERS.subagent },
   send_message: { as: "deny", reason: AGY_POINTERS.subagent },
   manage_inbox: { as: "deny", reason: AGY_POINTERS.subagent },
   swarm: { as: "deny", reason: AGY_POINTERS.subagent },
+  post_message: { as: "deny", reason: AGY_POINTERS.subagent },
+  read_board: { as: "deny", reason: AGY_POINTERS.subagent },
+  swarm_wait: { as: "deny", reason: AGY_POINTERS.subagent },
   run_workflow: { as: "deny", reason: AGY_POINTERS.workflow },
   schedule: { as: "deny", reason: AGY_POINTERS.schedule },
+  enter_plan_mode: { as: "deny", reason: AGY_POINTERS.plan },
+  exit_plan_mode: { as: "deny", reason: AGY_POINTERS.plan },
+  memory_read: { as: "deny", reason: AGY_POINTERS.memory },
+  memory_write: { as: "deny", reason: AGY_POINTERS.memory },
+  memory_delete: { as: "deny", reason: AGY_POINTERS.memory },
+  memory_search: { as: "deny", reason: AGY_POINTERS.memory },
+  list_bots: { as: "deny", reason: AGY_POINTERS.bots },
+  read_bot_status: { as: "deny", reason: AGY_POINTERS.bots },
+  send_bot_message: { as: "deny", reason: AGY_POINTERS.bots },
+  answer_bot_decision: { as: "deny", reason: AGY_POINTERS.bots },
   ask_permission: { as: "deny", reason: AGY_POINTERS.permission },
   ask_custom_permission: { as: "deny", reason: AGY_POINTERS.permission },
   list_permissions: { as: "deny", reason: AGY_POINTERS.permission },
@@ -156,6 +187,10 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   list_plugin_accounts: { as: "deny", reason: AGY_POINTERS.marketplace },
   browser: { as: "deny", reason: AGY_POINTERS.browser },
   browser_subagent: { as: "deny", reason: AGY_POINTERS.browser },
+  webview_browser: { as: "deny", reason: AGY_POINTERS.browser },
+  desktop: { as: "deny", reason: AGY_POINTERS.computer },
+  computer_sandbox_read: { as: "deny", reason: AGY_POINTERS.computer },
+  ask_fg_permission: { as: "deny", reason: AGY_POINTERS.computer },
 };
 
 /**

@@ -418,3 +418,34 @@ test("codemode results drop their status header (eager mcp_cypher_codemode and l
     { type: "toolResult", id: "owner_cm", isError: false, output: headerLike },
   );
 });
+
+test("1.5.28+ per-turn messageId capture: latest chunk messageId is snapshotted per segment across steers and turns", () => {
+  const m = mapper();
+  m.started({ sessionId: "s", model: "m", cwd: "/w" });
+
+  // Single turn with thought + multiple message chunks: latest messageId wins.
+  m.prompt(1);
+  m.update({ sessionUpdate: "agent_thought_chunk", messageId: "step-1", content: { type: "text", text: "hmm" } });
+  m.update({ sessionUpdate: "agent_message_chunk", messageId: "step-2", content: { type: "text", text: "hello" } });
+  m.update({ sessionUpdate: "agent_message_chunk", messageId: "step-3", content: { type: "text", text: " world" } });
+  m.reply(1, { stopReason: "end_turn" });
+  assert.equal(m.takeAgyMessageId(), "step-3");
+  assert.equal(m.takeAgyMessageId(), undefined);
+
+  // Mid-turn steer: segment 1 snapshots step-5 BEFORE segment 2's step-8 chunk arrives.
+  m.prompt(2);
+  m.update({ sessionUpdate: "agent_message_chunk", messageId: "step-5", content: { type: "text", text: "first part" } });
+  m.prompt(3);
+  m.reply(2, { stopReason: "end_turn" });
+  m.update({ sessionUpdate: "usage_update", used: 100, size: 1000 });
+  const steerLines = m.update({ sessionUpdate: "agent_message_chunk", messageId: "step-8", content: { type: "text", text: "second part" } });
+  assert.equal(steerLines[0].event.type, "steered");
+  assert.equal(m.takeAgyMessageId(), "step-5", "steered boundary captures previous segment's messageId");
+  m.reply(3, { stopReason: "end_turn" });
+  assert.equal(m.takeAgyMessageId(), "step-8", "turn end captures second segment's messageId");
+  assert.equal(m.takeAgyMessageId(), undefined);
+
+  // Parked send boundary pushes undefined and stays in sync.
+  m.parkedSend();
+  assert.equal(m.takeAgyMessageId(), undefined);
+});

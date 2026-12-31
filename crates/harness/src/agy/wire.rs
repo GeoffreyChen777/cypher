@@ -18,28 +18,35 @@ pub const AGY_LEVELS: [ReasoningLevel; 4] = [
 /// the driver is given the bare id.
 pub const MODEL_PREFIX: &str = "antigravity/";
 
-/// Cypher's effort as agy's `thought_level` (§Q5): `Minimal` is `low`; `Max`,
-/// `Ultra` and the legacy levels are `xhigh` (ACP offers no `max`).
+/// Cypher's effort as agy's `thought_level` (§Q5, updated for 1.5.31+ / 1.6.7):
+/// `Minimal` forwards `"minimal"` (which the 1.6.7+ driver maps to `"none"` when
+/// the active model offers it and safely downgrades to `"low"` otherwise, and
+/// which older drivers map to `"low"`). `Max`/`Ultra` and legacy high tiers
+/// forward `"max"` (mapped to `"max"` when offered, else `"xhigh"`, and `"xhigh"`
+/// on older drivers).
 pub fn agy_level(level: ReasoningLevel) -> &'static str {
     match level {
-        ReasoningLevel::Minimal | ReasoningLevel::Low => "low",
+        ReasoningLevel::Minimal => "minimal",
+        ReasoningLevel::Low => "low",
         ReasoningLevel::Medium => "medium",
         ReasoningLevel::High => "high",
-        ReasoningLevel::XHigh
-        | ReasoningLevel::Max
+        ReasoningLevel::XHigh => "xhigh",
+        ReasoningLevel::Max
         | ReasoningLevel::Ultra
         | ReasoningLevel::Ultracode
-        | ReasoningLevel::Ultrathink => "xhigh",
+        | ReasoningLevel::Ultrathink => "max",
     }
 }
 
 /// agy's `thought_level` value as Cypher's level (unknown: none).
 pub fn cypher_level(level: &str) -> Option<ReasoningLevel> {
     match level {
-        "minimal" | "low" => Some(ReasoningLevel::Low),
+        "none" | "minimal" => Some(ReasoningLevel::Minimal),
+        "low" => Some(ReasoningLevel::Low),
         "medium" => Some(ReasoningLevel::Medium),
         "high" => Some(ReasoningLevel::High),
-        "xhigh" | "max" => Some(ReasoningLevel::XHigh),
+        "xhigh" => Some(ReasoningLevel::XHigh),
+        "max" => Some(ReasoningLevel::Max),
         _ => None,
     }
 }
@@ -185,6 +192,10 @@ pub struct StartConfig {
     pub resume: Option<String>,
     /// The agy session to `session/fork` from (a fork's first run).
     pub fork_from: Option<String>,
+    /// Per-turn fork cut point (`agy` ACP `messageId`, e.g. `"step-5"`,
+    /// agy 1.5.28+ `_meta.jetbrains.air.fork.messageId`). Omitted for whole-
+    /// session forks.
+    pub fork_at: Option<String>,
     /// A locked profile's Cypher tools (Pi names); `None`: the chat's set.
     pub tools: Option<Vec<String>>,
     pub persist_session: bool,
@@ -229,6 +240,9 @@ impl StartConfig {
             "nativeCommands": super::AGY_COMMANDS,
         });
         if let Some(obj) = config.as_object_mut() {
+            if let Some(fork_at) = self.fork_at.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("forkAt".into(), json!(fork_at));
+            }
             if let Some(mode) = self.desktop_mode {
                 obj.insert("desktopMode".into(), json!(mode));
             }

@@ -1033,6 +1033,11 @@ pub enum AgentEvent {
         /// events carry none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<MessageUsage>,
+        /// Harness-native message identifier for this completed assistant
+        /// message (e.g. Antigravity ACP `messageId` `"step-5"` on agy 1.5.28+
+        /// for per-turn `session/fork`). Additive: older events carry none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_message_id: Option<String>,
     },
     ToolCall {
         id: String,
@@ -1222,6 +1227,7 @@ mod tests {
                 assistant_message_id: "a1".into(),
                 model: None,
                 usage: None,
+                harness_message_id: None,
             }
         );
         let ev = AgentEvent::AssistantMessageCompleted {
@@ -1232,6 +1238,7 @@ mod tests {
                 requested: Some("gpt-6-astra".into()),
             }),
             usage: None,
+            harness_message_id: None,
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(
@@ -1239,6 +1246,22 @@ mod tests {
             r#"{"type":"assistantMessageCompleted","assistantMessageId":"a1","model":{"model":"gpt-5.4","requested":"gpt-6-astra"}}"#
         );
         assert_eq!(serde_json::from_str::<AgentEvent>(&json).unwrap(), ev);
+
+        let with_harness_id = AgentEvent::AssistantMessageCompleted {
+            assistant_message_id: "a2".into(),
+            model: None,
+            usage: None,
+            harness_message_id: Some("step-5".into()),
+        };
+        let json2 = serde_json::to_string(&with_harness_id).unwrap();
+        assert_eq!(
+            json2,
+            r#"{"type":"assistantMessageCompleted","assistantMessageId":"a2","harnessMessageId":"step-5"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentEvent>(&json2).unwrap(),
+            with_harness_id
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ struct AntigravityStatus: Decodable, Equatable, Sendable {
         case (let version?, _, true):
             return "\(version) is older than this Cypher supports (\(minVersion ?? "1.5.25")). Update Antigravity."
         case (nil, let path?, true): return path
-        default: return "Not installed. Install it with Homebrew: brew install --cask antigravity"
+        default: return "Not installed. Install it with Homebrew: brew install --cask antigravity-cli"
         }
     }
 

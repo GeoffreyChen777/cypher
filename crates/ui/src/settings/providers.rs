@@ -230,7 +230,7 @@ pub struct ProvidersPage {
     task: Option<Task<()>>,
     /// The Claude row's Manage dialog is open.
     claude_dialog: bool,
-    /// The device's Antigravity (beta): its row's status and its Manage
+    /// The device's Antigravity: its row's status and its Manage
     /// dialog's body (Settings → Providers → Antigravity).
     antigravity: Entity<AntigravityControl>,
     /// The Antigravity row's Manage dialog is open.
@@ -929,7 +929,7 @@ impl ProvidersPage {
                 ));
                 first_group = false;
             }
-            // Antigravity (beta): a subscription sign-in like the others,
+            // Antigravity: a subscription sign-in like the others,
             // from the host's own status (it is not a Pi provider).
             if let Some(group) = self.antigravity_group(theme, first_group, cx) {
                 body = body.child(group);

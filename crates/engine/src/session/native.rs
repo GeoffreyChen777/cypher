@@ -108,6 +108,14 @@ pub struct ChatRuntimeState {
     pub sessions: BTreeMap<String, RuntimeSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_handoff: Option<PendingHandoff>,
+    /// The Antigravity session id that owns [`Self::agy_message_ids`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_message_session: Option<String>,
+    /// Cypher assistant doc entry id → Antigravity ACP `messageId` (e.g. `"step-5"`),
+    /// recorded as each assistant segment completes so historical fork/rewind can
+    /// natively truncate via `session/fork` `_meta.jetbrains.air.fork.messageId` (agy 1.5.28+).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agy_message_ids: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

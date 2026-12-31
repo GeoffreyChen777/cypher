@@ -1,4 +1,4 @@
-//! Settings → Providers → Antigravity (beta) (docs/design/antigravity.md §Q2,
+//! Settings → Providers → Antigravity (docs/design/antigravity.md §Q2,
 //! §Q7): status, the off-by-default switch (the desktop's Connect turns it
 //! on, Disconnect off), Cypher's agy plugin
 //! (Connect/Disconnect) and agy's own sign-in. Cypher never sees a

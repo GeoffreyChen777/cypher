@@ -99,7 +99,7 @@ final class CommandsTableTests: XCTestCase {
         let root = try vector()
         let rows = try commands("table, Antigravity", in: root)
         XCTAssertTrue(SlashMenu.isTable(rows))
-        for name in ["compact", "explain", "scripts"] {
+        for name in ["compact", "usage", "explain", "scripts"] {
             let row = try XCTUnwrap(rows.first { $0.name == name }, name)
             XCTAssertTrue(SlashMenu.enabled(row), name)
             XCTAssertNil(row.unavailable, name)
@@ -144,8 +144,8 @@ final class CommandsTableTests: XCTestCase {
                 }
             }
         }
-        // agy: /fast, /export-html, /subagent-config; Claude: the last two.
-        XCTAssertEqual(hidden, 5)
+        // agy: /fast, /export-html, /subagent-config; Claude: /export-html, /subagent-config, /usage; Pi: /usage.
+        XCTAssertEqual(hidden, 7)
     }
 
     func testChoicesComeFromTheRowAndGreyedRowsOpenNone() throws {

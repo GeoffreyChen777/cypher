@@ -172,6 +172,7 @@ fn rig_at(dir: &Path, plan: Plan) -> Rig {
                 usage: Some(MessageUsage {
                     total_tokens: 1_000,
                 }),
+                harness_message_id: None,
             })
             .unwrap();
             tx.send(support::done(&session)).unwrap();

@@ -411,3 +411,26 @@ test("cancellation: notifications/cancelled AND HTTP connection close both abort
   req.destroy();
   await abort2;
 });
+
+test("tools/list preserves optional _meta (antigravity/alwaysLoad) for eager tools and omits it for lazy tools", async (t) => {
+  const srv = new McpHttpServer({
+    listTools: () => [
+      { name: "bash", description: "Run shell commands", inputSchema: { type: "object" }, _meta: { "antigravity/alwaysLoad": true } },
+      { name: "list_projects", description: "List projects", inputSchema: { type: "object" } },
+    ],
+    callTool: async () => ({ content: [] }),
+  });
+  await srv.listen();
+  t.after(() => srv.close());
+
+  const res = await fetch(srv.url, {
+    method: "POST",
+    headers: { authorization: `Bearer ${srv.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  const byName = Object.fromEntries(body.result.tools.map((tool) => [tool.name, tool]));
+  assert.deepEqual(byName.bash._meta, { "antigravity/alwaysLoad": true });
+  assert.equal("_meta" in byName.list_projects, false);
+});

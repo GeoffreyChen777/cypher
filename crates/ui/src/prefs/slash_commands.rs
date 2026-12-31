@@ -29,6 +29,7 @@ impl Global for ShownSlashCommands {}
 /// which an older host's menu always offers as the composer's own actions.
 pub const SHOWN_BY_DEFAULT: &[&str] = &[
     "compact",
+    "usage",
     "goal",
     "fast",
     "scripts",
@@ -178,7 +179,7 @@ pub fn placement(name: &str) -> Placement {
     let name = name.to_ascii_lowercase();
     let at = |group, advanced| Placement { group, advanced };
     match name.as_str() {
-        "compact" | "export-html" | "explain" | "memory" => at(Conversation, false),
+        "compact" | "usage" | "export-html" | "explain" | "memory" => at(Conversation, false),
         "permissions" | "goal" | "fast" | "scripts" | "orchestrate" => at(AgentModes, false),
         "subagent-config" => at(Subagents, true),
         "subagents" => at(Subagents, false),
@@ -205,6 +206,7 @@ pub fn icon(name: &str) -> &'static str {
     let name = name.to_ascii_lowercase();
     match name.as_str() {
         "compact" => icons::FOLD_VERTICAL,
+        "usage" => icons::PULSE,
         "export-html" => icons::ARCHIVE_UP_MINIMALISTIC,
         "permissions" => icons::SHIELD_CHECK,
         "memory" => icons::BOOK,
@@ -328,6 +330,7 @@ mod tests {
             names(&[
                 "goal",
                 "compact",
+                "usage",
                 "fast",
                 "scripts",
                 "orchestrate",
@@ -354,6 +357,7 @@ mod tests {
             shown,
             names(&[
                 "compact",
+                "usage",
                 "goal",
                 "fast",
                 "orchestrate",
@@ -369,6 +373,7 @@ mod tests {
     fn commands_get_icons_for_what_they_act_on() {
         let cases = [
             ("compact", icons::FOLD_VERTICAL),
+            ("usage", icons::PULSE),
             ("export-html", icons::ARCHIVE_UP_MINIMALISTIC),
             ("explain", icons::DOCUMENT),
             ("goal", icons::FLAG),
@@ -400,6 +405,7 @@ mod tests {
         use CommandGroup::*;
         let cases = [
             ("compact", Conversation, false),
+            ("usage", Conversation, false),
             ("export-html", Conversation, false),
             ("explain", Conversation, false),
             ("goal", AgentModes, false),

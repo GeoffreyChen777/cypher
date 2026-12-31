@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { Driver } from "./driver.ts";
+import { AGY_ALWAYS_LOAD_META, Driver, isEagerCypherTool } from "./driver.ts";
 import { AgyMapper } from "./mapper.ts";
 import { AgyPolicy } from "./policy-host.ts";
 import { agyResolvedCall } from "./tool-kinds.ts";
@@ -341,4 +341,34 @@ test("mcp_cypher_bash and mcp_cypher_request_permission ask the owner inside Pre
   );
   assert.equal(permStopRes.decision, "deny");
   assert.equal(permStop.aborted(), 1);
+});
+
+test("1.5.26+ tiered MCP eager/lazy: core Cypher tools carry _meta['antigravity/alwaysLoad']: true while low-frequency workspace/history tools omit it", async () => {
+  const { driver } = makeDriver({
+    tools: [
+      { name: "bash", description: "Run shell", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "request_permission", description: "Ask permission", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "codemode", description: "Run script", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "subagent", description: "Delegate", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "memory", description: "Memory", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "goal_complete", description: "Finish goal", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "desktop_act", description: "Desktop action", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "list_projects", description: "List workspace projects", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "save_routine", description: "Save routine", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "search_history", description: "Search history", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+      { name: "read_history", description: "Read history", parameters: { type: "object" }, async handler() { return { content: [] }; } },
+    ],
+  });
+
+  const listed = (await driver.socketRequest({ type: "tools/list" })).tools;
+  const byName = Object.fromEntries(listed.map((tool) => [tool.name, tool]));
+
+  for (const eager of ["bash", "request_permission", "codemode", "subagent", "memory", "goal_complete", "desktop_act"]) {
+    assert.equal(isEagerCypherTool(eager), true, eager);
+    assert.deepEqual(byName[eager]._meta, AGY_ALWAYS_LOAD_META, `${eager} should be eager`);
+  }
+  for (const lazy of ["list_projects", "save_routine", "search_history", "read_history"]) {
+    assert.equal(isEagerCypherTool(lazy), false, lazy);
+    assert.equal("_meta" in byName[lazy], false, `${lazy} should remain lazy`);
+  }
 });

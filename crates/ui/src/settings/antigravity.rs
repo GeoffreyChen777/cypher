@@ -1,4 +1,4 @@
-//! Settings → Providers → Antigravity (beta) (docs/design/antigravity.md §Q2,
+//! Settings → Providers → Antigravity (docs/design/antigravity.md §Q2,
 //! §Q7, §9): the Antigravity row of the Providers page and its Manage
 //! dialog.
 //!
@@ -86,7 +86,7 @@ pub fn install_line(status: &AgyStatus) -> String {
             status.min_version.as_deref().unwrap_or("1.5.25")
         ),
         (None, Some(path), true) => path.clone(),
-        _ => "Not installed. Install it with Homebrew: brew install --cask antigravity".into(),
+        _ => "Not installed. Install it with Homebrew: brew install --cask antigravity-cli".into(),
     }
 }
 
@@ -795,7 +795,7 @@ mod tests {
         let s = status(serde_json::json!({"signedIn": false}));
         assert_eq!(account_line(&s), "Signed out");
         let s = status(serde_json::json!({"installed": false, "agyPath": null, "version": null}));
-        assert!(install_line(&s).contains("brew install --cask antigravity"));
+        assert!(install_line(&s).contains("brew install --cask antigravity-cli"));
         let s = status(serde_json::json!({"version": "1.4.0", "supported": false}));
         assert!(install_line(&s).starts_with("1.4.0 is older"));
     }

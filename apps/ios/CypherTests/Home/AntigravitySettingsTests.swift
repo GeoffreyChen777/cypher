@@ -39,7 +39,7 @@ final class AntigravitySettingsTests: XCTestCase {
             "To sign in, run agy acp --login on the computer, or use Sign in in its Settings → Providers → Antigravity."
         )
         s = try status(#", "installed": false, "agyPath": null, "version": null"#)
-        XCTAssertTrue(s.installLine.contains("brew install --cask antigravity"))
+        XCTAssertTrue(s.installLine.contains("brew install --cask antigravity-cli"))
         s = try status(#", "version": "1.4.0", "supported": false"#)
         XCTAssertTrue(s.installLine.hasPrefix("1.4.0 is older"))
     }
