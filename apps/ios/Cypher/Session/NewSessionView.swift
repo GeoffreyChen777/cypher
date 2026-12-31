@@ -28,6 +28,7 @@ struct NewSessionView: View {
     private let harness = "pi"
     @AppStorage("newSessionPiModels") private var storedModels = "{}"
     @AppStorage("newSessionReasoning") private var storedReasoning = ""
+    @AppStorage("newSessionModelOptions") private var storedModelOptions = "{}"
 
     @State private var draft = ""
     @State private var showPicker = false
@@ -102,6 +103,18 @@ struct NewSessionView: View {
         if selectedModel.reasoningLevels.isEmpty { return nil }
         if selectedModel.reasoningLevels.contains(storedReasoning) { return storedReasoning }
         return HarnessCatalog.defaultReasoning(for: selectedModel)
+    }
+
+    private var currentModelOptions: [String: JSONValue] {
+        let raw = (try? JSONDecoder().decode([String: JSONValue].self, from: Data(storedModelOptions.utf8))) ?? [:]
+        guard let selectedModel else { return raw }
+        return HarnessCatalog.prunedModelOptions(raw, for: selectedModel)
+    }
+
+    private func rememberModelOptions(_ options: [String: JSONValue]) {
+        if let data = try? JSONEncoder().encode(options), let json = String(data: data, encoding: .utf8) {
+            storedModelOptions = json
+        }
     }
 
     // `body` is split into layers (layout → sheets → lifecycle) so each
@@ -305,21 +318,6 @@ struct NewSessionView: View {
                 guard let targetDeviceId else { return }
                 await catalog.load(deviceId: targetDeviceId, fetch: model.listChatModels)
             }
-            .sheet(isPresented: $showPicker) {
-                ModelPickerSheet(
-                    models: models, modelId: selectedModel?.id ?? "", reasoning: reasoning,
-                    loading: catalog.loading, onRefresh: { catalogRevision += 1 },
-                    antigravityNote: targetDeviceId.flatMap { model.antigravityNotes[$0] },
-                    // Said once: an agy pick says it above the composer.
-                    antigravityControlNote: antigravityControlNote == nil
-                        ? HarnessCatalog.antigravityControlNote(
-                            targetDeviceId.flatMap { model.antigravityControl[$0] }) : nil,
-                    permissionsDeviceId: targetDeviceId
-                ) { id, level in
-                    rememberModel(id)
-                    storedReasoning = level ?? ""
-                }
-            }
             .sheet(isPresented: $showPermissions, onDismiss: { catalogRevision += 1 }) {
                 PermissionSettingsView(deviceId: targetDeviceId)
             }
@@ -375,11 +373,38 @@ struct NewSessionView: View {
                 onRemoveAttachment: { id in attachments.removeAll { $0.id == id } },
                 mentions: mentionEditor
             ) {
-                // One chip for the model and its thinking level (it rides
-                // right of the shell's attach button).
-                ModelChip(model: selectedModel, reasoning: reasoning) {
+                // One chip for the model, its thinking level and active model
+                // options (it rides right of the shell's attach button).
+                ModelChip(model: selectedModel, reasoning: reasoning, modelOptions: currentModelOptions) {
                     focused = false
                     showPicker = true
+                }
+                .modelPickerPresentation(
+                    isPresented: $showPicker,
+                    usePopover: usesTabletCanvasHeader
+                ) { style in
+                    ModelPickerSheet(
+                        models: models,
+                        modelId: selectedModel?.id ?? "",
+                        reasoning: reasoning,
+                        modelOptions: currentModelOptions,
+                        loading: catalog.loading,
+                        presentationStyle: style,
+                        onRefresh: { catalogRevision += 1 },
+                        antigravityNote: targetDeviceId.flatMap { model.antigravityNotes[$0] },
+                        // Said once: an agy pick says it above the composer.
+                        antigravityControlNote: antigravityControlNote == nil
+                            ? HarnessCatalog.antigravityControlNote(
+                                targetDeviceId.flatMap { model.antigravityControl[$0] })
+                            : nil,
+                        permissionsDeviceId: targetDeviceId
+                    ) { id, level, options in
+                        rememberModel(id)
+                        storedReasoning = level ?? ""
+                        let picked = models.first { $0.id == id }
+                        let pruned = picked.map { HarnessCatalog.prunedModelOptions(options, for: $0) } ?? options
+                        rememberModelOptions(pruned)
+                    }
                 }
             }
         }
@@ -581,7 +606,8 @@ struct NewSessionView: View {
         guard let space, canSend, let selectedModel else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         busy = true
-        let config = HarnessCatalog.newChatConfig(selectedModel.id, harness: harness, reasoning: reasoning)
+        let config = HarnessCatalog.newChatConfig(
+            selectedModel.id, harness: harness, reasoning: reasoning, modelOptions: currentModelOptions)
         Task { @MainActor in
             defer { busy = false }
             guard let sessions = await loadReferences(prompt) else { return }
@@ -629,7 +655,8 @@ struct NewSessionView: View {
         guard canSend, let selectedModel else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         busy = true
-        let config = HarnessCatalog.newChatConfig(selectedModel.id, harness: harness, reasoning: reasoning)
+        let config = HarnessCatalog.newChatConfig(
+            selectedModel.id, harness: harness, reasoning: reasoning, modelOptions: currentModelOptions)
         Task { @MainActor in
             defer { busy = false }
             guard let sessions = await loadReferences(prompt) else { return }

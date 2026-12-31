@@ -5,12 +5,15 @@ import SwiftUI
 // MARK: - Composer chip
 
 /// The composer's picker trigger chip: optional brand mark, label, an
-/// optional quieter detail, chevron. The model chip carries the thinking
-/// level as its detail ("Claude Opus 5 · High"), so one chip opens both.
+/// optional quieter detail, and an optional trailing chevron. The model chip
+/// omits the chevron to match the desktop `trigger_chip`'s quiet chrome and
+/// carries its reasoning + active model options as the muted suffix
+/// ("Claude Opus 5.5 · High · Fast").
 struct ComposerChip: View {
     let label: String
     var detail: String?
     var badgeHarness: String?
+    var showsChevron = true
     let action: () -> Void
 
     var body: some View {
@@ -32,9 +35,11 @@ struct ComposerChip: View {
                         .foregroundStyle(Theme.textMuted)
                         .lineLimit(1)
                 }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.textFaint)
+                if showsChevron {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Theme.textFaint)
+                }
             }
             .padding(.horizontal, 13)
             .frame(height: 40)
@@ -46,21 +51,31 @@ struct ComposerChip: View {
 }
 
 /// The one model chip both composers show: the provider's mark, the model
-/// and, when it takes one, its thinking level.
+/// and, when applicable, its concise traits suffix (thinking level + active
+/// non-baseline model options), without a trailing chevron.
 struct ModelChip: View {
     let model: ModelInfo?
     /// Shown while no catalog model matches (a configured id, or nothing).
     var fallbackLabel = "Select model"
     let reasoning: String?
+    var modelOptions: [String: JSONValue] = [:]
     let action: () -> Void
+
+    private var traitsSuffix: String? {
+        HarnessCatalog.modelChipTraitsSuffix(
+            model: model,
+            reasoning: reasoning,
+            selections: modelOptions)
+    }
 
     var body: some View {
         ComposerChip(
             label: model?.label ?? fallbackLabel,
-            detail: reasoning.map(HarnessCatalog.reasoningLabel),
+            detail: traitsSuffix,
             badgeHarness: model.flatMap {
                 HarnessCatalog.providerBadgeHarness(HarnessCatalog.providerId(of: $0.id))
             },
+            showsChevron: false,
             action: action
         )
         .accessibilityIdentifier("model-chip")

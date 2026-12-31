@@ -92,7 +92,7 @@ final class AntigravityTests: XCTestCase {
         XCTAssertTrue(
             HarnessCatalog.chatModelAvailable(pi + rows, model: "gemini-4-hydrogen", harness: "antigravity"))
         XCTAssertFalse(HarnessCatalog.chatModelAvailable(pi, model: "gemini-4-hydrogen", harness: "antigravity"))
-        XCTAssertEqual(HarnessCatalog.defaultReasoning(for: rows[0]), "xhigh")
+        XCTAssertEqual(HarnessCatalog.defaultReasoning(for: rows[0]), "high")
     }
 
     /// The host's failure texts (cypher-harness `AGY_NEEDS_SIGN_IN`,
