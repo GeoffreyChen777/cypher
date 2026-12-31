@@ -5,8 +5,10 @@
 #
 # Stages:
 #   fmt          cargo fmt --check
-#   lint         crate layering, Python byte-compile, shell syntax and ShellCheck,
-#                node --check, and clippy over the headless crate set
+#   lint         scripts-lint and rust-lint
+#   scripts-lint crate layering, Python byte-compile, shell syntax and
+#                ShellCheck, and node --check
+#   rust-lint    clippy over the headless crate set
 #   rust         rust-test and rust-build
 #   rust-test    the headless crate tests
 #   rust-vectors Rust counterpart for Swift-only protocol changes
@@ -20,13 +22,20 @@
 #   macos-lint   workspace clippy (gpui included)
 #   macos-test   icon, desktop UI (cypher-ui) tests, and desktop-control release link
 #   macos-vectors  standalone Swift counterpart for Rust-only protocol changes
-#   ios          swift-format, simulator unit tests and an offline launch with the
-#                Xcode pinned in .xcode-version
+#   ios          iOS (macOS only): ios-lint and ios-test with the Xcode pinned
+#                in .xcode-version
+#   ios-lint     swift-format lint (strict) over the iOS app and tests
+#   ios-test     simulator unit tests and an offline launch with the pinned Xcode
 #   all          fmt lint rust edge scripts runtime workflows, plus macos on macOS
 #
-# CI runs rust-test, rust-build, macos-lint and macos-test as separate jobs:
-# each builds the workspace with a different feature set, so side by side they
-# finish sooner than one after another.
+# CI consolidates checks into six jobs that each depend only on Changed areas:
+# Repo checks (workflows, scripts-lint, scripts, and conditional edge, runtime
+# and installer), Runtime sandbox (Linux x64/arm64), Lint and test (Linux)
+# (fmt, rust-lint, rust-test, rust-build and conditional rust-vectors on one
+# Cargo cache), Lint and test (macOS) (fmt, macos-lint, macos-test and
+# conditional macos-vectors on one Cargo cache, entering the macos-26 queue
+# immediately with no Linux pre-gate) and Lint and test (iOS) (ios-lint and
+# ios-test).
 #
 # On a Mac, scripts/check-linux.sh runs the Linux-dependent stages in Docker.
 #
@@ -66,14 +75,22 @@ stage_fmt() {
   run "$CARGO" fmt --all --check
 }
 
-stage_lint() {
+stage_scripts_lint() {
   run "$PYTHON" scripts/ci/check-crate-layers.py
   run "$PYTHON" -W error -m compileall -q scripts
   each 'scripts/*.sh' bash -n
   run sh -n apps/edge/src/install.sh
   each '*.mjs' "$NODE" --check
   run bash scripts/ci/shellcheck.sh
+}
+
+stage_rust_lint() {
   run "$CARGO" clippy --locked --no-default-features "${HEADLESS[@]}" --all-targets -- -D warnings
+}
+
+stage_lint() {
+  stage_scripts_lint
+  stage_rust_lint
 }
 
 # Every headless crate in one invocation, so each is compiled once.
@@ -210,15 +227,28 @@ stage_macos() {
   stage_macos_test
 }
 
-stage_ios() {
-  # The Xcode pinned in .xcode-version, as in CI: swift-format's output and
-  # the compiler's verdicts differ between toolchain versions.
+# The Xcode pinned in .xcode-version, as in CI: swift-format's output and
+# the compiler's verdicts differ between toolchain versions.
+select_ios_xcode() {
   local selected
   selected="$(bash scripts/ci/select-xcode.sh)" || return 1
   export DEVELOPER_DIR="${selected##*DEVELOPER_DIR=}"
+}
+
+stage_ios_lint() {
+  select_ios_xcode
   run xcrun swift-format lint --strict --recursive --parallel apps/ios/Cypher apps/ios/CypherTests \
     apps/ios/CypherUITests
+}
+
+stage_ios_test() {
+  select_ios_xcode
   run bash scripts/ci/ios-unit-tests.sh
+}
+
+stage_ios() {
+  stage_ios_lint
+  stage_ios_test
 }
 
 stage_all() {
@@ -237,15 +267,16 @@ for stage in "$@"; do
   # The child has an explicit target, so it never re-enters the wrapper.
   # Keep the lease through tests and all follow-up uses of their binaries.
   case "$stage" in
-    lint|rust|rust-test|rust-build|rust-vectors|macos|macos-lint|macos-test|all)
+    lint|rust-lint|rust|rust-test|rust-build|rust-vectors|macos|macos-lint|macos-test|all)
       if cypher_cache_enabled rust; then
         python3 scripts/ci/build_cache.py run verify bash scripts/check.sh "$stage"
         continue
       fi ;;
   esac
   case "$stage" in
-    fmt | lint | rust | rust-test | rust-build | edge | scripts | runtime | workflows | macos | \
-      macos-lint | macos-test | macos-vectors | rust-vectors | ios | all)
+    fmt | lint | scripts-lint | rust-lint | rust | rust-test | rust-build | edge | scripts | \
+      runtime | workflows | macos | macos-lint | macos-test | macos-vectors | rust-vectors | \
+      ios | ios-lint | ios-test | all)
       "stage_${stage//-/_}"
       ;;
     *) echo "unknown stage: $stage (run without arguments for the list)" >&2; exit 2 ;;
