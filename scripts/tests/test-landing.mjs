@@ -141,6 +141,7 @@ test("landing metadata, fallback links, install command, and non-player product 
   assert.ok(html.includes('property="og:url" content="https://letscypher.app/"'));
   assert.ok(html.includes('property="og:image" content="https://letscypher.app/assets/cypher-reel-poster.jpg"'));
   assert.ok(html.includes('name="twitter:card" content="summary_large_image"'));
+  assert.ok(html.includes('rel="icon" href="/assets/cypher-favicon.svg" type="image/svg+xml"'));
   assert.ok(html.includes('rel="icon" href="/assets/cypher-favicon-v4.png"'));
   assert.ok(html.includes('rel="apple-touch-icon" href="/assets/cypher-app-icon.png"'));
   assert.ok(html.includes('aria-live="polite"'));
