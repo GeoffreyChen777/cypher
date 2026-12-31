@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <style>
+    .bg { fill: #19191C; stroke: rgba(255,255,255,0.12); stroke-width: 24; }
+    .human { fill: #F7F5F1; }
+    .agents { fill: #A6A5AA; }
+    @media (prefers-color-scheme: light) {
+      .bg { fill: #F8F5F1; stroke: rgba(40,40,42,0.10); stroke-width: 24; }
+      .human { fill: #28282A; }
+      .agents { fill: #9D9996; }
+    }
+  </style>
+  <rect class="bg" x="12" y="12" width="1000" height="1000" rx="224" />
+  <g transform="translate(512 512) scale(1.16) translate(-512 -512)">
+    <path class="human" d="M 496 791.0890230020665 L 496 352.9109769979335 A 20 20 0 0 0 474.1818181818182 332.9937930886548 A 240 240 0 0 0 474.1818181818182 811.0062069113452 A 20 20 0 0 0 496 791.0890230020665 Z" />
+    <path class="agents" d="M 528 671.0890230020665 L 528 232.91097699793355 A 20 20 0 0 1 549.8181818181819 212.99379308865477 A 240 240 0 0 1 549.8181818181819 691.0062069113452 A 20 20 0 0 1 528 671.0890230020665 Z" />
+  </g>
+</svg>

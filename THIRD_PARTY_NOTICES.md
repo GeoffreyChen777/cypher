@@ -58,4 +58,10 @@ The iOS app typesets math with SwiftMath, pinned in
 | Latin Modern Math and TeX Gyre Termes Math fonts (bundled by SwiftMath) | 1.7.3 | GUST Font License | https://github.com/mgriebling/SwiftMath |
 | XITS, Asana, Euler, Fira, Garamond, KpMath, Lete Sans, Libertinus and Noto Sans Math fonts (bundled by SwiftMath) | 1.7.3 | SIL Open Font License 1.1 | https://github.com/mgriebling/SwiftMath |
 
+The landing page (`apps/landing/public`) bundles the following web fonts.
+
+| Component | Version | License | Source |
+| --- | --- | --- | --- |
+| Geist and Geist Mono (`geist-var.woff2`, `geist-mono-latin.woff2`) | 1.x | SIL Open Font License 1.1 | https://github.com/vercel/geist-font |
+
 The full Cypher distribution remains licensed under the terms in `LICENSE`.
