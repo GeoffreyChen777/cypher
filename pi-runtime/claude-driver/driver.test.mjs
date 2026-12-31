@@ -818,7 +818,11 @@ test("bash: `sleep 30 &` survives its call (recorded, not exited), interrupt lea
     assert.deepEqual(lines().at(-1), { op: "exit", pgid: spawned.pgid });
     assert.deepEqual(driver.groups.groups(), []);
   } finally {
-    if (alive(sleeper)) process.kill(sleeper, "SIGKILL");
+    try {
+      process.kill(sleeper, "SIGKILL");
+    } catch (error) {
+      if (error?.code !== "ESRCH") throw error;
+    }
   }
 });
 
