@@ -1,8 +1,9 @@
 # Packaging
 
-Inputs for the release packaging scripts: `cypher.png` (the shared app icon,
-also embedded by `crates/ui`) and `macos/` (the `Info.plist` template, the
-macOS icon variant and the dmg background).
+Inputs for the release packaging scripts: `AppIcon.icon/` (the canonical Apple
+Icon Composer bundle, kept byte-identical with `apps/ios/Cypher/AppIcon.icon/`),
+`cypher.png` (the shared 1024×1024 brand PNG, also embedded by `crates/ui`), and
+`macos/` (the `Info.plist` template and the dmg background).
 
 ## Linux
 
@@ -34,7 +35,8 @@ scripts/package-macos.sh    # → target/package/cypher-<version>-macos-<arch>.d
 ```
 
 Builds the release binary on a macOS host (gpui needs Metal; no cross-build
-from Linux), assembles `Cypher.app` (`packaging/macos/Info.plist` + icns), signs it
+from Linux), assembles `Cypher.app` (`packaging/macos/Info.plist` + compiled
+`Assets.car` and `AppIcon.icns`), signs it
 (ad-hoc unless `CODESIGN_IDENTITY` names a Developer ID), notarizes and staples
 when `NOTARY_KEY_PATH`/`NOTARY_KEY_ID`/`NOTARY_ISSUER_ID` are set, and wraps it
 in a dmg. The auto-update tarball contains `Cypher.app`. CI runs this on
@@ -42,30 +44,28 @@ in a dmg. The auto-update tarball contains `Cypher.app`. CI runs this on
 
 ### Icon
 
-The bundle icon comes from `packaging/macos/icon-1024.png`, the alpha-normalized
-macOS variant, rather than the shared `packaging/cypher.png`. The shared artwork
-already includes its outline and padding, but has near-opaque face pixels.
-macOS 26 interprets that translucency as a foreground symbol, adds a gray
-backplate, and shrinks the artwork inside it. The macOS variant restores the
-face to alpha 255 and removes faint background specks without resizing,
-cropping, redrawing, or changing visible RGB values. Actual edge antialiasing is
-retained; older macOS versions keep the existing outline.
+The bundle icon is compiled from `packaging/AppIcon.icon/` (Apple Icon Composer
+format, kept byte-identical with `apps/ios/Cypher/AppIcon.icon/`). It defines
+the Liquid Glass vector layers (`Human.svg` and `Agents.svg`) with explicit
+Light, Dark, and monochrome Tinted/Clear specializations so macOS 26 renders
+native Liquid Glass across all appearances without a gray backplate.
 
-After changing the shared artwork, regenerate and check the macOS variant:
+`scripts/package-macos.sh` runs Xcode's `actool` against
+`packaging/AppIcon.icon/` (`--app-icon AppIcon --minimum-deployment-target 12.0`),
+writing both `Contents/Resources/Assets.car` (macOS 26 `IconImageStack` plus
+macOS 12–15 `Icon Image` renditions up to 1024×1024) and
+`Contents/Resources/AppIcon.icns` (referenced by `Info.plist` via
+`CFBundleIconName = AppIcon` and `CFBundleIconFile = AppIcon`, and used as the
+DMG volume icon).
 
-```sh
-xcrun swift scripts/macos-icon.swift generate packaging/cypher.png packaging/macos/icon-1024.png
-xcrun swift scripts/macos-icon.swift test
-xcrun swift scripts/macos-icon.swift check packaging/cypher.png packaging/macos/icon-1024.png
-```
+`packaging/cypher.png` is the shared 1024×1024 sRGB RGBA brand PNG (the
+Cypher-Soft Light squircle framed at 824×824 with a clean opaque face and soft
+drop shadow), embedded by `crates/ui` for in-app cards and shown in `README.md`.
 
-This uses macOS ImageIO, without Pillow or additional packages. Packaging and
-macOS CI both reject a stale or unnormalized variant. `package-macos.sh`
-generates all five standard sizes and their Retina counterparts, then places
-`cypher.icns` at `Cypher.app/Contents/Resources/cypher.icns`. To build or test
-just the icon, without rebuilding Rust, touching an existing app, or signing:
+To compile or verify just the icon resources without rebuilding Rust, touching
+an existing app, or signing:
 
 ```sh
-bash scripts/package-macos.sh --icon-only /tmp/cypher.icns
+bash scripts/package-macos.sh --icon-only /tmp/cypher-icon-resources
 bash scripts/tests/test-macos-icon.sh
 ```

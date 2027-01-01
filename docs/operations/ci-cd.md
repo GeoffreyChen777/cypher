@@ -67,7 +67,7 @@ skipped, not as passed.
   `prototypes/`, `scripts/ops/`, standalone `scripts/tests/*-vectors.swift`
   runners (which still trigger `macos-vectors` without compiling Rust), and the
   macOS-only paths below (`MACOS_ONLY`: `crates/ui/`, `packaging/`,
-  `scripts/macos-icon.swift`, `scripts/package-macos.sh` and
+  `scripts/package-macos.sh` and
   `scripts/tests/test-macos-icon.sh`). The exceptions are the files headless
   Rust does embed or read in tests (`RUST_READS`): `apps/edge/src/install.sh`,
   `pi-runtime/agents/*`, `pi-runtime/claude-driver/models.json`,

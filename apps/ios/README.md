@@ -414,22 +414,19 @@ Run this command from the repository root.
 
 ### App icon
 
-iOS uses a dedicated **full-bleed, opaque RGB** icon. Do not copy the padded,
-transparent desktop artwork straight into `AppIcon.appiconset`: iOS supplies
-its own mask, and that padding produces an unwanted inset/border.
-The generator preserves the existing design, crops the opaque face to an
-undistorted square and fills its old transparent corners with the artwork's
-own background color. It does not change macOS or in-app image assets.
+The iOS app icon is compiled directly from `apps/ios/Cypher/AppIcon.icon/`
+(Apple Icon Composer format, kept byte-identical with `packaging/AppIcon.icon/`).
+Because `apps/ios/Cypher/` is a synchronized root group and
+`ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon` is set across Debug, Release, and
+`Development.xcconfig`, Xcode compiles `AppIcon.icon` automatically into
+`Assets.car` with native iOS 26 Liquid Glass layers (Default, Dark, Clear, and
+Tinted) plus standard fallback PNGs.
 
-```sh
-xcrun swift scripts/ios-icon.swift test
-xcrun swift scripts/ios-icon.swift generate packaging/cypher.png \
-  apps/ios/Cypher/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png
-xcrun swift scripts/ios-icon.swift check packaging/cypher.png \
-  apps/ios/Cypher/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png
-```
-
-Run these commands from the repository root.
+In-app brand artwork (`SignInView`, `NewSessionView`) uses the adaptive
+`CypherAppIcon.imageset` (`CypherAppIcon.png` for Light, byte-identical to
+`packaging/cypher.png`, and `CypherAppIcon-Dark.png` for Dark, framed at
+identical 824×824 squircle bounds inside 1024×1024). Cross-platform parity and
+`icon.json` invariants are checked by `scripts/ci/test_app_icon.py`.
 
 ### Connecting
 

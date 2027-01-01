@@ -11,7 +11,9 @@
     <key>CFBundleExecutable</key>
     <string>cypher</string>
     <key>CFBundleIconFile</key>
-    <string>cypher.icns</string>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>ai.mvp-lab.cypher</string>
     <key>CFBundleInfoDictionaryVersion</key>

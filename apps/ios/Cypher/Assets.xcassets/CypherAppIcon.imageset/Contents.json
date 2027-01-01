@@ -3,6 +3,16 @@
     {
       "filename" : "CypherAppIcon.png",
       "idiom" : "universal"
+    },
+    {
+      "appearances" : [
+        {
+          "appearance" : "luminosity",
+          "value" : "dark"
+        }
+      ],
+      "filename" : "CypherAppIcon-Dark.png",
+      "idiom" : "universal"
     }
   ],
   "info" : {

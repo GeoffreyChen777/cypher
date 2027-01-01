@@ -67,7 +67,6 @@ RUST_READS = (
 MACOS_ONLY = (
     "crates/ui/*",
     "packaging/*",
-    "scripts/macos-icon.swift",
     "scripts/package-macos.sh",
     "scripts/tests/test-macos-icon.sh",
 )
