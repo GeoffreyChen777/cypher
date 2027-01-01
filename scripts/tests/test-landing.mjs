@@ -76,11 +76,32 @@ function makeHarness({ fetchImpl, clipboardImpl, execCommandResult = true, isSec
   const appended = [];
   const timers = [];
 
+  const navLinks = [
+    "connections",
+    "execution",
+    "permissions",
+    "surfaces",
+    "workspace",
+    "install",
+  ].map((id) => {
+    const link = makeButton(id);
+    link.setAttribute("data-nav-section", id);
+    return link;
+  });
+  const navSections = Object.fromEntries(
+    ["connections", "execution", "permissions", "surfaces", "workspace", "install"].map((id) => [
+      id,
+      { id },
+    ])
+  );
+  const navObservers = [];
+
   const elementsById = {
     download: downloadNodes[0],
     "copy-status": copyStatus,
     "hero-film": film,
     "sound-toggle": soundToggle,
+    ...navSections,
   };
 
   const ctx = {
@@ -93,6 +114,7 @@ function makeHarness({ fetchImpl, clipboardImpl, execCommandResult = true, isSec
         if (sel === "[data-download]") return downloadNodes;
         if (sel === "[data-copy-command]") return [copyHero, copyLedger];
         if (sel === "[data-reveal]") return revealNodes;
+        if (sel === "[data-nav-section]") return navLinks;
         return [];
       },
       createElement(tag) {
@@ -117,15 +139,40 @@ function makeHarness({ fetchImpl, clipboardImpl, execCommandResult = true, isSec
     },
     navigator: clipboardImpl ? { clipboard: clipboardImpl } : {},
     IntersectionObserver: class {
-      constructor(cb) { this.cb = cb; }
-      observe(el) { this.cb([{ isIntersecting: true, target: el }]); }
+      constructor(cb, opts) {
+        this.cb = cb;
+        this.opts = opts;
+        this.observed = [];
+        navObservers.push(this);
+      }
+      observe(el) {
+        this.observed.push(el);
+        if (!el || !el.id) {
+          this.cb([{ isIntersecting: true, target: el }]);
+        }
+      }
       unobserve() {}
     },
     fetch: fetchImpl ?? (async () => ({ ok: true, text: async () => version })),
   };
 
   vm.runInNewContext(source, ctx);
-  return { versionNodes, downloadNodes, copyHero, copyLedger, copyStatus, soundToggle, film, docClasses, revealClasses, appended, timers };
+  return {
+    versionNodes,
+    downloadNodes,
+    copyHero,
+    copyLedger,
+    copyStatus,
+    soundToggle,
+    film,
+    docClasses,
+    revealClasses,
+    appended,
+    timers,
+    navLinks,
+    navSections,
+    navObservers,
+  };
 }
 
 test("landing metadata, fallback links, install command, and non-player product design invariants", () => {
@@ -284,4 +331,60 @@ test("ambient sound toggle and prefers-reduced-motion fallback behave cleanly", 
   assert.equal(reduced.film.paused, true);
   assert.ok(reduced.film.pauseCalls >= 1);
   assert.ok(!reduced.docClasses.has("js-ready"), "reduced-motion must never hide reveal sections");
+});
+
+test("masthead exposes full section navigation, Docs/GitHub/Releases/Download actions, and scroll-spy state", async () => {
+  const headerStart = html.indexOf('<header class="masthead">');
+  const headerEnd = html.indexOf("</header>", headerStart);
+  assert.ok(headerStart >= 0 && headerEnd > headerStart, "masthead header must exist");
+  const masthead = html.slice(headerStart, headerEnd);
+
+  for (const href of [
+    "#connections",
+    "#execution",
+    "#permissions",
+    "#surfaces",
+    "#workspace",
+    "#install",
+    "https://github.com/GeoffreyChen777/cypher/releases",
+    "https://github.com/GeoffreyChen777/cypher/blob/main/docs/README.md",
+    "https://github.com/GeoffreyChen777/cypher",
+  ]) {
+    assert.ok(masthead.includes(`href="${href}"`), `masthead must include link to ${href}`);
+  }
+  assert.ok(masthead.includes("data-download"), "masthead must include direct macOS download CTA");
+  assert.ok(!masthead.includes("masthead-meta"), "masthead must not waste center slot on unclickable static meta text");
+
+  // Hero video must sit inside .hero-grid beside .hero-copy (not pinned to far right edge behind a left veil)
+  const heroStart = html.indexOf('<section class="hero"');
+  const heroEnd = html.indexOf("</section>", heroStart);
+  const hero = html.slice(heroStart, heroEnd);
+  const gridIdx = hero.indexOf('class="hero-grid"');
+  const copyIdx = hero.indexOf('class="hero-copy"');
+  const mediaIdx = hero.indexOf('class="hero-media"');
+  const filmIdx = hero.indexOf('id="hero-film"');
+  assert.ok(gridIdx > 0 && copyIdx > gridIdx && mediaIdx > copyIdx && filmIdx > mediaIdx, "hero video must sit directly inside .hero-grid beside .hero-copy");
+  assert.ok(!hero.includes("hero-veil-left"), "hero must not obscure the left side of the video with a viewport-wide veil");
+
+  // Verify scroll-spy updates aria-current="location" cleanly
+  const h = makeHarness({ reducedMotion: false });
+  const navObs = h.navObservers.find((o) => o.observed.includes(h.navSections.connections));
+  assert.ok(navObs, "scroll-spy observer must watch chapter sections");
+
+  navObs.cb([{ isIntersecting: true, target: h.navSections.execution }]);
+  assert.equal(h.navLinks[1].getAttribute("aria-current"), "location");
+  assert.equal(h.navLinks[0].getAttribute("aria-current"), null);
+
+  navObs.cb([
+    { isIntersecting: false, target: h.navSections.execution },
+    { isIntersecting: true, target: h.navSections.permissions },
+  ]);
+  assert.equal(h.navLinks[1].getAttribute("aria-current"), null);
+  assert.equal(h.navLinks[2].getAttribute("aria-current"), "location");
+
+  navObs.cb([{ isIntersecting: false, target: h.navSections.permissions }]);
+  assert.equal(h.navLinks[2].getAttribute("aria-current"), null);
+
+  await h.navLinks[5].click();
+  assert.equal(h.navLinks[5].getAttribute("aria-current"), "location");
 });
