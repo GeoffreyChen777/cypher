@@ -622,3 +622,154 @@ async fn legacy_edge_without_ephemeral_falls_back_to_durable_push() {
 
     client.shutdown().await;
 }
+
+/// When `pipe.tx` is completely full (e.g., slow/stalled uplink), ephemeral
+/// `send_stream` drops excess best-effort frames instead of awaiting `pipe.tx`
+/// — keeping the actor responsive to durable inbound rows and shutdown without
+/// tearing down the persistent sync session.
+#[tokio::test(start_paused = true)]
+async fn send_stream_drops_when_pipe_tx_full_without_blocking_actor_or_disconnecting() {
+    let sink = Arc::new(RecordingSink::default());
+    let (pipe, mut end) = pipe_pair();
+    let (fetch, _) = fetcher(b"");
+
+    let server = tokio::spawn(async move {
+        serve_join(&mut end, w3_state(0, 1, true), &[], vec![], false).await;
+        end
+    });
+    let client = ChatClient::connect_with_tuned(
+        connector(vec![pipe]),
+        sink.clone(),
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning::default(),
+    )
+    .await
+    .unwrap();
+    let end = server.await.unwrap();
+
+    // Stop draining `end.rx` and flood > 64 ephemeral frames (pipe.tx cap = 64).
+    for i in 0..100u32 {
+        assert!(client.broadcast_ephemeral(format!("delta-{i}").into_bytes()));
+        settle().await;
+    }
+
+    // Actor must remain live and immediately process durable inbound frames.
+    send(
+        &end,
+        frame_type::ROW,
+        serde_json::json!({"seq": 1, "device": "dev-b", "batchId": "b-1"}),
+        b"durable-row-1",
+    )
+    .await;
+    settle().await;
+
+    assert_eq!(client.stats().cursor, 1);
+    assert!(client.stats().connected);
+    assert_eq!(
+        client.stats().disconnects,
+        0,
+        "ephemeral overflow must not disconnect the durable sync session"
+    );
+    assert_eq!(lock(&sink.rows).len(), 1);
+
+    // Shutdown must also complete immediately even while `pipe.tx` is still full.
+    tokio::time::timeout(Duration::from_secs(2), client.shutdown())
+        .await
+        .expect("shutdown must not block when pipe.tx is full");
+}
+
+/// When the server stops reading and TCP writes stall, `chat_client::pump`
+/// exits within `write_timeout` (far before `silence_lease`) and closes `in_rx`.
+#[tokio::test]
+async fn chat_pump_exits_within_write_timeout_when_uplink_stalls() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        let (_sink, _stream_unread) = ws.split();
+        let _ = tokio::time::timeout(Duration::from_secs(30), std::future::pending::<()>()).await;
+    });
+
+    let url = format!("ws://{addr}/chat2/c1/ws?token=tok");
+    let ws = cypher_net::dial::connect_ws(&url).await.unwrap();
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(64);
+    let pump_task = tokio::spawn(pump_with_timeouts(
+        ws,
+        out_rx,
+        in_tx,
+        PumpTimeouts {
+            ping_interval: Duration::from_secs(30),
+            silence_lease: Duration::from_secs(30),
+            write_timeout: Duration::from_millis(150),
+            close_timeout: Duration::from_millis(100),
+        },
+    ));
+
+    let flooder = tokio::spawn(async move {
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..512 {
+            if out_tx.send(chunk.clone()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), pump_task)
+        .await
+        .expect("chat2 pump must exit on write_timeout well before 30s silence_lease")
+        .unwrap();
+    assert!(
+        in_rx.recv().await.is_none(),
+        "in_rx must close once pump exits"
+    );
+
+    flooder.abort();
+    server.abort();
+}
+
+/// Dropping a `BinPipe` immediately aborts its owned WebSocket pump task so a
+/// stalled socket cannot leak across reconnects or shutdown.
+#[tokio::test]
+async fn dropping_bin_pipe_immediately_aborts_pump() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        let (_sink, _stream_unread) = ws.split();
+        let _ = tokio::time::timeout(Duration::from_secs(30), std::future::pending::<()>()).await;
+    });
+
+    let url = format!("ws://{addr}/chat2/c1/ws?token=tok");
+    let ws = cypher_net::dial::connect_ws(&url).await.unwrap();
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
+    let pump_task = tokio::spawn(pump_with_timeouts(
+        ws,
+        out_rx,
+        in_tx,
+        PumpTimeouts {
+            ping_interval: Duration::from_secs(60),
+            silence_lease: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(60),
+            close_timeout: Duration::from_secs(2),
+        },
+    ));
+    let pipe = BinPipe::with_pump(out_tx, in_rx, pump_task.abort_handle());
+
+    // Drop the pipe; its AbortOnDrop guard must cancel the pump immediately.
+    drop(pipe);
+    let join = tokio::time::timeout(Duration::from_secs(1), pump_task)
+        .await
+        .expect("dropping BinPipe must abort pump immediately");
+    assert!(
+        join.expect_err("pump task should be cancelled")
+            .is_cancelled()
+    );
+
+    server.abort();
+}

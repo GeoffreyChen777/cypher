@@ -493,11 +493,13 @@ impl<'r> RunLoop<'r> {
     /// priority order (`biased`): interrupts first, the event sources next,
     /// timers last.
     async fn next(&mut self, io: &mut RunIo) -> Step {
+        self.sync_cancel(&mut io.cancel_rx);
         tokio::select! {
             biased;
             changed = io.cancel_rx.changed(), if !self.interrupted => {
-                let _ = changed;
-                self.on_cancel();
+                if changed.is_err() || *io.cancel_rx.borrow_and_update() {
+                    self.on_cancel();
+                }
                 Step::Continue
             }
             _ = tokio::time::sleep_until(
@@ -530,8 +532,14 @@ impl<'r> RunLoop<'r> {
             _ = tokio::time::sleep_until(self.idle_deadline()), if self.idle_since.is_some() => {
                 self.on_idle_timeout()
             }
-            Some(event) = io.engine_rx.recv() => Step::Event(event),
-            next = io.stream.next() => self.on_stream_item(next),
+            Some(event) = io.engine_rx.recv() => {
+                self.sync_cancel(&mut io.cancel_rx);
+                Step::Event(event)
+            }
+            next = io.stream.next() => {
+                self.sync_cancel(&mut io.cancel_rx);
+                self.on_stream_item(next)
+            }
             _ = tokio::time::sleep_until(self.seg.flush_at), if self.seg.dirty => {
                 self.on_flush_tick();
                 Step::Continue
@@ -611,6 +619,16 @@ impl<'r> RunLoop<'r> {
         });
     }
 
+    /// Observe a `cancel_rx` flip synchronously even if it raced in between
+    /// polling arm 1 and polling `io.stream.next()` (or `io.engine_rx.recv()`)
+    /// within the same `tokio::select!` poll.
+    fn sync_cancel(&mut self, cancel_rx: &mut watch::Receiver<bool>) {
+        if !self.interrupted && *cancel_rx.borrow() {
+            let _ = cancel_rx.borrow_and_update();
+            self.on_cancel();
+        }
+    }
+
     fn on_cancel(&mut self) {
         self.interrupted = true;
         self.scope.inner.release_desktop_lock(
@@ -679,6 +697,22 @@ impl<'r> RunLoop<'r> {
             Some(Err(err)) if self.idle_since.is_some() => {
                 tracing::warn!(chat = %chat_id, error = %err, "parked session child died; ending clean");
                 Step::End(SessionStatus::Idle)
+            }
+            // A stream error during interrupt teardown (e.g., child killed
+            // mid-frame) settles as Interrupted rather than stamping the
+            // aborted turn Complete/Errored.
+            Some(Err(err)) if self.interrupted => {
+                tracing::debug!(
+                    chat = %chat_id,
+                    error = %err,
+                    "harness stream errored during interrupt; settling interrupted"
+                );
+                Step::Event(AgentEvent::Done {
+                    status: DoneStatus::Interrupted,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                })
             }
             Some(Err(err)) => Step::Event(AgentEvent::Done {
                 status: DoneStatus::Errored,

@@ -82,6 +82,14 @@ const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// socket before the relay gives up on the device.
 const SILENCE_LEASE: Duration = Duration::from_secs(40);
 
+/// Bound on a single WebSocket write (`sink.send`). Strictly shorter than
+/// [`SILENCE_LEASE`] so a blackholed or zero-window uplink fails fast and
+/// triggers reconnect instead of stalling the writer indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Short bound when sending a graceful Close frame during teardown.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Build the device-room WebSocket URL from the http(s) edge base URL.
 pub fn device_room_ws_url(
     edge_url: &str,

@@ -538,14 +538,22 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
         };
         if dead {
             // Receiver was dropped — cancel server-side and forget the stream.
+            // Never await `out.send` inline on the reader task: if `out` is
+            // full while the transport pump is blocked forwarding into
+            // `inbound`, awaiting here forms a two-task deadlock cycle.
             shared.lock().remove(&id);
             if let Ok(json) = serde_json::to_string(&ClientFrame {
                 id,
                 method: None,
                 params: serde_json::Value::Null,
                 cancel: true,
-            }) {
-                let _ = out.send(json).await;
+            }) && let Err(mpsc::error::TrySendError::Full(json)) = out.try_send(json)
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let out = out.clone();
+                handle.spawn(async move {
+                    let _ = out.send(json).await;
+                });
             }
         }
         return;
@@ -563,30 +571,115 @@ where
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let (in_tx, in_rx) = mpsc::channel::<String>(256);
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                frame = out_rx.recv() => match frame {
-                    Some(text) => {
-                        if sink.send(WsMessage::Text(text)).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => {
-                        let _ = sink.send(WsMessage::Close(None)).await;
-                        break;
-                    }
-                },
-                message = stream.next() => match message {
-                    Some(Ok(WsMessage::Text(text))) => {
+        let writer = async move {
+            while let Some(text) = out_rx.recv().await {
+                if sink.send(WsMessage::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                sink.send(WsMessage::Close(None)),
+            )
+            .await;
+        };
+        let reader = async move {
+            while let Some(message) = stream.next().await {
+                match message {
+                    Ok(WsMessage::Text(text)) => {
                         if in_tx.send(text).await.is_err() {
                             break;
                         }
                     }
-                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => {}
-                },
+                    Ok(WsMessage::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
+        };
+        tokio::select! {
+            _ = writer => {}
+            _ = reader => {}
         }
     });
     RpcClient::new(out_tx, in_rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// When a subscription receiver is dropped while `out` is full (simulating a
+    /// transport pump blocked trying to forward into `inbound`), `route_frame`
+    /// must NOT await `out.send(cancel)` inline on the reader task — otherwise
+    /// `reader` stops draining `inbound` and deadlocks the pump.
+    #[tokio::test]
+    async fn dropped_stream_cancel_does_not_deadlock_reader_when_out_and_in_are_full() {
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(2);
+        let (in_tx, in_rx) = mpsc::channel::<String>(2);
+        let client = Arc::new(RpcClient::new(out_tx.clone(), in_rx));
+
+        // Open a subscription and read its request frame so we know its id.
+        let sub_rx = client
+            .subscribe("Stream", serde_json::json!({}))
+            .await
+            .unwrap();
+        let sub_req: ClientFrame = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+        drop(sub_rx);
+
+        // Start a unary call whose reply will prove the reader kept draining `inbound`.
+        let call_task = tokio::spawn({
+            let client = client.clone();
+            async move { client.call("Ping", serde_json::json!({})).await }
+        });
+        let call_req: ClientFrame = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+
+        // Completely saturate `out_tx` (cap 2) without draining `out_rx`.
+        out_tx.try_send("blocker-1".into()).unwrap();
+        out_tx.try_send("blocker-2".into()).unwrap();
+        assert_eq!(out_tx.capacity(), 0);
+
+        // Push more frames than `in_tx`'s capacity (2): the first triggers
+        // `dead == true` cancel sending, and subsequent frames + the unary reply
+        // must all drain cleanly without deadlocking.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for i in 0..8 {
+                let item = serde_json::to_string(&ServerFrame {
+                    id: sub_req.id,
+                    item: Some(serde_json::json!(i)),
+                    ..Default::default()
+                })
+                .unwrap();
+                in_tx.send(item).await.unwrap();
+            }
+            let reply = serde_json::to_string(&ServerFrame {
+                id: call_req.id,
+                ok: Some(serde_json::json!("pong")),
+                ..Default::default()
+            })
+            .unwrap();
+            in_tx.send(reply).await.unwrap();
+        })
+        .await
+        .expect("reader must keep draining inbound even while out is full");
+
+        let answer = tokio::time::timeout(Duration::from_secs(2), call_task)
+            .await
+            .expect("unary call reply must be delivered")
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, serde_json::json!("pong"));
+
+        // Once `out_rx` drains the blockers, the spawned cancel task delivers `{id, cancel}`.
+        assert_eq!(out_rx.recv().await.as_deref(), Some("blocker-1"));
+        assert_eq!(out_rx.recv().await.as_deref(), Some("blocker-2"));
+        let cancel_raw = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("cancel frame should arrive once out_rx drains")
+            .unwrap();
+        let cancel: ClientFrame = serde_json::from_str(&cancel_raw).unwrap();
+        assert_eq!(cancel.id, sub_req.id);
+        assert!(cancel.cancel);
+    }
 }

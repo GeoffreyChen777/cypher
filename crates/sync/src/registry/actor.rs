@@ -633,8 +633,16 @@ impl Actor {
                             activity: activity.as_ref(),
                         })
                         .expect("presence serializes");
-                        if pipe.tx.send(frame).await.is_err() {
-                            return SessionEnd::Reconnect;
+                        match pipe.tx.try_send(frame) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                tracing::debug!(
+                                    "registry: outbound queue full; dropping best-effort presence beat"
+                                );
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                return SessionEnd::Reconnect;
+                            }
                         }
                     }
                 }

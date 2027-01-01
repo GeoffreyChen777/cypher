@@ -20,8 +20,8 @@ use super::trust::{
     noise_payload, refusal_message,
 };
 use super::{
-    HOST_OFFLINE, PING_INTERVAL, RELAY_KIND, RPC_KIND, SILENCE_LEASE, TokenSource,
-    device_room_ws_url, token_changed,
+    CLOSE_TIMEOUT, HOST_OFFLINE, PING_INTERVAL, RELAY_KIND, RPC_KIND, SILENCE_LEASE, TokenSource,
+    WRITE_TIMEOUT, device_room_ws_url, token_changed,
 };
 use crate::{RpcClient, RpcError, lock};
 
@@ -47,6 +47,27 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 type WsSink = futures::stream::SplitSink<cypher_net::dial::WsStream, WsMessage>;
 type WsSource = futures::stream::SplitStream<cypher_net::dial::WsStream>;
 
+#[derive(Clone, Copy)]
+struct LinkTimeouts {
+    handshake_timeout: Duration,
+    ping_interval: Duration,
+    silence_lease: Duration,
+    write_timeout: Duration,
+    close_timeout: Duration,
+}
+
+impl Default for LinkTimeouts {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            ping_interval: PING_INTERVAL,
+            silence_lease: SILENCE_LEASE,
+            write_timeout: WRITE_TIMEOUT,
+            close_timeout: CLOSE_TIMEOUT,
+        }
+    }
+}
+
 impl DeviceLink {
     /// A plaintext link (no device trust).
     pub async fn connect(url: &str) -> Result<Self, RpcError> {
@@ -61,6 +82,15 @@ impl DeviceLink {
         host_device_id: &str,
         trust: &dyn PeerTrust,
     ) -> Result<Self, RpcError> {
+        Self::connect_to_with_timeouts(url, host_device_id, trust, LinkTimeouts::default()).await
+    }
+
+    async fn connect_to_with_timeouts(
+        url: &str,
+        host_device_id: &str,
+        trust: &dyn PeerTrust,
+        timeouts: LinkTimeouts,
+    ) -> Result<Self, RpcError> {
         if let Some(refusal) = policy_refusal(trust, host_device_id) {
             return Err(RpcError::Transport(refusal));
         }
@@ -70,9 +100,17 @@ impl DeviceLink {
             .map_err(|e| RpcError::Transport(format!("device room unreachable: {e}")))?;
         let (mut sink, mut stream) = ws.split();
         let session = match secure {
-            Some((keys, host_key)) => {
-                Some(handshake(&mut sink, &mut stream, &keys, host_device_id, &host_key).await?)
-            }
+            Some((keys, host_key)) => Some(
+                handshake_with_timeout(
+                    &mut sink,
+                    &mut stream,
+                    &keys,
+                    host_device_id,
+                    &host_key,
+                    timeouts.handshake_timeout,
+                )
+                .await?,
+            ),
             None => None,
         };
         let secure = session.is_some();
@@ -80,7 +118,7 @@ impl DeviceLink {
         let (in_tx, in_rx) = mpsc::channel::<String>(256);
         let (closed_tx, closed_rx) = watch::channel::<Option<String>>(None);
         let pump = tokio::spawn(async move {
-            let reason = pump(sink, stream, out_rx, in_tx, session).await;
+            let reason = pump_with_timeouts(sink, stream, out_rx, in_tx, session, timeouts).await;
             // Dropping in_tx ends the RpcClient reader → pending calls fail Closed.
             let _ = closed_tx.send(Some(reason));
         });
@@ -134,23 +172,28 @@ fn policy_refusal(trust: &dyn PeerTrust, host_device_id: &str) -> Option<String>
 }
 
 /// Run the client's half of the Noise handshake on a fresh socket.
-async fn handshake(
-    sink: &mut WsSink,
-    stream: &mut WsSource,
+async fn handshake_with_timeout<S, R>(
+    sink: &mut S,
+    stream: &mut R,
     keys: &cypher_trust::DeviceKeys,
     host_device_id: &str,
     host_key: &[u8; 32],
-) -> Result<Session, RpcError> {
+    timeout: Duration,
+) -> Result<Session, RpcError>
+where
+    S: futures::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    R: futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
     let failed = |e: cypher_trust::TrustError| {
         RpcError::Transport(format!("secure connection to {host_device_id} failed: {e}"))
     };
     let (initiator, first) = Initiator::start(keys, host_device_id, host_key).map_err(failed)?;
     let header = DeviceFrameHeader::new(NOISE_KIND, NOISE_KIND);
     let frame = encode_device_frame(&header, &noise_payload(HELLO, &first))?;
-    sink.send(WsMessage::Binary(frame))
-        .await
-        .map_err(|e| RpcError::Transport(format!("device room unreachable: {e}")))?;
-    let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let reply = tokio::time::timeout(timeout, async {
+        sink.send(WsMessage::Binary(frame))
+            .await
+            .map_err(|e| RpcError::Transport(format!("device room unreachable: {e}")))?;
         while let Some(message) = stream.next().await {
             let Ok(WsMessage::Binary(bytes)) = message else {
                 if message.is_err() {
@@ -167,7 +210,9 @@ async fn handshake(
                 _ => {}
             }
         }
-        Err(RpcError::Transport("device room closed during the handshake".into()))
+        Err(RpcError::Transport(
+            "device room closed during the handshake".into(),
+        ))
     })
     .await
     .map_err(|_| {
@@ -190,79 +235,140 @@ async fn handshake(
 /// Move RPC frames between the socket and the client until the link drops;
 /// returns why. With a session, frames are sealed both ways and a plaintext
 /// frame from the relay is never accepted.
-async fn pump(
+async fn pump_with_timeouts(
     mut sink: WsSink,
     mut stream: WsSource,
     mut out_rx: mpsc::Receiver<String>,
     in_tx: mpsc::Sender<String>,
-    mut session: Option<Session>,
+    session: Option<Session>,
+    timeouts: LinkTimeouts,
 ) -> String {
-    let mut ping = tokio::time::interval(PING_INTERVAL);
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ping.tick().await; // consume the immediate first tick
-    let mut last_rx = tokio::time::Instant::now();
-    loop {
-        tokio::select! {
-            frame = out_rx.recv() => match frame {
-                Some(text) => {
-                    let frames = match session.as_mut() {
-                        Some(session) => match session.seal(text.as_bytes()) {
-                            Ok(fragments) => fragments
-                                .into_iter()
-                                .map(|fragment| (SECURE_KIND, fragment))
-                                .collect(),
-                            Err(err) => {
-                                tracing::error!(error = %err, "device-room: seal failed");
-                                return "secure channel failed".into();
-                            }
-                        },
-                        None => vec![(RPC_KIND, text.into_bytes())],
-                    };
-                    for (kind, payload) in frames {
-                        let header = DeviceFrameHeader::new(RPC_KIND, kind);
-                        let encoded = match encode_device_frame(&header, &payload) {
-                            Ok(bytes) => bytes,
-                            Err(err) => {
-                                tracing::error!(error = %err, "device-room: frame encode failed");
-                                continue;
-                            }
-                        };
-                        if sink.send(WsMessage::Binary(encoded)).await.is_err() {
-                            return "connection lost".into();
+    let writer_session = session.map(|s| Arc::new(Mutex::new(s)));
+    let reader_session = writer_session.clone();
+
+    let writer = async move {
+        let mut ping = tokio::time::interval(timeouts.ping_interval);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await; // consume the immediate first tick
+        loop {
+            tokio::select! {
+                biased;
+                _ = ping.tick() => {
+                    match tokio::time::timeout(
+                        timeouts.write_timeout,
+                        sink.send(WsMessage::Text("ping".into())),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return "connection lost".to_string(),
+                        Err(_) => {
+                            tracing::warn!(
+                                timeout_ms = timeouts.write_timeout.as_millis() as u64,
+                                "device-room: link keepalive write timed out"
+                            );
+                            return "write timeout".to_string();
                         }
                     }
                 }
-                None => {
-                    let _ = sink.send(WsMessage::Close(None)).await;
-                    return "closed".into();
+                frame = out_rx.recv() => match frame {
+                    Some(text) => {
+                        let frames = match writer_session.as_ref() {
+                            Some(session) => match lock(session).seal(text.as_bytes()) {
+                                Ok(fragments) => fragments
+                                    .into_iter()
+                                    .map(|fragment| (SECURE_KIND, fragment))
+                                    .collect(),
+                                Err(err) => {
+                                    tracing::error!(error = %err, "device-room: seal failed");
+                                    return "secure channel failed".to_string();
+                                }
+                            },
+                            None => vec![(RPC_KIND, text.into_bytes())],
+                        };
+                        for (kind, payload) in frames {
+                            let header = DeviceFrameHeader::new(RPC_KIND, kind);
+                            let encoded = match encode_device_frame(&header, &payload) {
+                                Ok(bytes) => bytes,
+                                Err(err) => {
+                                    tracing::error!(error = %err, "device-room: frame encode failed");
+                                    continue;
+                                }
+                            };
+                            match tokio::time::timeout(
+                                timeouts.write_timeout,
+                                sink.send(WsMessage::Binary(encoded)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => return "connection lost".to_string(),
+                                Err(_) => {
+                                    tracing::warn!(
+                                        timeout_ms = timeouts.write_timeout.as_millis() as u64,
+                                        "device-room: link write timed out"
+                                    );
+                                    return "write timeout".to_string();
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = tokio::time::timeout(
+                            timeouts.close_timeout,
+                            sink.send(WsMessage::Close(None)),
+                        )
+                        .await;
+                        return "closed".to_string();
+                    }
                 }
-            },
-            message = stream.next() => match message {
+            }
+        }
+    };
+
+    let reader = async move {
+        let mut last_rx = tokio::time::Instant::now();
+        loop {
+            let lease_deadline = last_rx + timeouts.silence_lease;
+            let message = tokio::select! {
+                message = stream.next() => message,
+                _ = tokio::time::sleep_until(lease_deadline) => {
+                    tracing::warn!("device-room: link silent past lease");
+                    return "silent past lease".to_string();
+                }
+            };
+            match message {
                 Some(Ok(WsMessage::Binary(bytes))) => {
                     last_rx = tokio::time::Instant::now();
                     let text = match decode_device_frame(&bytes) {
                         Ok((header, payload)) if header.k == RELAY_KIND => {
                             // host_offline / host_closed: surface as link-down.
-                            let code = relay_error_code(&payload)
-                                .unwrap_or_else(|| "relay error".into());
+                            let code =
+                                relay_error_code(&payload).unwrap_or_else(|| "relay error".into());
                             tracing::info!(%code, "device-room: link down");
                             return code;
                         }
-                        Ok((header, payload)) if header.k == SECURE_KIND => match session.as_mut() {
-                            Some(session) => match session.open(&payload) {
-                                Ok(Some(message)) => String::from_utf8_lossy(&message).into_owned(),
-                                Ok(None) => continue,
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "device-room: secure frame refused");
-                                    return "secure channel failed".into();
-                                }
-                            },
-                            None => continue,
-                        },
-                        Ok((header, payload)) if header.k == RPC_KIND => match session {
+                        Ok((header, payload)) if header.k == SECURE_KIND => {
+                            match reader_session.as_ref() {
+                                Some(session) => match lock(session).open(&payload) {
+                                    Ok(Some(message)) => {
+                                        String::from_utf8_lossy(&message).into_owned()
+                                    }
+                                    Ok(None) => continue,
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "device-room: secure frame refused");
+                                        return "secure channel failed".to_string();
+                                    }
+                                },
+                                None => continue,
+                            }
+                        }
+                        Ok((header, payload)) if header.k == RPC_KIND => match reader_session {
                             None => String::from_utf8_lossy(&payload).into_owned(),
                             Some(_) => {
-                                tracing::warn!("device-room: dropping a plaintext frame on a secure link");
+                                tracing::warn!(
+                                    "device-room: dropping a plaintext frame on a secure link"
+                                );
                                 continue;
                             }
                         },
@@ -278,25 +384,31 @@ async fn pump(
                             continue;
                         }
                     };
-                    if in_tx.send(text).await.is_err() {
-                        return "client dropped".into();
+                    let send_deadline = last_rx + timeouts.silence_lease;
+                    tokio::select! {
+                        sent = in_tx.send(text) => {
+                            if sent.is_err() {
+                                return "client dropped".to_string();
+                            }
+                        }
+                        _ = tokio::time::sleep_until(send_deadline) => {
+                            tracing::warn!("device-room: link inbound consumer stalled past lease");
+                            return "silent past lease".to_string();
+                        }
                     }
                 }
                 Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
-                    return "connection lost".into();
+                    return "connection lost".to_string();
                 }
                 // Text "pong" / control frames: proof of life for the lease.
                 Some(Ok(_)) => last_rx = tokio::time::Instant::now(),
-            },
-            _ = ping.tick() => {
-                if sink.send(WsMessage::Text("ping".into())).await.is_err() {
-                    return "connection lost".into();
-                }
-            }
-            _ = tokio::time::sleep_until(last_rx + SILENCE_LEASE) => {
-                return "silent past lease".into();
             }
         }
+    };
+
+    tokio::select! {
+        reason = writer => reason,
+        reason = reader => reason,
     }
 }
 
@@ -751,4 +863,244 @@ pub(super) fn credential_transport_allowed(base: &str) -> bool {
     matches!(url.scheme(), "https" | "wss")
         || (matches!(url.scheme(), "http" | "ws")
             && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    struct PendingSink;
+
+    impl futures::Sink<WsMessage> for PendingSink {
+        type Error = tokio_tungstenite::tungstenite::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: WsMessage) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+    }
+
+    /// A stalled `HELLO` write during `handshake_with_timeout` must be bounded
+    /// by `HANDSHAKE_TIMEOUT` instead of hanging forever.
+    #[tokio::test(start_paused = true)]
+    async fn handshake_write_stall_is_bounded_by_handshake_timeout() {
+        let client_keys = cypher_trust::DeviceKeys::generate("client-1");
+        let host_keys = cypher_trust::DeviceKeys::generate("host-1");
+        let host_pub = host_keys.dh_public();
+        let mut sink = PendingSink;
+        let mut stream =
+            futures::stream::pending::<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>();
+
+        let fut = handshake_with_timeout(
+            &mut sink,
+            &mut stream,
+            &client_keys,
+            "host-1",
+            &host_pub,
+            HANDSHAKE_TIMEOUT,
+        );
+        tokio::pin!(fut);
+
+        // Advance right up to 1ms before timeout: handshake is still pending.
+        let before =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT - Duration::from_millis(1), &mut fut).await;
+        assert!(
+            before.is_err(),
+            "must not time out before HANDSHAKE_TIMEOUT"
+        );
+
+        // Crossing HANDSHAKE_TIMEOUT fails the stalled write with the handshake timeout error.
+        let err = tokio::time::timeout(Duration::from_millis(5), &mut fut)
+            .await
+            .expect("handshake write stall must fail at HANDSHAKE_TIMEOUT")
+            .err()
+            .expect("expected timeout error");
+        assert!(
+            err.to_string()
+                .contains("did not answer the secure handshake"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// When the relay stops reading and the TCP write buffer fills, `DeviceLink`
+    /// disconnects within `write_timeout` (well before `silence_lease`).
+    #[tokio::test]
+    async fn device_link_disconnects_within_write_timeout_when_uplink_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+            let (_sink, _stream_unread) = ws.split();
+            let _ =
+                tokio::time::timeout(Duration::from_secs(30), std::future::pending::<()>()).await;
+        });
+
+        let url = format!("ws://{addr}/device/dev-a/ws?role=client&token=tok");
+        let link = DeviceLink::connect_to_with_timeouts(
+            &url,
+            "",
+            &NoTrust,
+            LinkTimeouts {
+                handshake_timeout: HANDSHAKE_TIMEOUT,
+                ping_interval: Duration::from_secs(30),
+                silence_lease: Duration::from_secs(30),
+                write_timeout: Duration::from_millis(150),
+                close_timeout: Duration::from_millis(100),
+            },
+        )
+        .await
+        .unwrap();
+
+        let client = link.client();
+        let pad = "z".repeat(128 * 1024);
+        let flooder = tokio::spawn(async move {
+            let mut calls = Vec::new();
+            for _ in 0..256 {
+                let c = client.clone();
+                let p = pad.clone();
+                calls.push(tokio::spawn(async move {
+                    let _ = c.call("Flood", serde_json::json!({ "pad": p })).await;
+                }));
+            }
+            for task in calls {
+                let _ = task.await;
+            }
+        });
+
+        let mut closed = link.closed();
+        let reason = tokio::time::timeout(Duration::from_secs(3), closed.wait_for(Option::is_some))
+            .await
+            .expect("DeviceLink must close on write_timeout well before 30s silence_lease")
+            .unwrap()
+            .clone();
+        assert_eq!(reason.as_deref(), Some("write timeout"));
+
+        flooder.abort();
+        server.abort();
+    }
+
+    /// End-to-end check that dropping a subscription receiver while both
+    /// outbound writes and inbound stream items are heavily backed up does NOT
+    /// deadlock `RpcClient::reader` against `links.rs::pump`.
+    #[tokio::test]
+    async fn dropped_subscription_under_bidirectional_backpressure_does_not_deadlock() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+            let (mut server_sink, mut server_stream) = ws.split();
+
+            // Read the initial subscribe request to learn its id, then stop
+            // reading so client outbound writes saturate the TCP buffer.
+            let first = server_stream.next().await.unwrap().unwrap();
+            let WsMessage::Binary(bytes) = first else {
+                panic!("expected binary subscribe frame");
+            };
+            let (_, payload) = decode_device_frame(&bytes).unwrap();
+            let req: crate::ClientFrame = serde_json::from_slice(&payload).unwrap();
+
+            // Flood > 256 stream items back to the client while not reading
+            // from `server_stream`, filling `in_tx` while client fills `out_tx`.
+            for i in 0..400u64 {
+                let item = serde_json::to_string(&crate::ServerFrame {
+                    id: req.id,
+                    item: Some(serde_json::json!({ "seq": i })),
+                    ..Default::default()
+                })
+                .unwrap();
+                let header = DeviceFrameHeader::new(RPC_KIND, RPC_KIND);
+                let frame = encode_device_frame(&header, item.as_bytes()).unwrap();
+                if server_sink.send(WsMessage::Binary(frame)).await.is_err() {
+                    break;
+                }
+            }
+
+            // Hold socket open without reading; client's write_timeout must still fire.
+            let _ =
+                tokio::time::timeout(Duration::from_secs(30), std::future::pending::<()>()).await;
+            drop((server_sink, server_stream));
+        });
+
+        let url = format!("ws://{addr}/device/dev-a/ws?role=client&token=tok");
+        let link = DeviceLink::connect_to_with_timeouts(
+            &url,
+            "",
+            &NoTrust,
+            LinkTimeouts {
+                handshake_timeout: HANDSHAKE_TIMEOUT,
+                ping_interval: Duration::from_secs(30),
+                silence_lease: Duration::from_secs(30),
+                write_timeout: Duration::from_millis(150),
+                close_timeout: Duration::from_millis(100),
+            },
+        )
+        .await
+        .unwrap();
+
+        let client = link.client();
+        let stream_rx = client
+            .subscribe("StreamFlood", serde_json::json!({}))
+            .await
+            .unwrap();
+        // Drop the stream consumer immediately so incoming items trigger `{id, cancel}`.
+        drop(stream_rx);
+
+        // Simultaneously flood outbound calls to saturate `out_tx` and TCP write buffer.
+        let pad = "q".repeat(64 * 1024);
+        let flooder = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let mut calls = Vec::new();
+                for _ in 0..300 {
+                    let c = client.clone();
+                    let p = pad.clone();
+                    calls.push(tokio::spawn(async move {
+                        let _ = c.call("Flood", serde_json::json!({ "pad": p })).await;
+                    }));
+                }
+                for task in calls {
+                    let _ = task.await;
+                }
+            }
+        });
+
+        let mut closed = link.closed();
+        let reason = tokio::time::timeout(Duration::from_secs(3), closed.wait_for(Option::is_some))
+            .await
+            .expect("reader and pump must not deadlock under bidirectional backpressure")
+            .unwrap()
+            .clone();
+        assert_eq!(reason.as_deref(), Some("write timeout"));
+
+        flooder.abort();
+        server.abort();
+    }
 }

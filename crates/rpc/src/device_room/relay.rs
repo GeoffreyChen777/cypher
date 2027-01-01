@@ -21,7 +21,7 @@ use super::trust::{
 };
 use super::{
     BOTS_NUDGE_KIND, NUDGE_KIND, NudgeHandler, PING_INTERVAL, RELAY_KIND, RPC_KIND, SILENCE_LEASE,
-    TokenSource, device_room_ws_url, token_changed,
+    TokenSource, WRITE_TIMEOUT, device_room_ws_url, token_changed,
 };
 use crate::{ClientFrame, RpcService, ServerFrame, lock, serve_connection};
 
@@ -378,6 +378,31 @@ fn make_virtual_conn(
     }
 }
 
+/// Outbound queue capacity for virtual-connection RPC frames.
+const OUT_CHANNEL_CAP: usize = 256;
+
+/// Outbound queue capacity for host-generated control/refusal frames (`REPLY`,
+/// `REFUSED`, `refuse_plaintext`). Separate from `OUT_CHANNEL_CAP` so heavy RPC
+/// data traffic cannot block or starve handshakes and refusals.
+const CTRL_CHANNEL_CAP: usize = 128;
+
+#[derive(Clone, Copy)]
+struct HostSessionTimeouts {
+    ping_interval: Duration,
+    silence_lease: Duration,
+    write_timeout: Duration,
+}
+
+impl Default for HostSessionTimeouts {
+    fn default() -> Self {
+        Self {
+            ping_interval: PING_INTERVAL,
+            silence_lease: SILENCE_LEASE,
+            write_timeout: WRITE_TIMEOUT,
+        }
+    }
+}
+
 /// One relay session: connect as host, serve RPC per client conn, until the socket drops.
 async fn host_session(
     url: &str,
@@ -387,6 +412,30 @@ async fn host_session(
     on_join: Option<&JoinHandler>,
     trust: &Arc<dyn PeerTrust>,
     device_id: &str,
+) -> Result<(), HostSessionError> {
+    host_session_with_timeouts(
+        url,
+        service,
+        on_nudge,
+        on_bots_nudge,
+        on_join,
+        trust,
+        device_id,
+        HostSessionTimeouts::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn host_session_with_timeouts(
+    url: &str,
+    service: &Arc<dyn RpcService>,
+    on_nudge: &NudgeHandler,
+    on_bots_nudge: Option<&NudgeHandler>,
+    on_join: Option<&JoinHandler>,
+    trust: &Arc<dyn PeerTrust>,
+    device_id: &str,
+    timeouts: HostSessionTimeouts,
 ) -> Result<(), HostSessionError> {
     let ws = cypher_net::dial::connect_ws(url)
         .await
@@ -402,37 +451,98 @@ async fn host_session(
     if let Some(on_join) = on_join {
         on_join();
     }
-    let (mut sink, mut stream) = ws.split();
-    // All writers (per-conn pumps) funnel through one outbound queue → one socket writer.
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+    // Separate control and data outbound queues: per-conn RPC pumps funnel
+    // through `out_tx`, while host-generated handshake/refusal frames use
+    // `ctrl_tx` via non-blocking `try_send` and preempt bulk traffic in the
+    // writer.
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CTRL_CHANNEL_CAP);
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(OUT_CHANNEL_CAP);
     let host = Host {
         service: service.clone(),
+        ctrl_tx,
         out_tx,
         on_nudge: on_nudge.clone(),
         on_bots_nudge: on_bots_nudge.cloned(),
         trust: trust.clone(),
         device_id: device_id.to_string(),
     };
-    let mut conns: HashMap<String, VirtualConn> = HashMap::new();
-    let mut ping = tokio::time::interval(PING_INTERVAL);
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ping.tick().await; // consume the immediate first tick
-    let mut last_rx = tokio::time::Instant::now();
+    drive_host_session(ws, host, ctrl_rx, out_rx, timeouts).await;
+    Ok(())
+}
 
-    loop {
-        tokio::select! {
-            frame = out_rx.recv() => match frame {
-                Some(bytes) => {
-                    if sink.send(WsMessage::Binary(bytes)).await.is_err() {
-                        break;
-                    }
+async fn drive_host_session<S>(
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    host: Host,
+    mut ctrl_rx: mpsc::Receiver<Vec<u8>>,
+    mut out_rx: mpsc::Receiver<Vec<u8>>,
+    timeouts: HostSessionTimeouts,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sink, mut stream) = ws.split();
+    let mut conns: HashMap<String, VirtualConn> = HashMap::new();
+
+    // Writer and reader run as concurrent futures inside one `tokio::select!`:
+    // - outbound backpressure on `sink.send` never blocks inbound reads or the
+    //   silence lease, and each write is bounded by `timeouts.write_timeout`;
+    // - exiting either half (or dropping `host_session` on sign-out) cancels
+    //   the other immediately with zero spawned tasks leaked and clears `conns`.
+    let writer = async move {
+        let mut ping = tokio::time::interval(timeouts.ping_interval);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await; // consume the immediate first tick
+        loop {
+            let (msg, kind) = tokio::select! {
+                biased;
+                _ = ping.tick() => (WsMessage::Text("ping".into()), "keepalive"),
+                frame = ctrl_rx.recv() => match frame {
+                    Some(bytes) => (WsMessage::Binary(bytes), "control frame"),
+                    None => break,
+                },
+                frame = out_rx.recv() => match frame {
+                    Some(bytes) => (WsMessage::Binary(bytes), "outbound frame"),
+                    None => break,
+                },
+            };
+            match tokio::time::timeout(timeouts.write_timeout, sink.send(msg)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        kind,
+                        "device-room: host write failed; reconnecting"
+                    );
+                    break;
                 }
-                None => break, // unreachable: we hold out_tx
-            },
-            message = stream.next() => match message {
+                Err(_) => {
+                    tracing::warn!(
+                        kind,
+                        timeout_ms = timeouts.write_timeout.as_millis() as u64,
+                        "device-room: host write timed out; reconnecting"
+                    );
+                    break;
+                }
+            }
+        }
+    };
+
+    let reader = async {
+        let mut last_rx = tokio::time::Instant::now();
+        loop {
+            let lease_deadline = last_rx + timeouts.silence_lease;
+            let message = tokio::select! {
+                message = stream.next() => message,
+                _ = tokio::time::sleep_until(lease_deadline) => {
+                    tracing::warn!("device-room: host socket silent past lease; reconnecting");
+                    break;
+                }
+            };
+            match message {
                 Some(Ok(WsMessage::Binary(bytes))) => {
                     last_rx = tokio::time::Instant::now();
-                    host.handle_frame(&bytes, &mut conns).await;
+                    if !host.handle_frame(&bytes, &mut conns).await {
+                        break;
+                    }
                 }
                 Some(Ok(WsMessage::Close(frame))) => {
                     if let Some(frame) = frame {
@@ -444,29 +554,23 @@ async fn host_session(
                 Some(Err(_)) | None => break,
                 // Text "pong" / control frames: proof of life for the lease.
                 Some(Ok(_)) => last_rx = tokio::time::Instant::now(),
-            },
-            _ = ping.tick() => {
-                if let Err(err) = sink.send(WsMessage::Text("ping".into())).await {
-                    // The usual way a silently-reaped uplink surfaces: reads
-                    // saw nothing, the keepalive write is what finds the body.
-                    tracing::warn!(error = %err, "device-room: host keepalive failed; reconnecting");
-                    break;
-                }
-            }
-            _ = tokio::time::sleep_until(last_rx + SILENCE_LEASE) => {
-                tracing::warn!("device-room: host socket silent past lease; reconnecting");
-                break;
             }
         }
+    };
+
+    tokio::select! {
+        _ = writer => {}
+        _ = reader => {}
     }
+
     // Dropping the conns aborts every per-client dispatch loop (terminals etc. reaped).
     conns.clear();
-    Ok(())
 }
 
 /// What a host session needs to answer client frames.
 struct Host {
     service: Arc<dyn RpcService>,
+    ctrl_tx: mpsc::Sender<Vec<u8>>,
     out_tx: mpsc::Sender<Vec<u8>>,
     on_nudge: NudgeHandler,
     on_bots_nudge: Option<NudgeHandler>,
@@ -475,27 +579,51 @@ struct Host {
 }
 
 impl Host {
-    async fn send(&self, to: &str, kind: &str, payload: &[u8]) {
+    /// Queue a host-generated control/refusal frame without awaiting. Returns
+    /// `false` when the control queue is full or closed so the session tears
+    /// down and reconnects instead of deadlocking behind a stalled writer.
+    fn send(&self, to: &str, kind: &str, payload: &[u8]) -> bool {
         let header = DeviceFrameHeader::new(kind, kind).with_to(to);
-        match encode_device_frame(&header, payload) {
-            Ok(frame) => {
-                let _ = self.out_tx.send(frame).await;
+        let frame = match encode_device_frame(&header, payload) {
+            Ok(frame) => frame,
+            Err(err) => {
+                tracing::error!(error = %err, "device-room: frame encode failed");
+                return true;
             }
-            Err(err) => tracing::error!(error = %err, "device-room: frame encode failed"),
+        };
+        match self.ctrl_tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    conn = %to,
+                    kind,
+                    "device-room: host control queue full; closing session to reconnect"
+                );
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(
+                    conn = %to,
+                    kind,
+                    "device-room: host control queue closed; closing session to reconnect"
+                );
+                false
+            }
         }
     }
 
-    async fn refuse(&self, to: &str, reason: &str) {
+    fn refuse(&self, to: &str, reason: &str) -> bool {
         self.send(to, NOISE_KIND, &noise_payload(REFUSED, reason.as_bytes()))
-            .await;
     }
 
-    async fn handle_frame(&self, bytes: &[u8], conns: &mut HashMap<String, VirtualConn>) {
+    /// Handle one inbound relay frame. Returns `false` if the session itself
+    /// must terminate and reconnect (e.g., control channel overflow/closure).
+    async fn handle_frame(&self, bytes: &[u8], conns: &mut HashMap<String, VirtualConn>) -> bool {
         let (header, payload) = match decode_device_frame(bytes) {
             Ok(frame) => frame,
             Err(err) => {
                 tracing::warn!(error = %err, "device-room: malformed frame — skipping");
-                return;
+                return true;
             }
         };
         if header.k == RELAY_KIND {
@@ -506,7 +634,7 @@ impl Host {
                 tracing::debug!(conn = %conn_id, %code, "device-room: client conn torn down");
                 conns.remove(conn_id);
             }
-            return;
+            return true;
         }
         if header.k == NUDGE_KIND {
             // Durable command nudge (§7): open the chat doc so drain fires.
@@ -521,7 +649,7 @@ impl Host {
                 }) => (self.on_nudge)(chat_id),
                 _ => tracing::warn!("device-room: malformed nudge — ignoring"),
             }
-            return;
+            return true;
         }
         if header.k == BOTS_NUDGE_KIND {
             // Bot network nudge: the bot's host pulls that room's inbox.
@@ -543,10 +671,10 @@ impl Host {
                 (Ok(_), None) => {}
                 _ => tracing::warn!("device-room: malformed bots nudge — ignoring"),
             }
-            return;
+            return true;
         }
         let Some(from) = header.from else {
-            return;
+            return true;
         };
         match header.k.as_str() {
             NOISE_KIND => self.hello(&from, &payload, conns).await,
@@ -559,10 +687,11 @@ impl Host {
                     // leave the client calling into a link that can never
                     // answer; the refusal makes it dial a fresh session.
                     tracing::info!(conn = %from, "device-room: sealed frame for a session this host doesn't hold; asking the client to reconnect");
-                    self.refuse(&from, CHANNEL_FAILED).await;
-                    return;
+                    return self.refuse(&from, CHANNEL_FAILED);
                 };
-                let Some(session) = &conn.session else { return };
+                let Some(session) = &conn.session else {
+                    return true;
+                };
                 if self.trust.require_paired()
                     && !conn
                         .client
@@ -571,8 +700,7 @@ impl Host {
                 {
                     tracing::warn!(conn = %from, "device-room: closing a session whose device left the trust group");
                     conns.remove(&from);
-                    self.refuse(&from, UNTRUSTED_DEVICE).await;
-                    return;
+                    return self.refuse(&from, UNTRUSTED_DEVICE);
                 }
                 if conn
                     .client
@@ -581,66 +709,107 @@ impl Host {
                 {
                     tracing::warn!(conn = %from, "device-room: closing a session whose device became receive-only");
                     conns.remove(&from);
-                    self.refuse(&from, RECEIVE_ONLY).await;
-                    return;
+                    return self.refuse(&from, RECEIVE_ONLY);
                 }
                 let opened = lock(session).open(&payload);
                 match opened {
                     Ok(Some(message)) => {
                         let text = String::from_utf8_lossy(&message).into_owned();
-                        if conn.in_tx.send(text).await.is_err() {
-                            tracing::warn!("device-room: virtual conn dispatch loop gone");
+                        match conn.in_tx.try_send(text) {
+                            Ok(()) => true,
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                tracing::warn!(
+                                    conn = %from,
+                                    "device-room: client inbound queue full; closing congested conn"
+                                );
+                                conns.remove(&from);
+                                self.refuse(&from, CHANNEL_FAILED)
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                tracing::warn!(
+                                    conn = %from,
+                                    "device-room: virtual conn dispatch loop gone; removing conn"
+                                );
+                                conns.remove(&from);
+                                true
+                            }
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => true,
                     Err(err) => {
                         tracing::warn!(conn = %from, error = %err, "device-room: secure frame refused; closing conn");
                         conns.remove(&from);
-                        self.refuse(&from, CHANNEL_FAILED).await;
+                        self.refuse(&from, CHANNEL_FAILED)
                     }
                 }
             }
             RPC_KIND => {
                 if conns.get(&from).is_some_and(|conn| conn.session.is_some()) {
                     tracing::warn!(conn = %from, "device-room: dropping a plaintext frame on a secure conn");
-                    return;
+                    return true;
                 }
                 if !conns.contains_key(&from) {
                     self.trust.refresh().await;
                 }
                 if self.trust.require_paired() {
                     conns.remove(&from);
-                    self.refuse_plaintext(&from, &payload).await;
-                    return;
+                    return self.refuse_plaintext(&from, &payload);
                 }
-                let conn = conns.entry(from.clone()).or_insert_with(|| {
-                    make_virtual_conn(self.service.clone(), from, self.out_tx.clone(), None)
-                });
                 let text = String::from_utf8_lossy(&payload).into_owned();
-                if conn.in_tx.send(text).await.is_err() {
-                    tracing::warn!("device-room: virtual conn dispatch loop gone");
+                let send_result = {
+                    let conn = conns.entry(from.clone()).or_insert_with(|| {
+                        make_virtual_conn(
+                            self.service.clone(),
+                            from.clone(),
+                            self.out_tx.clone(),
+                            None,
+                        )
+                    });
+                    conn.in_tx.try_send(text)
+                };
+                match send_result {
+                    Ok(()) => true,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!(
+                            conn = %from,
+                            "device-room: plaintext client inbound queue full; closing congested conn"
+                        );
+                        conns.remove(&from);
+                        self.refuse(&from, CHANNEL_FAILED)
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        tracing::warn!(
+                            conn = %from,
+                            "device-room: virtual conn dispatch loop gone; removing conn"
+                        );
+                        conns.remove(&from);
+                        true
+                    }
                 }
             }
-            _ => {} // future stream kinds (term, tunnel)
+            _ => true, // future stream kinds (term, tunnel)
         }
     }
 
     /// The first handshake message: authenticate the client against the
     /// trust group and open a sealed connection.
-    async fn hello(&self, from: &str, payload: &[u8], conns: &mut HashMap<String, VirtualConn>) {
+    async fn hello(
+        &self,
+        from: &str,
+        payload: &[u8],
+        conns: &mut HashMap<String, VirtualConn>,
+    ) -> bool {
         let Some((&HELLO, message)) = payload.split_first() else {
-            return;
+            return true;
         };
         let Some(keys) = self.trust.local_keys() else {
-            self.refuse(from, HANDSHAKE_FAILED).await;
-            return;
+            return self.refuse(from, HANDSHAKE_FAILED);
         };
         let accepting = match Accepting::read(&keys, &self.device_id, message) {
             Ok(accepting) => accepting,
             Err(err) => {
                 tracing::warn!(conn = %from, error = %err, "device-room: handshake refused");
-                self.refuse(from, HANDSHAKE_FAILED).await;
-                return;
+                return self.refuse(from, HANDSHAKE_FAILED);
             }
         };
         self.trust.refresh().await;
@@ -652,8 +821,7 @@ impl Host {
             if self.trust.require_paired() {
                 tracing::warn!(conn = %from, client = %accepting.client_id,
                     "device-room: refusing a device outside the trust group");
-                self.refuse(from, UNTRUSTED_DEVICE).await;
-                return;
+                return self.refuse(from, UNTRUSTED_DEVICE);
             }
             tracing::info!(conn = %from, client = %accepting.client_id,
                 "device-room: secure session from a device outside the trust group");
@@ -661,13 +829,17 @@ impl Host {
         if member && self.trust.is_receive_only(&accepting.client_id) {
             tracing::warn!(conn = %from, client = %accepting.client_id,
                 "device-room: refusing a receive-only device");
-            self.refuse(from, RECEIVE_ONLY).await;
-            return;
+            return self.refuse(from, RECEIVE_ONLY);
         }
         let client = accepting.client_id.clone();
         let client_key = accepting.client_key;
         match accepting.accept() {
             Ok((reply, session)) => {
+                // Enqueue REPLY before spawning/inserting VirtualConn so a full
+                // control channel leaves no half-initialized connection behind.
+                if !self.send(from, NOISE_KIND, &noise_payload(REPLY, &reply)) {
+                    return false;
+                }
                 let session = Arc::new(std::sync::Mutex::new(session));
                 let mut conn = make_virtual_conn(
                     self.service.clone(),
@@ -677,20 +849,19 @@ impl Host {
                 );
                 conn.client = Some((client.clone(), client_key));
                 conns.insert(from.to_string(), conn);
-                self.send(from, NOISE_KIND, &noise_payload(REPLY, &reply))
-                    .await;
                 tracing::info!(conn = %from, %client, member, "device-room: secure session open");
+                true
             }
             Err(err) => {
                 tracing::warn!(conn = %from, error = %err, "device-room: handshake failed");
-                self.refuse(from, HANDSHAKE_FAILED).await;
+                self.refuse(from, HANDSHAKE_FAILED)
             }
         }
     }
 
     /// A plaintext client on a host that only accepts paired devices: answer
     /// each request with an error, so it fails fast instead of timing out.
-    async fn refuse_plaintext(&self, from: &str, payload: &[u8]) {
+    fn refuse_plaintext(&self, from: &str, payload: &[u8]) -> bool {
         for line in String::from_utf8_lossy(payload).lines() {
             let Ok(frame) = serde_json::from_str::<ClientFrame>(line.trim()) else {
                 continue;
@@ -703,10 +874,13 @@ impl Host {
                 err: Some(PLAINTEXT_REFUSED.into()),
                 ..Default::default()
             };
-            if let Ok(text) = serde_json::to_string(&reply) {
-                self.send(from, RPC_KIND, text.as_bytes()).await;
+            if let Ok(text) = serde_json::to_string(&reply)
+                && !self.send(from, RPC_KIND, text.as_bytes())
+            {
+                return false;
             }
         }
+        true
     }
 }
 
@@ -1151,5 +1325,654 @@ mod tests {
         );
 
         server.await.unwrap();
+    }
+
+    /// RPC service that supports a large streaming flood (`BigFlood`) and a
+    /// fast unary `Echo` for backpressure/reconnection regression tests.
+    struct FloodAndEchoService;
+
+    #[async_trait]
+    impl RpcService for FloodAndEchoService {
+        async fn handle(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            match method {
+                "BigFlood" => {
+                    let count =
+                        params.get("count").and_then(|v| v.as_u64()).unwrap_or(2000) as usize;
+                    let chunk = "x".repeat(64 * 1024);
+                    let stream = futures::stream::iter(
+                        (0..count).map(move |i| serde_json::json!({ "seq": i, "pad": chunk })),
+                    )
+                    .boxed();
+                    Ok(RpcReply::Stream(stream))
+                }
+                "Echo" => Ok(RpcReply::Value(params)),
+                _ => Err(RpcError::UnknownMethod(method.into())),
+            }
+        }
+    }
+
+    struct StaticHostTrust {
+        keys: Arc<cypher_trust::DeviceKeys>,
+        member: (String, [u8; 32]),
+    }
+
+    #[async_trait]
+    impl PeerTrust for StaticHostTrust {
+        fn local_keys(&self) -> Option<Arc<cypher_trust::DeviceKeys>> {
+            Some(self.keys.clone())
+        }
+
+        fn peer_key(&self, device_id: &str) -> Option<[u8; 32]> {
+            (device_id == self.member.0).then_some(self.member.1)
+        }
+
+        async fn is_member(&self, device_id: &str, key: &[u8; 32]) -> bool {
+            self.is_known_member(device_id, key)
+        }
+
+        fn require_paired(&self) -> bool {
+            false
+        }
+
+        fn is_known_member(&self, device_id: &str, key: &[u8; 32]) -> bool {
+            device_id == self.member.0 && key == &self.member.1
+        }
+    }
+
+    fn client_rpc_frame(from: &str, id: u64, method: &str, params: serde_json::Value) -> Vec<u8> {
+        let mut header = DeviceFrameHeader::new(RPC_KIND, RPC_KIND);
+        header.from = Some(from.to_string());
+        let body = serde_json::to_string(&ClientFrame {
+            id,
+            method: Some(method.to_string()),
+            params,
+            cancel: false,
+        })
+        .unwrap();
+        encode_device_frame(&header, body.as_bytes()).unwrap()
+    }
+
+    fn unknown_secure_frame(from: &str) -> Vec<u8> {
+        let mut header = DeviceFrameHeader::new(RPC_KIND, SECURE_KIND);
+        header.from = Some(from.to_string());
+        encode_device_frame(&header, b"stale-ciphertext").unwrap()
+    }
+
+    fn invalid_hello_frame(from: &str) -> Vec<u8> {
+        let mut header = DeviceFrameHeader::new(NOISE_KIND, NOISE_KIND);
+        header.from = Some(from.to_string());
+        encode_device_frame(&header, &noise_payload(HELLO, b"bad-handshake")).unwrap()
+    }
+
+    async fn wait_for_full<T>(tx: &mpsc::Sender<T>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tx.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("channel should saturate under backpressure");
+    }
+
+    /// Issue #161 regression: when a stalled relay stops reading and a
+    /// VirtualConn fills `out_tx` (all 256 slots), injecting `SECURE_KIND` (unknown
+    /// conn) and `HELLO` frames (triggering `Host::refuse` / `Host::send`) must
+    /// NOT deadlock `host_session`. When the server later closes, the session
+    /// exits promptly and a subsequent session reconnects and serves RPC normally.
+    #[tokio::test]
+    async fn issue_161_backpressure_with_inbound_control_frames_does_not_deadlock_and_reconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (out_full_tx, out_full_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ctrl_processed_tx, ctrl_processed_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: stop reading from the WS stream so TCP send buffer
+            // and `out_tx` saturate completely.
+            let (s1, _) = listener.accept().await.unwrap();
+            let ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+            let (mut server_sink1, _server_stream1_unread) = ws1.split();
+            server_sink1
+                .send(WsMessage::Binary(client_rpc_frame(
+                    "flood-client",
+                    1,
+                    "BigFlood",
+                    serde_json::json!({}),
+                )))
+                .await
+                .unwrap();
+
+            // Wait until the host's `out_tx` is provably 256/256 full.
+            out_full_rx.await.unwrap();
+
+            // Inject inbound frames that invoke `Host::refuse` / `Host::hello` -> `Host::send`.
+            server_sink1
+                .send(WsMessage::Binary(unknown_secure_frame("stale-client")))
+                .await
+                .unwrap();
+            server_sink1
+                .send(WsMessage::Binary(invalid_hello_frame("new-client")))
+                .await
+                .unwrap();
+
+            // Wait until the host's reader processed both control frames without blocking.
+            ctrl_processed_rx.await.unwrap();
+
+            // Close the stalled socket; reader must observe Close and exit immediately.
+            let _ = server_sink1.send(WsMessage::Close(None)).await;
+            drop((server_sink1, _server_stream1_unread));
+
+            // Connection 2: verify a fresh host session reconnects and serves Echo RPC.
+            let (s2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+            ws2.send(WsMessage::Binary(client_rpc_frame(
+                "good-client",
+                7,
+                "Echo",
+                serde_json::json!({ "recovered": true }),
+            )))
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(msg) = ws2.next().await {
+                    if let Ok(WsMessage::Binary(bytes)) = msg {
+                        let (hdr, payload) = decode_device_frame(&bytes).unwrap();
+                        if hdr.to.as_deref() == Some("good-client") && hdr.k == RPC_KIND {
+                            return serde_json::from_slice::<ServerFrame>(&payload).unwrap();
+                        }
+                    }
+                }
+                panic!("host closed before answering Echo");
+            })
+            .await
+            .expect("reconnected host should answer Echo promptly");
+            assert_eq!(reply.id, 7);
+            assert_eq!(reply.ok, Some(serde_json::json!({ "recovered": true })));
+            let _ = ws2.close(None).await;
+        });
+
+        let url = format!("ws://{addr}/device/dev-a/ws?role=host&token=tok");
+        let service: Arc<dyn RpcService> = Arc::new(FloodAndEchoService);
+        let on_nudge: NudgeHandler = Arc::new(|_| {});
+        let trust: Arc<dyn PeerTrust> = Arc::new(NoTrust);
+
+        // Session 1 via `drive_host_session` so we can observe `out_tx` and `ctrl_tx` capacity.
+        let ws1 = cypher_net::dial::connect_ws(&url).await.unwrap();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CTRL_CHANNEL_CAP);
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(OUT_CHANNEL_CAP);
+        let ctrl_probe = ctrl_tx.clone();
+        let out_probe = out_tx.clone();
+        let host = Host {
+            service: service.clone(),
+            ctrl_tx,
+            out_tx,
+            on_nudge: on_nudge.clone(),
+            on_bots_nudge: None,
+            trust: trust.clone(),
+            device_id: "dev-a".to_string(),
+        };
+        let session1 = tokio::spawn(drive_host_session(
+            ws1,
+            host,
+            ctrl_rx,
+            out_rx,
+            HostSessionTimeouts {
+                ping_interval: Duration::from_secs(30),
+                silence_lease: Duration::from_secs(30),
+                write_timeout: Duration::from_secs(30),
+            },
+        ));
+
+        wait_for_full(&out_probe).await;
+        out_full_tx.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while ctrl_probe.capacity() > CTRL_CHANNEL_CAP - 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader must queue both control frames despite full out_tx");
+        ctrl_processed_tx.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), session1)
+            .await
+            .expect("host_session must exit promptly on Close instead of deadlocking")
+            .unwrap();
+
+        // Session 2: reconnect via `host_session_with_timeouts`.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            host_session_with_timeouts(
+                &url,
+                &service,
+                &on_nudge,
+                None,
+                None,
+                &trust,
+                "dev-a",
+                HostSessionTimeouts::default(),
+            ),
+        )
+        .await
+        .expect("reconnected host_session should finish cleanly")
+        .unwrap();
+
+        server.await.unwrap();
+    }
+
+    /// Overflowing `ctrl_tx` while the writer is stalled behind TCP backpressure
+    /// tears down the session immediately (instead of deadlocking or waiting for
+    /// long write/silence timeouts).
+    #[tokio::test]
+    async fn ctrl_channel_overflow_under_stalled_writer_exits_session_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (out_full_tx, out_full_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+            let (mut server_sink, _server_stream_unread) = ws.split();
+            server_sink
+                .send(WsMessage::Binary(client_rpc_frame(
+                    "flood-client",
+                    1,
+                    "BigFlood",
+                    serde_json::json!({}),
+                )))
+                .await
+                .unwrap();
+            out_full_rx.await.unwrap();
+            for i in 0..=CTRL_CHANNEL_CAP {
+                let frame = unknown_secure_frame(&format!("stale-{i}"));
+                if server_sink.send(WsMessage::Binary(frame)).await.is_err() {
+                    break;
+                }
+            }
+            // Hold the socket open so only `ctrl_tx` overflow can exit the host.
+            hold_for(Duration::from_secs(10)).await;
+        });
+
+        let url = format!("ws://{addr}/device/dev-a/ws?role=host&token=tok");
+        let ws = cypher_net::dial::connect_ws(&url).await.unwrap();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CTRL_CHANNEL_CAP);
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(OUT_CHANNEL_CAP);
+        let out_probe = out_tx.clone();
+        let host = Host {
+            service: Arc::new(FloodAndEchoService),
+            ctrl_tx,
+            out_tx,
+            on_nudge: Arc::new(|_| {}),
+            on_bots_nudge: None,
+            trust: Arc::new(NoTrust),
+            device_id: "dev-a".to_string(),
+        };
+        let session = tokio::spawn(drive_host_session(
+            ws,
+            host,
+            ctrl_rx,
+            out_rx,
+            HostSessionTimeouts {
+                ping_interval: Duration::from_secs(60),
+                silence_lease: Duration::from_secs(60),
+                write_timeout: Duration::from_secs(60),
+            },
+        ));
+
+        wait_for_full(&out_probe).await;
+        out_full_tx.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), session)
+            .await
+            .expect("ctrl_tx overflow must tear down session immediately")
+            .unwrap();
+        server.abort();
+    }
+
+    /// If `ctrl_tx` is full when `Host::hello` tries to enqueue `REPLY`, `hello`
+    /// must return `false` without leaving a half-initialized `VirtualConn` in `conns`.
+    #[tokio::test]
+    async fn hello_leaves_no_virtual_conn_when_ctrl_queue_is_full() {
+        let host_keys = Arc::new(cypher_trust::DeviceKeys::generate("dev-host"));
+        let client_keys = cypher_trust::DeviceKeys::generate("dev-client");
+        let trust: Arc<dyn PeerTrust> = Arc::new(StaticHostTrust {
+            keys: host_keys.clone(),
+            member: ("dev-client".to_string(), client_keys.dh_public()),
+        });
+        let (_initiator, first) =
+            cypher_trust::noise::Initiator::start(&client_keys, "dev-host", &host_keys.dh_public())
+                .unwrap();
+        let hello_payload = noise_payload(HELLO, &first);
+
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel::<Vec<u8>>(1);
+        ctrl_tx.try_send(vec![0u8; 4]).unwrap(); // fill ctrl_tx completely
+        let (out_tx, _out_rx) = mpsc::channel::<Vec<u8>>(4);
+        let host = Host {
+            service: Arc::new(NoopService),
+            ctrl_tx,
+            out_tx,
+            on_nudge: Arc::new(|_| {}),
+            on_bots_nudge: None,
+            trust,
+            device_id: "dev-host".to_string(),
+        };
+        let mut conns = HashMap::new();
+        let keep_alive = host.hello("conn-1", &hello_payload, &mut conns).await;
+        assert!(!keep_alive, "full ctrl_tx must signal session teardown");
+        assert!(
+            conns.is_empty(),
+            "failed REPLY enqueue must not leave a half-initialized VirtualConn"
+        );
+    }
+
+    /// A stalled uplink write (peer stops reading and never closes) exits
+    /// `host_session` within `write_timeout`, far earlier than `silence_lease`.
+    #[tokio::test]
+    async fn host_session_exits_within_write_timeout_when_uplink_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+            let (mut server_sink, _server_stream_unread) = ws.split();
+            server_sink
+                .send(WsMessage::Binary(client_rpc_frame(
+                    "flood-client",
+                    1,
+                    "BigFlood",
+                    serde_json::json!({}),
+                )))
+                .await
+                .unwrap();
+            hold_for(Duration::from_secs(30)).await;
+        });
+
+        let url = format!("ws://{addr}/device/dev-a/ws?role=host&token=tok");
+        let service: Arc<dyn RpcService> = Arc::new(FloodAndEchoService);
+        let on_nudge: NudgeHandler = Arc::new(|_| {});
+        let trust: Arc<dyn PeerTrust> = Arc::new(NoTrust);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            host_session_with_timeouts(
+                &url,
+                &service,
+                &on_nudge,
+                None,
+                None,
+                &trust,
+                "dev-a",
+                HostSessionTimeouts {
+                    ping_interval: Duration::from_secs(30),
+                    silence_lease: Duration::from_secs(30),
+                    write_timeout: Duration::from_millis(150),
+                },
+            ),
+        )
+        .await
+        .expect("host_session must exit on write_timeout well before 30s silence_lease");
+        assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+        server.abort();
+    }
+
+    /// Even while outbound writes are completely backed up, a silent peer with
+    /// no pongs triggers `SILENCE_LEASE` independently in the reader.
+    #[tokio::test]
+    async fn host_session_exits_on_silence_lease_under_outbound_backpressure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+            let (mut server_sink, _server_stream_unread) = ws.split();
+            server_sink
+                .send(WsMessage::Binary(client_rpc_frame(
+                    "flood-client",
+                    1,
+                    "BigFlood",
+                    serde_json::json!({}),
+                )))
+                .await
+                .unwrap();
+            hold_for(Duration::from_secs(30)).await;
+        });
+
+        let url = format!("ws://{addr}/device/dev-a/ws?role=host&token=tok");
+        let service: Arc<dyn RpcService> = Arc::new(FloodAndEchoService);
+        let on_nudge: NudgeHandler = Arc::new(|_| {});
+        let trust: Arc<dyn PeerTrust> = Arc::new(NoTrust);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            host_session_with_timeouts(
+                &url,
+                &service,
+                &on_nudge,
+                None,
+                None,
+                &trust,
+                "dev-a",
+                HostSessionTimeouts {
+                    ping_interval: Duration::from_secs(30),
+                    silence_lease: Duration::from_millis(150),
+                    write_timeout: Duration::from_secs(30),
+                },
+            ),
+        )
+        .await
+        .expect("reader silence_lease must fire even while writer is blocked on sink.send");
+        assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+        server.abort();
+    }
+
+    /// Under a full `out_tx` (256 bulk frames), `biased;` writer priority
+    /// delivers both `ctrl_rx` frames and `"ping"` keepalives ahead of queued
+    /// bulk data frames.
+    #[tokio::test]
+    async fn writer_prioritizes_ping_and_ctrl_over_saturated_out_queue() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+
+            // First frame must be the control frame, preempting all 256 queued bulk frames.
+            let first = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .expect("first frame should arrive")
+                .unwrap()
+                .unwrap();
+            let WsMessage::Binary(first_bytes) = first else {
+                panic!("expected binary control frame first, got {first:?}");
+            };
+            let (hdr, _) = decode_device_frame(&first_bytes).unwrap();
+            assert_eq!(hdr.k, NOISE_KIND, "ctrl frame must preempt full out_tx");
+            assert_eq!(hdr.to.as_deref(), Some("priority-client"));
+
+            // Pause briefly so the 10ms ping timer becomes ready while bulk frames remain queued.
+            hold_for(Duration::from_millis(40)).await;
+
+            // Keep reading until we see a text "ping"; it must arrive before all 256 bulk frames.
+            let mut bulk_before_ping = 0usize;
+            let saw_ping = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(msg) = ws.next().await {
+                    match msg.unwrap() {
+                        WsMessage::Text(text) if text == "ping" => return true,
+                        WsMessage::Binary(_) => bulk_before_ping += 1,
+                        _ => {}
+                    }
+                }
+                false
+            })
+            .await
+            .expect("ping should arrive promptly");
+            assert!(saw_ping, "expected text ping keepalive");
+            assert!(
+                bulk_before_ping < OUT_CHANNEL_CAP,
+                "ping must preempt remaining queued bulk frames, saw {bulk_before_ping} of {OUT_CHANNEL_CAP}"
+            );
+            let _ = ws.close(None).await;
+        });
+
+        let url = format!("ws://{addr}/device/dev-a/ws?role=host&token=tok");
+        let ws = cypher_net::dial::connect_ws(&url).await.unwrap();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CTRL_CHANNEL_CAP);
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(OUT_CHANNEL_CAP);
+
+        // Pre-fill all 256 slots of `out_tx` with 128 KiB frames (32 MiB total) so
+        // even large Linux loopback TCP buffers cannot swallow them all at once,
+        // then enqueue one control frame.
+        let bulk_payload = vec![b'b'; 128 * 1024];
+        for i in 0..OUT_CHANNEL_CAP {
+            let hdr = DeviceFrameHeader::new(RPC_KIND, RPC_KIND).with_to(format!("bulk-{i}"));
+            let frame = encode_device_frame(&hdr, &bulk_payload).unwrap();
+            out_tx.try_send(frame).unwrap();
+        }
+        let ctrl_hdr = DeviceFrameHeader::new(NOISE_KIND, NOISE_KIND).with_to("priority-client");
+        let ctrl_frame = encode_device_frame(
+            &ctrl_hdr,
+            &noise_payload(REFUSED, CHANNEL_FAILED.as_bytes()),
+        )
+        .unwrap();
+        ctrl_tx.try_send(ctrl_frame).unwrap();
+
+        let host = Host {
+            service: Arc::new(NoopService),
+            ctrl_tx,
+            out_tx,
+            on_nudge: Arc::new(|_| {}),
+            on_bots_nudge: None,
+            trust: Arc::new(NoTrust),
+            device_id: "dev-a".to_string(),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            drive_host_session(
+                ws,
+                host,
+                ctrl_rx,
+                out_rx,
+                HostSessionTimeouts {
+                    ping_interval: Duration::from_millis(10),
+                    silence_lease: Duration::from_secs(10),
+                    write_timeout: Duration::from_secs(10),
+                },
+            ),
+        )
+        .await
+        .expect("session should exit after server closes");
+        server.await.unwrap();
+    }
+
+    /// Flooding one client's inbound queue (`conn.in_tx`, cap 256) evicts only
+    /// that congested client with a `CHANNEL_FAILED` refusal while keeping the
+    /// host session and all other healthy clients operational (both plaintext
+    /// `RPC_KIND` and sealed `SECURE_KIND`).
+    #[tokio::test]
+    async fn inbound_flood_from_one_client_evicts_only_that_client() {
+        let host_keys = Arc::new(cypher_trust::DeviceKeys::generate("dev-host"));
+        let client_keys = cypher_trust::DeviceKeys::generate("dev-client");
+        let trust: Arc<dyn PeerTrust> = Arc::new(StaticHostTrust {
+            keys: host_keys.clone(),
+            member: ("dev-client".to_string(), client_keys.dh_public()),
+        });
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(CTRL_CHANNEL_CAP);
+        let (out_tx, _out_rx) = mpsc::channel::<Vec<u8>>(OUT_CHANNEL_CAP);
+        let host = Host {
+            service: Arc::new(NoopService),
+            ctrl_tx,
+            out_tx,
+            on_nudge: Arc::new(|_| {}),
+            on_bots_nudge: None,
+            trust,
+            device_id: "dev-host".to_string(),
+        };
+
+        // Plaintext flood client with a stalled dispatch loop (in_rx never polled)
+        // alongside a healthy client whose in_rx is actively read.
+        let (flood_in_tx, _flood_in_rx_stalled) = mpsc::channel::<String>(256);
+        let (good_in_tx, mut good_in_rx) = mpsc::channel::<String>(256);
+        let mut conns = HashMap::new();
+        conns.insert(
+            "flood-plain".to_string(),
+            VirtualConn {
+                in_tx: flood_in_tx,
+                session: None,
+                client: None,
+            },
+        );
+        conns.insert(
+            "good-client".to_string(),
+            VirtualConn {
+                in_tx: good_in_tx,
+                session: None,
+                client: None,
+            },
+        );
+
+        let flood_frame = client_rpc_frame("flood-plain", 1, "Echo", serde_json::json!({}));
+        for _ in 0..256 {
+            assert!(host.handle_frame(&flood_frame, &mut conns).await);
+        }
+        assert!(conns.contains_key("flood-plain"));
+        // 257th frame hits `TrySendError::Full`: evict only `flood-plain`, keep session alive.
+        assert!(host.handle_frame(&flood_frame, &mut conns).await);
+        assert!(!conns.contains_key("flood-plain"));
+        assert!(conns.contains_key("good-client"));
+
+        let refusal = ctrl_rx
+            .try_recv()
+            .expect("evicted client should receive CHANNEL_FAILED refusal");
+        let (hdr, payload) = decode_device_frame(&refusal).unwrap();
+        assert_eq!(hdr.to.as_deref(), Some("flood-plain"));
+        assert_eq!(hdr.k, NOISE_KIND);
+        assert_eq!(payload, noise_payload(REFUSED, CHANNEL_FAILED.as_bytes()));
+
+        // Healthy client still receives frames normally.
+        let good_frame = client_rpc_frame("good-client", 2, "Echo", serde_json::json!({"ok": 1}));
+        assert!(host.handle_frame(&good_frame, &mut conns).await);
+        let delivered = good_in_rx.try_recv().expect("healthy client still works");
+        assert!(delivered.contains("\"id\":2"));
+
+        // Also verify sealed (`SECURE_KIND`) inbound queue overflow evicts only the flooded conn.
+        let (initiator, first) =
+            cypher_trust::noise::Initiator::start(&client_keys, "dev-host", &host_keys.dh_public())
+                .unwrap();
+        let accepting = Accepting::read(&host_keys, "dev-host", &first).unwrap();
+        let (reply, host_session) = accepting.accept().unwrap();
+        let mut client_session = initiator.finish(&reply).unwrap();
+
+        let (sec_in_tx, _sec_in_rx_stalled) = mpsc::channel::<String>(256);
+        conns.insert(
+            "flood-secure".to_string(),
+            VirtualConn {
+                in_tx: sec_in_tx,
+                session: Some(Arc::new(std::sync::Mutex::new(host_session))),
+                client: Some(("dev-client".to_string(), client_keys.dh_public())),
+            },
+        );
+        for i in 0..257 {
+            let ct = client_session
+                .seal(format!(r#"{{"id":{i},"method":"Echo"}}"#).as_bytes())
+                .unwrap();
+            let mut hdr = DeviceFrameHeader::new(RPC_KIND, SECURE_KIND);
+            hdr.from = Some("flood-secure".to_string());
+            let frame = encode_device_frame(&hdr, &ct[0]).unwrap();
+            assert!(host.handle_frame(&frame, &mut conns).await);
+        }
+        assert!(!conns.contains_key("flood-secure"));
+        assert!(conns.contains_key("good-client"));
+        let sec_refusal = ctrl_rx
+            .try_recv()
+            .expect("evicted secure client should receive CHANNEL_FAILED refusal");
+        let (hdr, payload) = decode_device_frame(&sec_refusal).unwrap();
+        assert_eq!(hdr.to.as_deref(), Some("flood-secure"));
+        assert_eq!(payload, noise_payload(REFUSED, CHANNEL_FAILED.as_bytes()));
     }
 }

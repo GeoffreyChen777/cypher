@@ -657,10 +657,7 @@ fn pipe_pair() -> (BinPipe, ServerEnd) {
     let (c2s_tx, c2s_rx) = mpsc::channel(64);
     let (s2c_tx, s2c_rx) = mpsc::channel(64);
     (
-        BinPipe {
-            tx: c2s_tx,
-            rx: s2c_rx,
-        },
+        BinPipe::new(c2s_tx, s2c_rx),
         ServerEnd {
             tx: s2c_tx,
             rx: c2s_rx,
