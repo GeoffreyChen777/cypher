@@ -35,6 +35,22 @@ pub use registry::{
 pub use store::{ChatReadRootRow, ConversionRow, DocWrite, DocsStore, StoreError, StoredDoc};
 pub use types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};
 
+/// Drop guard that aborts an owned background task (e.g., a WebSocket pump)
+/// immediately when its transport pipe is dropped on reconnect or shutdown.
+pub(crate) struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl AbortOnDrop {
+    pub(crate) fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(handle)
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Lock a mutex, ignoring poisoning: the guarded state stays consistent
 /// across every critical section, so one panicking thread must not take the
 /// room clients down with it.

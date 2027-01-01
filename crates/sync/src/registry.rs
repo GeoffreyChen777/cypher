@@ -19,10 +19,9 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use cypher_doc::{PendingBatch, RegistryDoc, RegistryRow, StateOutcome};
 
@@ -40,6 +39,12 @@ use crate::{lock, now_ms};
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// Transport silence lease: pongs count, so a healthy socket never trips this.
 const SILENCE_LEASE: Duration = Duration::from_secs(45);
+/// Bound on a single WebSocket write (`sink.send`). Strictly shorter than
+/// [`SILENCE_LEASE`] so a blackholed/zero-window uplink fails promptly instead
+/// of stalling the pump indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Short bound for sending a graceful Close frame during pipe teardown.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bound on one dial attempt (URL fetch + WS handshake).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// The server must answer a hello with `state` within this deadline.
@@ -158,6 +163,30 @@ pub trait RegistryTransport: Send + Sync + 'static {
 pub(crate) struct TextPipe {
     pub(crate) tx: mpsc::Sender<String>,
     pub(crate) rx: mpsc::Receiver<String>,
+    _pump: Option<crate::AbortOnDrop>,
+}
+
+impl TextPipe {
+    #[cfg(test)]
+    pub(crate) fn new(tx: mpsc::Sender<String>, rx: mpsc::Receiver<String>) -> Self {
+        Self {
+            tx,
+            rx,
+            _pump: None,
+        }
+    }
+
+    pub(crate) fn with_pump(
+        tx: mpsc::Sender<String>,
+        rx: mpsc::Receiver<String>,
+        pump: tokio::task::AbortHandle,
+    ) -> Self {
+        Self {
+            tx,
+            rx,
+            _pump: Some(crate::AbortOnDrop::new(pump)),
+        }
+    }
 }
 
 pub(crate) trait TextConnector: Send + Sync + 'static {
@@ -178,63 +207,131 @@ impl TextConnector for WsTextConnector {
                 .map_err(|e| SyncError::WebSocket(e.to_string()))?;
             let (out_tx, out_rx) = mpsc::channel(64);
             let (in_tx, in_rx) = mpsc::channel(64);
-            tokio::spawn(pump(ws, out_rx, in_tx));
-            Ok(TextPipe {
-                tx: out_tx,
-                rx: in_rx,
-            })
+            let pump_task = tokio::spawn(pump(ws, out_rx, in_tx));
+            Ok(TextPipe::with_pump(out_tx, in_rx, pump_task.abort_handle()))
         })
     }
 }
 
+#[derive(Clone, Copy)]
+struct PumpTimeouts {
+    ping_interval: Duration,
+    silence_lease: Duration,
+    write_timeout: Duration,
+    close_timeout: Duration,
+}
+
 /// Shuttle text frames between the WebSocket and the actor's channels, plus
 /// the ping keepalive and the transport silence lease.
-async fn pump(
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+async fn pump<S>(
+    ws: WebSocketStream<S>,
+    out_rx: mpsc::Receiver<String>,
+    in_tx: mpsc::Sender<String>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    pump_with_timeouts(
+        ws,
+        out_rx,
+        in_tx,
+        PumpTimeouts {
+            ping_interval: PING_INTERVAL,
+            silence_lease: SILENCE_LEASE,
+            write_timeout: WRITE_TIMEOUT,
+            close_timeout: CLOSE_TIMEOUT,
+        },
+    )
+    .await;
+}
+
+async fn pump_with_timeouts<S>(
+    ws: WebSocketStream<S>,
     mut out_rx: mpsc::Receiver<String>,
     in_tx: mpsc::Sender<String>,
-) {
+    timeouts: PumpTimeouts,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sink, mut stream) = ws.split();
-    let mut ping = tokio::time::interval(PING_INTERVAL);
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ping.tick().await;
-    let mut last_rx = tokio::time::Instant::now();
-    loop {
-        tokio::select! {
-            frame = out_rx.recv() => match frame {
-                Some(text) => {
-                    if sink.send(WsMessage::Text(text)).await.is_err() {
-                        break;
+    let writer = async move {
+        let mut ping = tokio::time::interval(timeouts.ping_interval);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await;
+        loop {
+            let (msg, is_close) = tokio::select! {
+                biased;
+                _ = ping.tick() => (WsMessage::Text("ping".into()), false),
+                frame = out_rx.recv() => match frame {
+                    Some(text) => (WsMessage::Text(text), false),
+                    None => (WsMessage::Close(None), true),
+                },
+            };
+            let limit = if is_close {
+                timeouts.close_timeout
+            } else {
+                timeouts.write_timeout
+            };
+            match tokio::time::timeout(limit, sink.send(msg)).await {
+                Ok(Ok(())) if !is_close => {}
+                Ok(Ok(())) => break,
+                Ok(Err(err)) => {
+                    if !is_close {
+                        tracing::warn!(error = %err, "registry socket write failed; treating as dead");
                     }
-                }
-                None => {
-                    let _ = sink.send(WsMessage::Close(None)).await;
                     break;
                 }
-            },
-            frame = stream.next() => match frame {
+                Err(_) => {
+                    if !is_close {
+                        tracing::warn!(
+                            timeout_ms = limit.as_millis() as u64,
+                            "registry socket write timed out; treating as dead"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    };
+    let reader = async move {
+        let mut last_rx = tokio::time::Instant::now();
+        loop {
+            let lease_deadline = last_rx + timeouts.silence_lease;
+            let frame = tokio::select! {
+                frame = stream.next() => frame,
+                _ = tokio::time::sleep_until(lease_deadline) => {
+                    tracing::warn!("registry socket silent past lease; treating as dead");
+                    break;
+                }
+            };
+            match frame {
                 Some(Ok(WsMessage::Text(text))) => {
                     last_rx = tokio::time::Instant::now();
                     let text = text.to_string();
-                    if text != "pong" && in_tx.send(text).await.is_err() {
-                        break;
+                    if text != "pong" {
+                        let send_deadline = last_rx + timeouts.silence_lease;
+                        tokio::select! {
+                            sent = in_tx.send(text) => {
+                                if sent.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep_until(send_deadline) => {
+                                tracing::warn!("registry inbound consumer stalled past lease; treating as dead");
+                                break;
+                            }
+                        }
                     }
                 }
+                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {
                     last_rx = tokio::time::Instant::now();
                 }
-                Some(Err(_)) | None => break,
-            },
-            _ = ping.tick() => {
-                if sink.send(WsMessage::Text("ping".into())).await.is_err() {
-                    break;
-                }
-            }
-            _ = tokio::time::sleep_until(last_rx + SILENCE_LEASE) => {
-                tracing::warn!("registry socket silent past lease; treating as dead");
-                break;
             }
         }
+    };
+    tokio::select! {
+        _ = writer => {}
+        _ = reader => {}
     }
 }
 

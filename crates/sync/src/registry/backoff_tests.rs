@@ -174,10 +174,7 @@ impl TextConnector for ScriptedSessions {
                     }
                 }
             });
-            Ok(TextPipe {
-                tx: c_out_tx,
-                rx: c_in_rx,
-            })
+            Ok(TextPipe::new(c_out_tx, c_in_rx))
         })
     }
 }
@@ -350,7 +347,7 @@ impl TextConnector for QueueTextConnector {
 fn text_pipe_pair() -> (TextPipe, mpsc::Sender<String>, mpsc::Receiver<String>) {
     let (c_tx, s_rx) = mpsc::channel::<String>(16);
     let (s_tx, c_rx) = mpsc::channel::<String>(16);
-    (TextPipe { tx: c_tx, rx: c_rx }, s_tx, s_rx)
+    (TextPipe::new(c_tx, c_rx), s_tx, s_rx)
 }
 
 #[tokio::test(start_paused = true)]
@@ -570,10 +567,9 @@ async fn conn_presence_uses_180s_ttl_when_relaxed_immediate_gone_and_30s_with_le
 
     let (c_out_tx, mut s_in_rx) = mpsc::channel::<String>(16);
     let (s_out_tx, c_in_rx) = mpsc::channel::<String>(16);
-    let connector = Arc::new(HandDriven(Mutex::new(Some(TextPipe {
-        tx: c_out_tx,
-        rx: c_in_rx,
-    }))));
+    let connector = Arc::new(HandDriven(Mutex::new(Some(TextPipe::new(
+        c_out_tx, c_in_rx,
+    )))));
 
     let server = tokio::spawn(async move {
         let hello = s_in_rx.recv().await.expect("hello");
@@ -671,4 +667,144 @@ async fn conn_presence_uses_180s_ttl_when_relaxed_immediate_gone_and_30s_with_le
     assert_eq!(client.stats().disconnects, 0);
 
     client.shutdown().await;
+}
+
+/// Best-effort presence beats must drop via `try_send` when `pipe.tx` is full
+/// instead of blocking `RegistryActor` or disconnecting the live session.
+#[tokio::test(start_paused = true)]
+async fn presence_drops_when_pipe_tx_full_without_blocking_actor_or_disconnecting() {
+    let (pipe, s_tx, mut s_rx) = text_pipe_pair();
+    let server = tokio::spawn(async move {
+        let _hello = s_rx.recv().await.unwrap();
+        s_tx.send(
+            r#"{"t":"state","seq":1,"full":true,"gcFloor":0,"rows":[],"presence":{}}"#.into(),
+        )
+        .await
+        .unwrap();
+        (s_tx, s_rx)
+    });
+
+    let doc = Arc::new(Mutex::new(RegistryDoc::new("dev-a")));
+    let client = RegistryClient::connect_with_tuned(
+        QueueTextConnector::new(vec![pipe]),
+        doc,
+        "dev-a",
+        RegistryTuning::default(),
+    )
+    .await
+    .unwrap();
+    let (s_tx, _s_rx_unread) = server.await.unwrap();
+    settle().await;
+
+    // Stop draining `s_rx` and send more presence beats than `pipe.tx` capacity (16).
+    for i in 1..=25i64 {
+        client.set_presence(i * 1000);
+        settle().await;
+    }
+
+    // Actor must stay responsive to inbound frames and remain connected.
+    s_tx.send(r#"{"t":"presence","device":"peer-z","at":9000}"#.into())
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(client.presence().get("peer-z").copied(), Some(9000));
+    assert!(client.stats().connected);
+    assert_eq!(client.stats().disconnects, 0);
+
+    tokio::time::timeout(Duration::from_secs(2), client.shutdown())
+        .await
+        .expect("shutdown must not block when pipe.tx is full");
+}
+
+/// When the server stops reading and TCP writes stall, `registry::pump` exits
+/// within `write_timeout` (far before `silence_lease`) and closes `in_rx`.
+#[tokio::test]
+async fn registry_pump_exits_within_write_timeout_when_uplink_stalls() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        let (_sink, _stream_unread) = ws.split();
+        let _ = tokio::time::timeout(Duration::from_secs(30), std::future::pending::<()>()).await;
+    });
+
+    let url = format!("ws://{addr}/registry/ws?token=tok");
+    let ws = cypher_net::dial::connect_ws(&url).await.unwrap();
+    let (out_tx, out_rx) = mpsc::channel::<String>(64);
+    let (in_tx, mut in_rx) = mpsc::channel::<String>(64);
+    let pump_task = tokio::spawn(pump_with_timeouts(
+        ws,
+        out_rx,
+        in_tx,
+        PumpTimeouts {
+            ping_interval: Duration::from_secs(30),
+            silence_lease: Duration::from_secs(30),
+            write_timeout: Duration::from_millis(150),
+            close_timeout: Duration::from_millis(100),
+        },
+    ));
+
+    let flooder = tokio::spawn(async move {
+        let chunk = "y".repeat(64 * 1024);
+        for _ in 0..512 {
+            if out_tx.send(chunk.clone()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), pump_task)
+        .await
+        .expect("registry pump must exit on write_timeout well before 30s silence_lease")
+        .unwrap();
+    assert!(
+        in_rx.recv().await.is_none(),
+        "in_rx must close once pump exits"
+    );
+
+    flooder.abort();
+    server.abort();
+}
+
+/// Dropping a `TextPipe` immediately aborts its owned WebSocket pump task so a
+/// stalled socket cannot leak across reconnects or shutdown.
+#[tokio::test]
+async fn dropping_text_pipe_immediately_aborts_pump() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        let (_sink, _stream_unread) = ws.split();
+        let _ = tokio::time::timeout(Duration::from_secs(30), std::future::pending::<()>()).await;
+    });
+
+    let url = format!("ws://{addr}/registry/ws?token=tok");
+    let ws = cypher_net::dial::connect_ws(&url).await.unwrap();
+    let (out_tx, out_rx) = mpsc::channel::<String>(64);
+    let (in_tx, in_rx) = mpsc::channel::<String>(64);
+    let pump_task = tokio::spawn(pump_with_timeouts(
+        ws,
+        out_rx,
+        in_tx,
+        PumpTimeouts {
+            ping_interval: Duration::from_secs(60),
+            silence_lease: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(60),
+            close_timeout: Duration::from_secs(2),
+        },
+    ));
+    let pipe = TextPipe::with_pump(out_tx, in_rx, pump_task.abort_handle());
+
+    drop(pipe);
+    let join = tokio::time::timeout(Duration::from_secs(1), pump_task)
+        .await
+        .expect("dropping TextPipe must abort pump immediately");
+    assert!(
+        join.expect_err("pump task should be cancelled")
+            .is_cancelled()
+    );
+
+    server.abort();
 }

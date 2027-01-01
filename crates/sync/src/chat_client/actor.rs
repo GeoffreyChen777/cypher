@@ -890,7 +890,7 @@ impl Actor {
                         && pipe.tx.try_send(bytes).is_err() { p.send_failed(); }
                 }
                 Some(payload) = self.stream_rx.recv() => {
-                    if !self.send_stream(pipe, payload).await {
+                    if !self.send_stream(pipe, payload) {
                         return SessionEnd::Reconnect;
                     }
                 }
@@ -913,7 +913,7 @@ impl Actor {
                         }
                         FrameOutcome::CatchUpStream(payloads) => {
                             for payload in payloads {
-                                if !self.send_stream(pipe, payload).await {
+                                if !self.send_stream(pipe, payload) {
                                     return SessionEnd::Reconnect;
                                 }
                             }
@@ -1166,7 +1166,9 @@ impl Actor {
 
     /// Send one ephemeral `FRAME.stream` (0x0c) frame over the live WebSocket
     /// without queuing to the outbox or awaiting an `ack` (W3-4).
-    async fn send_stream(&self, pipe: &mut BinPipe, payload: Vec<u8>) -> bool {
+    /// Best-effort: drops the frame under outbound backpressure so ephemeral
+    /// streaming never blocks durable sync timers or tears down the session.
+    fn send_stream(&self, pipe: &mut BinPipe, payload: Vec<u8>) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         if payload.is_empty() || payload.len() > MAX_PUSH_BYTES {
             return true;
@@ -1196,7 +1198,14 @@ impl Actor {
             &wire::StreamHeader::default(),
             wire_payload,
         );
-        pipe.tx.send(frame).await.is_ok()
+        match pipe.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!("chat2: outbound queue full; dropping ephemeral stream frame");
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
     /// Send only the queue's head batch — the quota-probe path.

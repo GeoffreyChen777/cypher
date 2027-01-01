@@ -19,10 +19,9 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::chat_frames::{self as wire, frame_type};
 use crate::lock;
@@ -38,6 +37,12 @@ pub use cipher::{
 
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const SILENCE_LEASE: Duration = Duration::from_secs(45);
+/// Bound on a single WebSocket write (`sink.send`). Strictly shorter than
+/// [`SILENCE_LEASE`] so a blackholed/zero-window uplink fails promptly instead
+/// of stalling the pump indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Short bound for sending a graceful Close frame during pipe teardown.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HELLO_DEADLINE: Duration = Duration::from_secs(15);
 /// Backfill after hello must complete (rowsDone) within this deadline —
@@ -362,6 +367,30 @@ pub(crate) fn plan_catch_up(
 pub(crate) struct BinPipe {
     pub(crate) tx: mpsc::Sender<Vec<u8>>,
     pub(crate) rx: mpsc::Receiver<Vec<u8>>,
+    _pump: Option<crate::AbortOnDrop>,
+}
+
+impl BinPipe {
+    #[cfg(test)]
+    pub(crate) fn new(tx: mpsc::Sender<Vec<u8>>, rx: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            tx,
+            rx,
+            _pump: None,
+        }
+    }
+
+    pub(crate) fn with_pump(
+        tx: mpsc::Sender<Vec<u8>>,
+        rx: mpsc::Receiver<Vec<u8>>,
+        pump: tokio::task::AbortHandle,
+    ) -> Self {
+        Self {
+            tx,
+            rx,
+            _pump: Some(crate::AbortOnDrop::new(pump)),
+        }
+    }
 }
 
 pub(crate) trait BinConnector: Send + Sync + 'static {
@@ -406,64 +435,130 @@ impl BinConnector for WsBinConnector {
                 .map_err(|e| SyncError::WebSocket(e.to_string()))?;
             let (out_tx, out_rx) = mpsc::channel(64);
             let (in_tx, in_rx) = mpsc::channel(64);
-            tokio::spawn(pump(ws, out_rx, in_tx, ping_interval));
-            Ok(BinPipe {
-                tx: out_tx,
-                rx: in_rx,
-            })
+            let pump_task = tokio::spawn(pump(ws, out_rx, in_tx, ping_interval));
+            Ok(BinPipe::with_pump(out_tx, in_rx, pump_task.abort_handle()))
         })
     }
 }
 
+#[derive(Clone, Copy)]
+struct PumpTimeouts {
+    ping_interval: Duration,
+    silence_lease: Duration,
+    write_timeout: Duration,
+    close_timeout: Duration,
+}
+
 /// Shuttle binary frames between the WebSocket and the actor's channels; the
 /// text `"ping"` keepalive rides the same socket (runtime-answered pair).
-async fn pump(
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
-    mut out_rx: mpsc::Receiver<Vec<u8>>,
+async fn pump<S>(
+    ws: WebSocketStream<S>,
+    out_rx: mpsc::Receiver<Vec<u8>>,
     in_tx: mpsc::Sender<Vec<u8>>,
     ping_interval: Duration,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    pump_with_timeouts(
+        ws,
+        out_rx,
+        in_tx,
+        PumpTimeouts {
+            ping_interval,
+            silence_lease: SILENCE_LEASE,
+            write_timeout: WRITE_TIMEOUT,
+            close_timeout: CLOSE_TIMEOUT,
+        },
+    )
+    .await;
+}
+
+async fn pump_with_timeouts<S>(
+    ws: WebSocketStream<S>,
+    mut out_rx: mpsc::Receiver<Vec<u8>>,
+    in_tx: mpsc::Sender<Vec<u8>>,
+    timeouts: PumpTimeouts,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sink, mut stream) = ws.split();
-    let mut ping = tokio::time::interval(ping_interval);
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ping.tick().await;
-    let mut last_rx = tokio::time::Instant::now();
-    loop {
-        tokio::select! {
-            frame = out_rx.recv() => match frame {
-                Some(bytes) => {
-                    if sink.send(WsMessage::Binary(bytes)).await.is_err() {
-                        break;
+    let writer = async move {
+        let mut ping = tokio::time::interval(timeouts.ping_interval);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await;
+        loop {
+            let (msg, is_close) = tokio::select! {
+                biased;
+                _ = ping.tick() => (WsMessage::Text("ping".into()), false),
+                frame = out_rx.recv() => match frame {
+                    Some(bytes) => (WsMessage::Binary(bytes), false),
+                    None => (WsMessage::Close(None), true),
+                },
+            };
+            let limit = if is_close {
+                timeouts.close_timeout
+            } else {
+                timeouts.write_timeout
+            };
+            match tokio::time::timeout(limit, sink.send(msg)).await {
+                Ok(Ok(())) if !is_close => {}
+                Ok(Ok(())) => break,
+                Ok(Err(err)) => {
+                    if !is_close {
+                        tracing::warn!(error = %err, "chat2 socket write failed; treating as dead");
                     }
-                }
-                None => {
-                    let _ = sink.send(WsMessage::Close(None)).await;
                     break;
                 }
-            },
-            frame = stream.next() => match frame {
+                Err(_) => {
+                    if !is_close {
+                        tracing::warn!(
+                            timeout_ms = limit.as_millis() as u64,
+                            "chat2 socket write timed out; treating as dead"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    };
+    let reader = async move {
+        let mut last_rx = tokio::time::Instant::now();
+        loop {
+            let lease_deadline = last_rx + timeouts.silence_lease;
+            let frame = tokio::select! {
+                frame = stream.next() => frame,
+                _ = tokio::time::sleep_until(lease_deadline) => {
+                    tracing::warn!("chat2 socket silent past lease; treating as dead");
+                    break;
+                }
+            };
+            match frame {
                 Some(Ok(WsMessage::Binary(bytes))) => {
                     last_rx = tokio::time::Instant::now();
-                    if in_tx.send(bytes.to_vec()).await.is_err() {
-                        break;
+                    let send_deadline = last_rx + timeouts.silence_lease;
+                    tokio::select! {
+                        sent = in_tx.send(bytes.to_vec()) => {
+                            if sent.is_err() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep_until(send_deadline) => {
+                            tracing::warn!("chat2 inbound consumer stalled past lease; treating as dead");
+                            break;
+                        }
                     }
                 }
+                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {
                     // Text pong / control frames: transport liveness only.
                     last_rx = tokio::time::Instant::now();
                 }
-                Some(Err(_)) | None => break,
-            },
-            _ = ping.tick() => {
-                if sink.send(WsMessage::Text("ping".into())).await.is_err() {
-                    break;
-                }
-            }
-            _ = tokio::time::sleep_until(last_rx + SILENCE_LEASE) => {
-                tracing::warn!("chat2 socket silent past lease; treating as dead");
-                break;
             }
         }
+    };
+    tokio::select! {
+        _ = writer => {}
+        _ = reader => {}
     }
 }
 
