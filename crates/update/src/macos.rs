@@ -85,10 +85,70 @@ pub(super) fn prune_staged_updates(data_dir: &Path, stale: impl Fn(&str) -> bool
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+/// Bump the replaced bundle's modification timestamps so Finder, LaunchServices,
+/// and IconServices do not keep serving a cached icon or Info.plist from the
+/// previous release (`ditto` preserves the tarball's build-time mtime).
+/// Code signatures cover contents/xattrs, not mtime, so `codesign --verify`
+/// remains valid.
+pub(crate) fn touch_bundle_timestamps(bundle: &Path) -> anyhow::Result<()> {
+    let bundle_str = bundle.to_string_lossy();
+    let info_plist = bundle.join("Contents").join("Info.plist");
+    if info_plist.is_file() {
+        let plist_str = info_plist.to_string_lossy();
+        run("touch", &["-c", &bundle_str, &plist_str])
+    } else {
+        run("touch", &["-c", &bundle_str])
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn register_bundle_with_launch_services(bundle: &Path) -> anyhow::Result<()> {
+    if !Path::new(LSREGISTER).is_file() {
+        return Ok(());
+    }
+    let bundle_str = bundle.to_string_lossy();
+    run(LSREGISTER, &["-f", &bundle_str])
+}
+
+/// Best-effort post-swap macOS metadata refresh: touch the bundle and its
+/// Info.plist, then force-register with LaunchServices so updated app icons
+/// (`Assets.car` / `CFBundleIconName` / `AppIcon.icns`) and version metadata
+/// propagate immediately without failing an already-completed bundle swap.
+fn refresh_mac_bundle_registration(bundle: &Path) {
+    if let Err(err) = touch_bundle_timestamps(bundle) {
+        tracing::warn!(
+            bundle = %bundle.display(),
+            error = %err,
+            "could not update replaced app bundle timestamps"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(err) = register_bundle_with_launch_services(bundle) {
+        tracing::warn!(
+            bundle = %bundle.display(),
+            error = %err,
+            "could not re-register replaced app bundle with LaunchServices"
+        );
+    }
+}
+
 /// Swap the installed bundle for the staged one: `ditto` the staged copy next to
 /// the target (metadata-preserving, cross-volume safe), then two renames — the
-/// old bundle is restored if the second rename fails.
+/// old bundle is restored if the second rename fails — followed by a best-effort
+/// timestamp bump and LaunchServices re-registration so macOS refreshes cached
+/// app icons and `Info.plist` metadata.
 pub fn apply_mac_app(staged: &Path, bundle: &Path) -> anyhow::Result<()> {
+    apply_mac_app_with(staged, bundle, refresh_mac_bundle_registration)
+}
+
+pub(crate) fn apply_mac_app_with(
+    staged: &Path,
+    bundle: &Path,
+    refresh: impl FnOnce(&Path),
+) -> anyhow::Result<()> {
     let parent = bundle
         .parent()
         .context("app bundle has no parent directory")?;
@@ -111,7 +171,20 @@ pub fn apply_mac_app(staged: &Path, bundle: &Path) -> anyhow::Result<()> {
         return Err(err).context("installing the new app bundle");
     }
     let _ = std::fs::remove_dir_all(&old);
+    refresh(bundle);
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn relaunch_command(pid: u32, bundle: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg("while /bin/kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$2\"")
+        .arg("_")
+        .arg(pid.to_string())
+        .arg(bundle);
+    command
 }
 
 /// Detached relauncher: waits for THIS process to exit, then `open`s the bundle.
@@ -121,14 +194,8 @@ pub fn relaunch_app_after_exit(bundle: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        let pid = std::process::id();
-        let script = format!(
-            "while /bin/kill -0 {pid} 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"{}\"",
-            bundle.display()
-        );
-        let mut command = std::process::Command::new("/bin/sh");
+        let mut command = relaunch_command(std::process::id(), bundle);
         command
-            .args(["-c", &script])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

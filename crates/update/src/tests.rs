@@ -815,3 +815,137 @@ fn headless_symlink_swap() {
     // Unstaged version refuses.
     assert!(apply_headless(&app_root, "0.2.0").is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn touch_bundle_timestamps_advances_stale_bundle_and_plist_mtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("Cypher.app");
+    let plist = bundle.join("Contents").join("Info.plist");
+    std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+    std::fs::write(&plist, "<plist/>").unwrap();
+
+    // Backdate both the bundle dir and Info.plist to simulate a tarball build
+    // timestamp older than the host's cached icon entry.
+    let stale = "202001010000";
+    run(
+        "touch",
+        &[
+            "-t",
+            stale,
+            &bundle.to_string_lossy(),
+            &plist.to_string_lossy(),
+        ],
+    )
+    .unwrap();
+    let old_bundle_mtime = std::fs::metadata(&bundle).unwrap().modified().unwrap();
+    let old_plist_mtime = std::fs::metadata(&plist).unwrap().modified().unwrap();
+
+    touch_bundle_timestamps(&bundle).unwrap();
+
+    let new_bundle_mtime = std::fs::metadata(&bundle).unwrap().modified().unwrap();
+    let new_plist_mtime = std::fs::metadata(&plist).unwrap().modified().unwrap();
+    assert!(
+        new_bundle_mtime > old_bundle_mtime,
+        "bundle mtime must advance after refresh"
+    );
+    assert!(
+        new_plist_mtime > old_plist_mtime,
+        "Info.plist mtime must advance after refresh"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apply_mac_app_swaps_bundle_refreshes_timestamps_and_finds_lsregister() {
+    assert!(
+        Path::new(LSREGISTER).is_file(),
+        "macOS LaunchServices lsregister binary must exist at {LSREGISTER}"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = tmp.path().join("Cypher.app");
+    let staged = tmp.path().join("staged").join("Cypher.app");
+
+    std::fs::create_dir_all(installed.join("Contents/Resources")).unwrap();
+    std::fs::write(installed.join("Contents/Info.plist"), "0.4.23").unwrap();
+    std::fs::write(installed.join("Contents/Resources/cypher.icns"), "old").unwrap();
+
+    std::fs::create_dir_all(staged.join("Contents/Resources")).unwrap();
+    std::fs::write(staged.join("Contents/Info.plist"), "0.4.24").unwrap();
+    std::fs::write(staged.join("Contents/Resources/Assets.car"), "new-car").unwrap();
+    std::fs::write(staged.join("Contents/Resources/AppIcon.icns"), "new-icns").unwrap();
+
+    // Backdate staged copy so `ditto` preserves a stale timestamp; the refresh
+    // step must still advance the replaced bundle's mtime past it.
+    run(
+        "touch",
+        &[
+            "-t",
+            "202001010000",
+            &staged.to_string_lossy(),
+            &staged.join("Contents/Info.plist").to_string_lossy(),
+        ],
+    )
+    .unwrap();
+    let staged_mtime = std::fs::metadata(&staged).unwrap().modified().unwrap();
+
+    let mut refreshed_path = None;
+    apply_mac_app_with(&staged, &installed, |bundle| {
+        // The refresh hook must observe the swapped bundle (not the old copy)
+        // and no leftover `.old` sibling.
+        assert_eq!(
+            std::fs::read_to_string(bundle.join("Contents/Info.plist")).unwrap(),
+            "0.4.24"
+        );
+        touch_bundle_timestamps(bundle).unwrap();
+        refreshed_path = Some(bundle.to_path_buf());
+    })
+    .unwrap();
+
+    assert_eq!(refreshed_path.as_deref(), Some(installed.as_path()));
+    assert!(installed.join("Contents/Resources/Assets.car").is_file());
+    assert!(!installed.join("Contents/Resources/cypher.icns").exists());
+    assert!(
+        std::fs::metadata(&installed).unwrap().modified().unwrap() > staged_mtime,
+        "installed bundle mtime must advance past the staged tarball timestamp"
+    );
+    assert!(
+        std::fs::metadata(installed.join("Contents/Info.plist"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            > staged_mtime,
+        "installed Info.plist mtime must advance past the staged tarball timestamp"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apply_mac_app_skips_refresh_when_swap_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_installed = tmp.path().join("Missing.app");
+    let staged = tmp.path().join("staged").join("Cypher.app");
+    std::fs::create_dir_all(staged.join("Contents")).unwrap();
+
+    let mut refreshed = false;
+    let err = apply_mac_app_with(&staged, &missing_installed, |_| {
+        refreshed = true;
+    });
+    assert!(err.is_err());
+    assert!(!refreshed, "refresh must not run if the bundle swap failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn relaunch_command_passes_bundle_path_as_positional_arg() {
+    let odd_path = Path::new("/Applications/Cypher \"Beta\" $HOME.app");
+    let cmd = relaunch_command(4242, odd_path);
+    let args: Vec<std::ffi::OsString> = cmd.get_args().map(ToOwned::to_owned).collect();
+    assert_eq!(args.len(), 5);
+    assert_eq!(args[0], "-c");
+    assert!(!args[1].to_string_lossy().contains("Beta"));
+    assert_eq!(args[2], "_");
+    assert_eq!(args[3], "4242");
+    assert_eq!(args[4], odd_path.as_os_str());
+}
