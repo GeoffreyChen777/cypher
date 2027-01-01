@@ -131,8 +131,18 @@ class AppIconTests(unittest.TestCase):
         self.assertEqual(
             root_fills,
             {
-                "default": {"solid": "srgb:0.97255,0.96078,0.94510,1.00000"},
-                "dark": {"solid": "srgb:0.09804,0.09804,0.10980,1.00000"},
+                "default": {
+                    "linear-gradient": [
+                        "srgb:1.00000,1.00000,1.00000,1.00000",
+                        "srgb:0.90196,0.87843,0.83922,1.00000",
+                    ]
+                },
+                "dark": {
+                    "linear-gradient": [
+                        "srgb:0.16863,0.16863,0.19608,1.00000",
+                        "srgb:0.06275,0.06275,0.07451,1.00000",
+                    ]
+                },
                 "tinted": "automatic",
             },
         )
@@ -142,7 +152,14 @@ class AppIconTests(unittest.TestCase):
         group = groups[0]
         self.assertEqual(group["name"], "Cypher")
         self.assertEqual(group["lighting"], "individual")
-        self.assertEqual(group["shadow"], {"kind": "neutral", "opacity": 0.15})
+        self.assertNotIn("shadow", group)
+        self.assertEqual(
+            _spec_map(group["shadow-specializations"]),
+            {
+                "default": {"kind": "neutral", "opacity": 0.78},
+                "tinted": {"kind": "neutral", "opacity": 0.35},
+            },
+        )
         self.assertIs(group["specular"], True)
         self.assertEqual(group["translucency"], {"enabled": False, "value": 0.1})
 
@@ -152,14 +169,34 @@ class AppIconTests(unittest.TestCase):
         expected_layers = {
             "Human": {
                 "image": "Human.svg",
-                "default": {"solid": "srgb:0.15686,0.15686,0.16471,1.00000"},
-                "dark": {"solid": "srgb:0.96863,0.96078,0.94510,1.00000"},
+                "default": {
+                    "linear-gradient": [
+                        "srgb:0.22745,0.22745,0.24706,1.00000",
+                        "srgb:0.10588,0.10588,0.11765,1.00000",
+                    ]
+                },
+                "dark": {
+                    "linear-gradient": [
+                        "srgb:1.00000,1.00000,1.00000,1.00000",
+                        "srgb:0.90196,0.88627,0.86275,1.00000",
+                    ]
+                },
                 "tinted": {"solid": "extended-gray:0.95000,1.00000"},
             },
             "Agents": {
                 "image": "Agents.svg",
-                "default": {"solid": "srgb:0.61569,0.60000,0.58824,1.00000"},
-                "dark": {"solid": "srgb:0.65098,0.64706,0.66667,1.00000"},
+                "default": {
+                    "linear-gradient": [
+                        "srgb:0.69020,0.67059,0.65490,1.00000",
+                        "srgb:0.53725,0.52157,0.50588,1.00000",
+                    ]
+                },
+                "dark": {
+                    "linear-gradient": [
+                        "srgb:0.73725,0.73333,0.75686,1.00000",
+                        "srgb:0.55686,0.55294,0.58039,1.00000",
+                    ]
+                },
                 "tinted": {"solid": "extended-gray:0.55000,1.00000"},
             },
         }
