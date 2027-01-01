@@ -648,7 +648,136 @@ button:focus-visible {
   text-align: center;
 }
 
-/* Chapter 03: Staggered Editorial Diptych */
+/* Inline technical tokens inside editorial copy */
+.flow-step code,
+.plate-caption code,
+.boundary-row code {
+  font-family: var(--mono);
+  font-size: 0.87em;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 4px;
+  padding: 0.08em 0.36em;
+}
+
+/* Chapter 01: Connected Workspaces (Flagship Asymmetric Editorial Layout) */
+.connections-lead {
+  display: grid;
+  grid-template-columns: minmax(0, 6.4fr) minmax(0, 5.6fr);
+  gap: clamp(24px, 4vw, 68px);
+  align-items: end;
+  margin-bottom: clamp(44px, 6.5vh, 76px);
+}
+
+.connections-lead h2 {
+  margin: 0;
+  font-size: clamp(2.2rem, 3.9vw, 3.5rem);
+  font-weight: 500;
+  line-height: 1.03;
+  letter-spacing: -0.042em;
+  color: var(--ink);
+}
+
+.flow-rail {
+  list-style: none;
+  margin: 0 0 clamp(52px, 7.5vh, 88px);
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--hairline-strong);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.flow-step {
+  min-width: 0;
+  padding: 24px clamp(18px, 2.2vw, 32px) 26px 0;
+  border-right: 1px solid var(--hairline);
+}
+
+.flow-step:not(:first-child) {
+  padding-left: clamp(18px, 2.2vw, 32px);
+}
+
+.flow-step:last-child {
+  border-right: none;
+  padding-right: 0;
+}
+
+.flow-num {
+  display: block;
+  margin-bottom: 12px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  color: var(--ink-muted);
+}
+
+.flow-step h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: -0.018em;
+  color: var(--ink);
+}
+
+.flow-step p {
+  margin: 0;
+  font-size: 13.75px;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+.connections-plates {
+  display: grid;
+  grid-template-columns: minmax(0, 7.1fr) minmax(0, 4.9fr);
+  gap: clamp(32px, 4.5vw, 64px);
+  align-items: start;
+  margin-bottom: clamp(52px, 7vh, 88px);
+}
+
+.connections-plates figure {
+  margin: 0;
+  min-width: 0;
+}
+
+.plate-connections-secondary {
+  margin-top: clamp(0px, 6vw, 92px);
+}
+
+.boundary-ledger {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: clamp(32px, 5vw, 72px);
+  border-top: 1px solid var(--hairline);
+}
+
+.boundary-row {
+  min-width: 0;
+  padding: 24px 0;
+  border-bottom: 1px solid var(--hairline);
+  display: grid;
+  grid-template-columns: minmax(0, 172px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: baseline;
+}
+
+.boundary-row h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.boundary-row p {
+  margin: 0;
+  font-size: 13.75px;
+  line-height: 1.62;
+  color: var(--ink-secondary);
+}
+
+/* Chapter 04: Staggered Editorial Diptych */
 .surfaces-lead {
   display: grid;
   grid-template-columns: minmax(0, 7fr) minmax(0, 4.5fr);
@@ -943,14 +1072,34 @@ html.js-ready [data-reveal].is-visible {
     right: -12%;
   }
 
+  .connections-lead,
+  .connections-plates,
+  .boundary-ledger,
   .spread-grid-4-8,
   .spread-grid-7-5,
   .spread-grid-6-6,
   .surfaces-lead,
   .diptych {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
+  .flow-rail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .flow-step,
+  .flow-step:not(:first-child),
+  .flow-step:last-child {
+    border-right: none;
+    border-bottom: 1px solid var(--hairline);
+    padding: 20px 0;
+  }
+
+  .flow-step:last-child {
+    border-bottom: none;
+  }
+
+  .plate-connections-secondary,
   .diptych-secondary {
     margin-top: 28px;
   }
@@ -989,7 +1138,7 @@ html.js-ready [data-reveal].is-visible {
     font-size: 13px;
   }
 
-  .masthead-nav a:first-child {
+  .masthead-nav a:nth-child(2) {
     display: none;
   }
 
@@ -1095,8 +1244,9 @@ html.js-ready [data-reveal].is-visible {
     display: none;
   }
 
+  .boundary-row,
   .ledger-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 6px;
     padding: 18px 0;
   }

@@ -4,19 +4,19 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Cypher — Your machines. Every agent.</title>
-<meta name="description" content="Native desktop and mobile control for Pi, Claude, Codex, and Antigravity. Code, credentials, and execution stay on your hardware." />
+<meta name="description" content="Native desktop and mobile control for Pi, Claude, Codex, and Antigravity — with invite-only Workspace Connections so your team's agents can ask each other directly without sharing repos or interrupting people." />
 <link rel="canonical" href="https://letscypher.app/" />
 <meta property="og:type" content="website" />
 <meta property="og:site_name" content="Cypher" />
 <meta property="og:title" content="Cypher — Your machines. Every agent." />
-<meta property="og:description" content="Native desktop and mobile control for coding agents while execution stays on your machines. macOS, Linux, and iOS." />
+<meta property="og:description" content="Local execution on your hardware plus invite-only Workspace Connections so your team's agents ask each other directly under scoped read-only rules." />
 <meta property="og:url" content="https://letscypher.app/" />
 <meta property="og:image" content="https://letscypher.app/assets/cypher-reel-poster.jpg" />
 <meta property="og:image:width" content="1920" />
 <meta property="og:image:height" content="1080" />
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:title" content="Cypher — Your machines. Every agent." />
-<meta name="twitter:description" content="Native desktop and mobile control for coding agents while execution stays on your machines." />
+<meta name="twitter:description" content="Local execution on your hardware plus invite-only Workspace Connections so your team's agents ask each other directly." />
 <meta name="twitter:image" content="https://letscypher.app/assets/cypher-reel-poster.jpg" />
 <meta name="theme-color" content="#000000" />
 <link rel="icon" href="/assets/cypher-favicon.svg" type="image/svg+xml" />
@@ -42,9 +42,10 @@
       <span class="brand-ver" data-version>v0.4.23</span>
     </a>
 
-    <p class="masthead-meta" aria-hidden="true">LOCAL EXECUTION &middot; MACOS &middot; LINUX &middot; IOS</p>
+    <p class="masthead-meta" aria-hidden="true">LOCAL EXECUTION &middot; TEAM WORKSPACES &middot; MACOS &middot; LINUX &middot; IOS</p>
 
     <nav class="masthead-nav" aria-label="Primary">
+      <a href="#connections">Connections</a>
       <a href="#execution">Architecture</a>
       <a class="nav-install" href="#install">Install</a>
     </nav>
@@ -89,7 +90,8 @@
         </h1>
         <p class="hero-lead">
           Native desktop and mobile control for Pi, Claude, Codex, and Antigravity.
-          Code, credentials, and execution stay on your hardware.
+          Execution stays on your hardware &mdash; and invite-only Workspace Connections
+          let your team&rsquo;s agents ask each other directly without Slack pings or repo uploads.
         </p>
 
         <div class="hero-acquire">
@@ -145,16 +147,107 @@
     </div>
   </section>
 
-  <!-- CHAPTER 01: Local Execution (4:8 asymmetric architectural spread) -->
-  <section class="spread spread-execution" id="execution" aria-labelledby="ch1-heading" data-reveal>
+  <!-- CHAPTER 01: Flagship Highlight — Connected Workspaces (Asymmetric editorial + 3-step Swiss flow + dual macro plates + boundary ledger) -->
+  <section class="spread spread-connections" id="connections" aria-labelledby="ch1-heading" data-reveal>
     <div class="spread-bar">
-      <span class="chapter-index">01 / LOCAL ENGINE</span>
+      <span class="chapter-index">01 / CONNECTED WORKSPACES</span>
+      <span class="chapter-tag">INVITE-ONLY &middot; SCOPED READ-ONLY &middot; REVIEW</span>
+    </div>
+
+    <div class="connections-lead">
+      <h2 id="ch1-heading">Workspaces that ask<br />each other.</h2>
+      <p class="editorial-body">
+        Need to know which SDK version another team pins, or whether Tuesday&rsquo;s deploy
+        changed auth rate limits? Connect workspaces by one-time invite and let your agent
+        ask a teammate&rsquo;s workspace straight from your thread &mdash; answered from their
+        local repositories, without interrupting people or uploading code.
+      </p>
+    </div>
+
+    <ol class="flow-rail" aria-label="How Workspace Connections work">
+      <li class="flow-step">
+        <span class="flow-num">01</span>
+        <h3>Invite &amp; Scope</h3>
+        <p>Pair workspaces across teammates or organizations with a one-time invite code. Narrow each connection to specific projects &mdash; such as <code>billing, web-api</code> &mdash; with no public directory.</p>
+      </li>
+      <li class="flow-step">
+        <span class="flow-num">02</span>
+        <h3>Ask Across Workspaces</h3>
+        <p>Ask directly in your own conversation via <code>ask_bot</code>. If a teammate&rsquo;s machine is offline, the question queues until they reconnect and the reply lands back asynchronously.</p>
+      </li>
+      <li class="flow-step">
+        <span class="flow-num">03</span>
+        <h3>Review or Auto-Reply</h3>
+        <p>Set every peer link independently to <code>Auto</code>, <code>Review</code> (drafts wait in <em>Needs you</em> to edit, send, or decline), or <code>Off</code>.</p>
+      </li>
+    </ol>
+
+    <div class="connections-plates">
+      <figure class="plate-connections-primary">
+        <div class="macro-plate">
+          <img
+            src="/assets/macro-connections.jpg"
+            alt="Optical macro view of Cypher showing the Connections sidebar beside a workspace thread asking Dana's Harbor workspace for the pinned payments SDK version"
+            width="1920"
+            height="1080"
+            loading="lazy"
+            decoding="async"
+          />
+        </div>
+        <figcaption class="plate-caption">
+          <span class="plate-num">01.A &mdash; Ask a teammate&rsquo;s workspace</span>
+          <p>Your workspace calls <code>ask_bot</code> against a connected peer, attributes Harbor&rsquo;s answer inline, and tracks in-flight questions in the sidebar.</p>
+        </figcaption>
+      </figure>
+
+      <figure class="plate-connections-secondary">
+        <div class="macro-plate">
+          <img
+            src="/assets/macro-review.jpg"
+            alt="Optical macro view of Cypher's Answer to review panel showing Dana Kim's question from Harbor, a scrubbed editable draft, and Decline and Send buttons"
+            width="1920"
+            height="1080"
+            loading="lazy"
+            decoding="async"
+          />
+        </div>
+        <figcaption class="plate-caption">
+          <span class="plate-num">01.B &mdash; Scoped read-only, reviewed by you</span>
+          <p>In <code>Review</code> mode, answers are drafted in a hidden read-only peer thread and held in <em>Needs you</em> until you edit, <code>Send</code>, or <code>Decline</code>.</p>
+        </figcaption>
+      </figure>
+    </div>
+
+    <div class="boundary-ledger" role="list" aria-label="Workspace Connections safety boundaries">
+      <article class="boundary-row" role="listitem">
+        <h3>Invite-only &amp; revocable</h3>
+        <p>No workspace directory or unsolicited pings. Connections start from a single-use code, work across teams and organizations, and either side can disconnect at any time.</p>
+      </article>
+      <article class="boundary-row" role="listitem">
+        <h3>Scoped &amp; strictly read-only</h3>
+        <p>Every incoming question runs in an isolated peer thread limited to <code>workspace scope &cap; connection scope</code>. Peers never get shell execution, file writes, your Memory, onward relays, or raw transcripts &mdash; only the written reply.</p>
+      </article>
+      <article class="boundary-row" role="listitem">
+        <h3>Auto &middot; Review &middot; Off</h3>
+        <p>Configure reply policy per teammate. Let trusted peers receive automatic read-only answers, hold drafts for your sign-off in <em>Needs you</em>, or turn replies off to decline immediately.</p>
+      </article>
+      <article class="boundary-row" role="listitem">
+        <h3>Scrubbed out, taint-guarded in</h3>
+        <p>Outgoing answers and review drafts pass a best-effort secret redaction pass before leaving your machine (keys, tokens, JWTs, <code>.env</code> secrets). Incoming peer answers taint the caller&rsquo;s turn so any subsequent shell, write, or session action requires your explicit approval.</p>
+      </article>
+    </div>
+  </section>
+
+  <!-- CHAPTER 02: Local Execution (4:8 asymmetric architectural spread) -->
+  <section class="spread spread-execution" id="execution" aria-labelledby="ch2-heading" data-reveal>
+    <div class="spread-bar">
+      <span class="chapter-index">02 / LOCAL ENGINE</span>
       <span class="chapter-tag">ZERO CLOUD WORKSPACES</span>
     </div>
 
     <div class="spread-grid spread-grid-4-8">
       <div class="editorial-col">
-        <h2 id="ch1-heading">Runs where your code lives.</h2>
+        <h2 id="ch2-heading">Runs where your code lives.</h2>
         <p class="editorial-body">
           No hosted dev boxes, no repository uploads, no browser wrappers. Cypher runs a native
           Rust daemon directly on your Mac or Linux server and drives every coding agent locally
@@ -190,10 +283,10 @@
     </div>
   </section>
 
-  <!-- CHAPTER 02: Sandbox & Permission Gate (reversed 7.5:4.5 monumental split) -->
-  <section class="spread spread-sandbox" id="permissions" aria-labelledby="ch2-heading" data-reveal>
+  <!-- CHAPTER 03: Sandbox & Permission Gate (reversed 7.5:4.5 monumental split) -->
+  <section class="spread spread-sandbox" id="permissions" aria-labelledby="ch3-heading" data-reveal>
     <div class="spread-bar">
-      <span class="chapter-index">02 / PERMISSION GATE</span>
+      <span class="chapter-index">03 / PERMISSION GATE</span>
       <span class="chapter-tag">OS SANDBOX + SCOPED RULES</span>
     </div>
 
@@ -210,7 +303,7 @@
       </figure>
 
       <div class="editorial-col editorial-col-bottom">
-        <h2 id="ch2-heading">Sandboxed by default.<br />Approved by you.</h2>
+        <h2 id="ch3-heading">Sandboxed by default.<br />Approved by you.</h2>
         <p class="editorial-body">
           Routine reads and project edits move at full speed inside an OS-enforced sandbox.
           Whenever a command reaches for SSH keys, credentials, external hosts, or system state,
@@ -227,15 +320,15 @@
     </div>
   </section>
 
-  <!-- CHAPTER 03: Native Reading Surfaces (Full-width lead + asymmetrically staggered diptych) -->
-  <section class="spread spread-surfaces" id="surfaces" aria-labelledby="ch3-heading" data-reveal>
+  <!-- CHAPTER 04: Native Reading Surfaces (Full-width lead + asymmetrically staggered diptych) -->
+  <section class="spread spread-surfaces" id="surfaces" aria-labelledby="ch4-heading" data-reveal>
     <div class="spread-bar">
-      <span class="chapter-index">03 / NATIVE SURFACES</span>
+      <span class="chapter-index">04 / NATIVE SURFACES</span>
       <span class="chapter-tag">DIFFS &middot; MERMAID &middot; ARTIFACTS</span>
     </div>
 
     <div class="surfaces-lead">
-      <h2 id="ch3-heading">Not a terminal wrapper.<br />A native surface for real code.</h2>
+      <h2 id="ch4-heading">Not a terminal wrapper.<br />A native surface for real code.</h2>
       <p class="editorial-body">
         Git diffs, Mermaid architecture diagrams, LaTeX equations, and interactive HTML artifacts
         render directly in Rust inside the conversation &mdash; zero Electron bloat, zero
@@ -256,7 +349,7 @@
           />
         </div>
         <figcaption class="plate-caption">
-          <span class="plate-num">03.A &mdash; Per-turn split diffs</span>
+          <span class="plate-num">04.A &mdash; Per-turn split diffs</span>
           <p>Inspect every file changed in a single turn, side by side or unified, without leaving the thread.</p>
         </figcaption>
       </figure>
@@ -273,18 +366,18 @@
           />
         </div>
         <figcaption class="plate-caption">
-          <span class="plate-num">03.B &mdash; Drawn live</span>
+          <span class="plate-num">04.B &mdash; Drawn live</span>
           <p>Mermaid diagrams, typeset math, and live artifacts compile inline the moment a fence closes.</p>
         </figcaption>
       </figure>
     </div>
   </section>
 
-  <!-- CHAPTER 04: Workspace & Multi-Device Ledger (Corner macro + Dieter Rams horizontal ledger) -->
-  <section class="spread spread-workspace" id="workspace" aria-labelledby="ch4-heading" data-reveal>
+  <!-- CHAPTER 05: Workspace & Multi-Device Ledger (Corner macro + Dieter Rams horizontal ledger) -->
+  <section class="spread spread-workspace" id="workspace" aria-labelledby="ch5-heading" data-reveal>
     <div class="spread-bar">
-      <span class="chapter-index">04 / WORKSPACE &amp; SYNC</span>
-      <span class="chapter-tag">TOPICS &middot; ROUTINES &middot; ENCRYPTED RELAY</span>
+      <span class="chapter-index">05 / WORKSPACE &amp; SYNC</span>
+      <span class="chapter-tag">TOPICS &middot; ROUTINES &middot; DEVICE RELAY</span>
     </div>
 
     <div class="spread-grid spread-grid-6-6">
@@ -300,7 +393,7 @@
       </figure>
 
       <div class="ledger-col">
-        <h2 id="ch4-heading">One workspace across every machine.</h2>
+        <h2 id="ch5-heading">One workspace across every machine you own.</h2>
         <div class="ledger" role="list">
           <article class="ledger-row" role="listitem">
             <h3>Parallel Topics</h3>
@@ -315,18 +408,18 @@
             <p>Native macOS desktop vision and action loop with explicit confirmation before irreversible steps.</p>
           </article>
           <article class="ledger-row" role="listitem">
-            <h3>End-to-End Relay</h3>
-            <p>Encrypted CRDT sync carries live streams and sandbox approval prompts to your iPhone and secondary Macs with zero plaintext on the relay.</p>
+            <h3>End-to-End Device Relay</h3>
+            <p>Encrypted CRDT sync carries live streams and sandbox approval prompts between your own Macs, Linux hosts, and iPhone with zero plaintext on the relay.</p>
           </article>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- CHAPTER 05: Industrial Platform Install Ledger (NOT 3 SaaS Cards) -->
+  <!-- CHAPTER 06: Industrial Platform Install Ledger (NOT 3 SaaS Cards) -->
   <section class="spread install" id="install" aria-labelledby="install-heading" data-reveal>
     <div class="spread-bar">
-      <span class="chapter-index">05 / INSTALL</span>
+      <span class="chapter-index">06 / INSTALL</span>
       <span class="chapter-tag">RELEASE <span data-version>v0.4.23</span></span>
     </div>
 
@@ -350,7 +443,7 @@
           <span class="platform-sub">Apple Silicon &middot; <span data-version>v0.4.23</span></span>
         </div>
         <p class="platform-desc">
-          Native GPUI desktop app with bundled local daemon, OS sandbox, native diffs, Mermaid, and Computer Use.
+          Native GPUI desktop app with bundled local daemon, OS sandbox, Workspace Connections, native diffs, Mermaid, and Computer Use.
         </p>
         <div class="platform-action">
           <a
@@ -370,7 +463,7 @@
         </div>
         <div class="platform-cmd">
           <code>curl -fsSL https://edge.letscypher.app/install.sh | sh</code>
-          <span class="platform-hint">Headless daemon with userns + Landlock sandbox, ready for systemd and remote pairing.</span>
+          <span class="platform-hint">Headless daemon with userns + Landlock sandbox, ready for systemd, Workspace hosting, and remote pairing.</span>
         </div>
         <div class="platform-action">
           <button
@@ -388,7 +481,7 @@
           <span class="platform-sub">Companion</span>
         </div>
         <p class="platform-desc">
-          Follow active runs, inspect native diffs, and approve out-of-sandbox escalations over end-to-end encrypted sync.
+          Follow active runs, review teammate workspace answers, inspect native diffs, and approve out-of-sandbox escalations from your phone.
         </p>
         <div class="platform-action">
           <span class="platform-note">Pairs with macOS &amp; Linux hosts</span>
