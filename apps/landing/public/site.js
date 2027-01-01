@@ -147,4 +147,59 @@
     );
     revealNodes.forEach((node) => observer.observe(node));
   }
+
+  // 5. Sticky navbar active section highlight (scroll-spy via aria-current="location").
+  const navLinks = Array.from(document.querySelectorAll("[data-nav-section]"));
+  if (navLinks.length > 0 && typeof IntersectionObserver === "function") {
+    const linkById = new Map();
+    const sections = [];
+    navLinks.forEach((link) => {
+      const id = link.getAttribute("data-nav-section");
+      const section = id ? document.getElementById(id) : null;
+      if (section) {
+        linkById.set(id, link);
+        sections.push(section);
+      }
+    });
+
+    if (sections.length > 0) {
+      const visible = new Set();
+      let activeId = null;
+
+      function setActive(nextId) {
+        if (nextId === activeId) return;
+        activeId = nextId;
+        linkById.forEach((link, id) => {
+          if (id === nextId) {
+            link.setAttribute("aria-current", "location");
+          } else {
+            link.removeAttribute("aria-current");
+          }
+        });
+      }
+
+      linkById.forEach((link, id) => {
+        link.addEventListener?.("click", () => setActive(id));
+      });
+
+      const navObserver = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            const id = entry.target && entry.target.id;
+            if (!id) return;
+            if (entry.isIntersecting) {
+              visible.add(id);
+            } else {
+              visible.delete(id);
+            }
+          });
+          const firstVisible = sections.find((section) => visible.has(section.id));
+          setActive(firstVisible ? firstVisible.id : null);
+        },
+        { rootMargin: "-15% 0px -45% 0px", threshold: 0 }
+      );
+
+      sections.forEach((section) => navObserver.observe(section));
+    }
+  }
 })();

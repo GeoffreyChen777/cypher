@@ -120,9 +120,9 @@ button:focus-visible {
   position: sticky;
   top: 0;
   z-index: 40;
-  background: rgba(0, 0, 0, 0.82);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: rgba(0, 0, 0, 0.84);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--hairline);
 }
 
@@ -137,11 +137,18 @@ button:focus-visible {
   gap: 16px;
 }
 
+.masthead-brand {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .brand {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  justify-self: start;
 }
 
 .brand-mark {
@@ -158,118 +165,107 @@ button:focus-visible {
 .brand-ver {
   font-family: var(--mono);
   font-size: 11px;
+  line-height: 1;
   color: var(--ink-muted);
   letter-spacing: 0.02em;
-  padding-left: 2px;
+  padding: 4px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  white-space: nowrap;
+  transition: color 0.18s ease, border-color 0.18s ease, background-color 0.18s ease;
 }
 
-.masthead-meta {
-  margin: 0;
-  font-family: var(--mono);
-  font-size: 10.5px;
-  letter-spacing: 0.14em;
-  color: var(--ink-muted);
-  text-transform: uppercase;
-  white-space: nowrap;
+.brand-ver:hover {
+  color: var(--ink);
+  border-color: var(--hairline-strong);
+  background: rgba(255, 255, 255, 0.04);
 }
 
 .masthead-nav {
-  justify-self: end;
+  justify-self: center;
   display: flex;
   align-items: center;
-  gap: 24px;
-  font-size: 13.5px;
+  gap: 20px;
+  font-size: 13px;
   color: var(--ink-secondary);
 }
 
 .masthead-nav a {
+  position: relative;
+  padding: 4px 0;
+  white-space: nowrap;
   transition: color 0.18s ease;
 }
 
-.masthead-nav a:hover {
+.masthead-nav a:hover,
+.masthead-nav a[aria-current="location"] {
   color: var(--ink);
 }
 
-.masthead-nav .nav-install {
-  color: var(--ink);
-  padding: 6px 13px;
-  border: 1px solid var(--hairline-strong);
-  border-radius: 999px;
+.masthead-nav a[aria-current="location"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  background: rgba(247, 248, 248, 0.72);
+}
+
+.masthead-actions {
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 16px;
   font-size: 13px;
-  transition: border-color 0.18s ease, background-color 0.18s ease;
 }
 
-.masthead-nav .nav-install:hover {
-  border-color: rgba(255, 255, 255, 0.36);
-  background: rgba(255, 255, 255, 0.05);
+.nav-ext {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  transition: color 0.18s ease;
+}
+
+.nav-ext:hover {
+  color: var(--ink);
+}
+
+.nav-download {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  background: var(--ink);
+  color: var(--black);
+  border: 1px solid var(--ink);
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, transform 0.16s ease;
+}
+
+.nav-download:hover {
+  background: #ffffff;
+}
+
+.nav-download:active {
+  transform: translateY(1px);
 }
 
 /* ── Hero: Asymmetric Living Product Canvas (Zero Player Chrome) ──── */
 
 .hero {
   position: relative;
-  min-height: clamp(660px, calc(100svh - 56px), 860px);
+  min-height: clamp(580px, calc(100svh - 56px), 780px);
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   background: var(--black);
   overflow: hidden;
-}
-
-.hero-stage {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: var(--black);
-}
-
-/* Seamless optical fusion: CSS edge feather guarantees ZERO rectangular video seam on any color profile */
-.hero-film,
-.hero-poster-fallback {
-  position: absolute;
-  top: 50%;
-  right: -5%;
-  width: min(74vw, 1140px);
-  height: auto;
-  aspect-ratio: 16 / 9;
-  object-fit: cover;
-  transform: translateY(-50%);
-  background: var(--black);
-  -webkit-mask-image:
-    linear-gradient(to right, transparent 0%, #000 22%, #000 88%, transparent 100%),
-    linear-gradient(to bottom, transparent 0%, #000 13%, #000 87%, transparent 100%);
-  -webkit-mask-composite: source-in;
-  mask-image:
-    linear-gradient(to right, transparent 0%, #000 22%, #000 88%, transparent 100%),
-    linear-gradient(to bottom, transparent 0%, #000 13%, #000 87%, transparent 100%);
-  mask-composite: intersect;
-}
-
-.hero-poster-fallback {
-  display: none;
-}
-
-.hero-veil-left {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    90deg,
-    #000000 0%,
-    #000000 30%,
-    rgba(0, 0, 0, 0.84) 41%,
-    rgba(0, 0, 0, 0) 58%
-  );
-}
-
-.hero-veil-bottom {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    180deg,
-    rgba(0, 0, 0, 0.35) 0%,
-    rgba(0, 0, 0, 0) 18%,
-    rgba(0, 0, 0, 0) 80%,
-    #000000 100%
-  );
 }
 
 .hero-grid {
@@ -278,20 +274,61 @@ button:focus-visible {
   width: 100%;
   max-width: var(--max-w);
   margin: 0 auto;
-  padding: clamp(56px, 8vh, 96px) var(--gutter) clamp(52px, 7vh, 84px);
+  padding: clamp(44px, 6.5vh, 76px) var(--gutter) clamp(48px, 7vh, 80px);
   display: grid;
-  grid-template-columns: minmax(0, 520px) 1fr;
-  align-items: end;
-  gap: 32px;
+  grid-template-columns: minmax(0, clamp(390px, 35vw, 484px)) minmax(0, 1fr);
+  align-items: center;
+  gap: 0;
 }
 
 .hero-copy {
+  position: relative;
+  z-index: 2;
   min-width: 0;
   max-width: 100%;
 }
 
+.hero-media {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  /* Pull the optical vignette's outer black rim toward the headline so the
+     luminous subject sits tightly beside the hero title across every viewport width. */
+  margin-left: clamp(-64px, -4vw, -20px);
+  margin-right: clamp(-24px, -1.5vw, 0px);
+}
+
+.hero-stage {
+  position: relative;
+  width: 100%;
+  pointer-events: none;
+  background: var(--black);
+}
+
+/* Seamless optical fusion: CSS edge feather guarantees ZERO rectangular video seam on any color profile */
+.hero-film,
+.hero-poster-fallback {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  background: var(--black);
+  -webkit-mask-image:
+    linear-gradient(to right, transparent 0%, #000 8%, #000 92%, transparent 100%),
+    linear-gradient(to bottom, transparent 0%, #000 8%, #000 92%, transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(to right, transparent 0%, #000 8%, #000 92%, transparent 100%),
+    linear-gradient(to bottom, transparent 0%, #000 8%, #000 92%, transparent 100%);
+  mask-composite: intersect;
+}
+
+.hero-poster-fallback {
+  display: none;
+}
+
 .eyebrow {
-  margin: 0 0 22px;
+  margin: 0 0 20px;
   font-family: var(--mono);
   font-size: 11px;
   letter-spacing: 0.14em;
@@ -300,8 +337,8 @@ button:focus-visible {
 }
 
 .hero h1 {
-  margin: 0 0 24px;
-  font-size: clamp(3rem, 5.2vw, 4.75rem);
+  margin: 0 0 22px;
+  font-size: clamp(2.85rem, 4.4vw, 4.35rem);
   font-weight: 500;
   line-height: 0.98;
   letter-spacing: -0.045em;
@@ -397,7 +434,7 @@ button:focus-visible {
 
 .cli-strip {
   width: 100%;
-  max-width: 486px;
+  max-width: 468px;
   min-width: 0;
   padding-top: 16px;
   border-top: 1px solid var(--hairline);
@@ -416,7 +453,7 @@ button:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
   max-width: 100%;
 }
@@ -425,7 +462,7 @@ button:focus-visible {
   flex: 1 1 auto;
   min-width: 0;
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-size: 11.75px;
   color: var(--ink-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -458,8 +495,10 @@ button:focus-visible {
 
 /* Whisper-quiet sound micro-toggle — NO timeline, NO player bar */
 .hero-controls {
-  justify-self: end;
-  align-self: end;
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 3;
 }
 
 .sound-toggle {
@@ -499,6 +538,7 @@ button:focus-visible {
   max-width: var(--max-w);
   margin: 0 auto;
   padding: clamp(72px, 11vh, 136px) var(--gutter) 0;
+  scroll-margin-top: 72px;
 }
 
 .spread-bar {
@@ -1046,32 +1086,33 @@ html.js-ready [data-reveal].is-visible {
   .btn-primary,
   .btn-secondary,
   .btn-copy,
-  .masthead-nav a {
+  .brand-ver,
+  .masthead-nav a,
+  .nav-ext,
+  .nav-download {
     transition: none;
   }
 }
 
 /* ── Tablet & Mobile Responsive Layout ────────────────────────────── */
 
-@media (max-width: 1024px) {
-  .masthead-meta {
-    display: none;
-  }
-
+@media (max-width: 1120px) {
   .masthead-inner {
-    grid-template-columns: 1fr auto;
+    grid-template-columns: auto 1fr auto;
+    gap: 14px;
   }
 
-  .hero-grid {
-    grid-template-columns: minmax(0, 1fr) auto;
+  .masthead-nav {
+    gap: 14px;
+    font-size: 12.5px;
   }
 
-  .hero-film,
-  .hero-poster-fallback {
-    width: 96vw;
-    right: -12%;
+  .masthead-actions {
+    gap: 12px;
   }
+}
 
+@media (max-width: 1024px) {
   .connections-lead,
   .connections-plates,
   .boundary-ledger,
@@ -1128,70 +1169,117 @@ html.js-ready [data-reveal].is-visible {
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 960px) {
   .masthead-inner {
-    height: 52px;
+    height: auto;
+    grid-template-columns: 1fr auto;
+    row-gap: 0;
+    padding-top: 10px;
+    padding-bottom: 0;
+  }
+
+  .masthead-brand {
+    grid-row: 1;
+    grid-column: 1;
+    padding-bottom: 10px;
+  }
+
+  .masthead-actions {
+    grid-row: 1;
+    grid-column: 2;
+    padding-bottom: 10px;
   }
 
   .masthead-nav {
-    gap: 14px;
-    font-size: 13px;
+    grid-row: 2;
+    grid-column: 1 / -1;
+    justify-self: stretch;
+    justify-content: flex-start;
+    gap: 18px;
+    padding: 8px 0 10px;
+    border-top: 1px solid var(--hairline);
+    overflow-x: auto;
+    scrollbar-width: none;
   }
 
-  .masthead-nav a:nth-child(2) {
+  .masthead-nav::-webkit-scrollbar {
     display: none;
   }
 
   .hero {
     min-height: auto;
     display: block;
-    padding-bottom: 16px;
   }
 
-  .hero-stage {
-    position: relative;
-    width: 100%;
-    height: auto;
-    aspect-ratio: 16 / 10;
-    margin-top: 6px;
+  .hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 28px;
+    padding: 36px var(--gutter) 32px;
+  }
+
+  .hero-media {
+    margin-left: 0;
+    margin-right: 0;
+  }
+
+  .spread {
+    scroll-margin-top: 104px;
+  }
+}
+
+@media (max-width: 640px) {
+  .brand-ver {
+    display: none;
+  }
+
+  .nav-github-label {
+    display: none;
+  }
+
+  .masthead-actions {
+    gap: 12px;
+  }
+
+  .nav-download {
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  .masthead-nav {
+    gap: 16px;
+    font-size: 12.5px;
+  }
+
+  .hero {
+    padding-bottom: 12px;
+  }
+
+  .hero-grid {
+    padding: 24px var(--gutter) 28px;
+    gap: 22px;
   }
 
   .hero-film,
   .hero-poster-fallback {
-    position: relative;
-    top: auto;
-    right: auto;
-    width: 100%;
-    height: 100%;
-    transform: none;
     -webkit-mask-image:
-      linear-gradient(to bottom, transparent 0%, #000 10%, #000 84%, transparent 100%);
+      linear-gradient(to right, transparent 0%, #000 5%, #000 95%, transparent 100%),
+      linear-gradient(to bottom, transparent 0%, #000 8%, #000 90%, transparent 100%);
     mask-image:
-      linear-gradient(to bottom, transparent 0%, #000 10%, #000 84%, transparent 100%);
-  }
-
-  .hero-veil-left,
-  .hero-veil-bottom {
-    display: none;
-  }
-
-  .hero-grid {
-    padding: 8px var(--gutter) 32px;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 20px;
+      linear-gradient(to right, transparent 0%, #000 5%, #000 95%, transparent 100%),
+      linear-gradient(to bottom, transparent 0%, #000 8%, #000 90%, transparent 100%);
   }
 
   .hero-copy {
-  min-width: 0;
-  max-width: 100%;
-}
+    min-width: 0;
+    max-width: 100%;
+  }
 
-.eyebrow {
+  .eyebrow {
     margin-bottom: 14px;
   }
 
   .hero h1 {
-    font-size: 2.65rem;
+    font-size: 2.55rem;
     margin-bottom: 16px;
   }
 
@@ -1226,9 +1314,8 @@ html.js-ready [data-reveal].is-visible {
   }
 
   .hero-controls {
-    position: absolute;
-    top: -48px;
-    right: var(--gutter);
+    right: 10px;
+    bottom: 10px;
   }
 
   .spread {
