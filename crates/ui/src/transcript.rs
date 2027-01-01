@@ -431,6 +431,8 @@ pub struct Transcript {
     /// The next re-render that turns the working trailer's elapsed label
     /// over (one at a time): a cached transcript otherwise holds it.
     trailer_tick: Option<Task<()>>,
+    #[cfg(test)]
+    renders: usize,
     _style_observe: Subscription,
     _commands_observe: Subscription,
     _observe: Subscription,
@@ -670,6 +672,8 @@ impl Transcript {
             find: None,
             live: None,
             trailer_tick: None,
+            #[cfg(test)]
+            renders: 0,
             _style_observe: style_observe,
             _commands_observe: commands_observe,
             _observe: observe,
@@ -683,6 +687,16 @@ impl Transcript {
     /// frame with [`LiveLayer::overlay`].
     pub fn live_layer(&mut self) -> LiveLayer {
         self.live.get_or_insert_with(LiveLayer::default).clone()
+    }
+
+    #[cfg(test)]
+    pub fn render_count(&self) -> usize {
+        self.renders
+    }
+
+    #[cfg(test)]
+    pub fn live_layer_for_test(&self) -> Option<LiveLayer> {
+        self.live.clone()
     }
 }
 

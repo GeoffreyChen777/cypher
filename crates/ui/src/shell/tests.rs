@@ -7869,3 +7869,298 @@ fn right_panel_slide_caches_markdown_parses_and_justified_text_shaping(
         "pulse_ticker frames at rest must replay the cached BotPanelPane without re-rendering"
     );
 }
+
+/// Opening a live working `PanelItem::Session` in the right detail panel must
+/// bypass the outer `BotPanelPane.cached()` boundary so:
+/// 1. 20Hz `pulse_ticker` ticks hit `Transcript.cached()` without rebuilding
+///    rows while `transcript.live` actually repaints visible loaders every tick
+///    (instead of being baked frozen into `BotPanelPane`'s cached paint list).
+/// 2. Unrelated `Shell` notifies and left-side workspace chat streaming do not
+///    penetrate the right session's `Transcript` cache.
+/// 3. Switching `WorkItem` ↔ `PanelItem::Session` and sliding `Session` shut
+///    via `panel_last` leaves no stale `panel_live` slots and preserves
+///    `BotPanelPane.cached()` for markdown `WorkItem` cards.
+#[gpui::test]
+fn right_panel_session_animates_on_pulse_without_double_caching(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    use cypher_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+    use cypher_proto::{SessionStatus, StepState, ToolCall, WorkKind, WorkState, WorkStep};
+    use std::time::{Duration, Instant};
+
+    let (shell, vcx, left_sid) = workspace_board(cx);
+    let state = shell.read_with(vcx, |s, _| s.state.clone());
+
+    let mut work = parallel_work(
+        "w-sess-anim",
+        "bob-chat",
+        "Stream worker logs smoothly",
+        WorkState::Running,
+        Some(5_000),
+        None,
+    );
+    work.kind = WorkKind::Orchestrate;
+    work.steps = vec![WorkStep {
+        id: "s1".into(),
+        title: "Run worker checks".into(),
+        project: Some("sp-1".into()),
+        detail: None,
+        state: StepState::Running,
+        sessions: vec!["sess-anim-1".into()],
+        note: None,
+        started_at: Some(5_000),
+        ended_at: None,
+        session_choice: Default::default(),
+    }];
+
+    let mut worker_chat = test_chat("sess-anim-1", false);
+    worker_chat.title = Some("Worker animation check".into());
+    worker_chat.space_id = Some("sp-1".into());
+    worker_chat.started_by = Some(cypher_proto::ChatStartedBy {
+        bot_id: "bob".into(),
+        work_id: Some("w-sess-anim".into()),
+    });
+
+    let now = Utc::now();
+    state.update(vcx, |s, cx| {
+        s.apply_spaces(vec![cypher_proto::Space {
+            id: "sp-1".into(),
+            name: Some("web-api".into()),
+            ..crate::test_fixtures::space()
+        }]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            test_bot_chat("bob"),
+            worker_chat,
+        ]);
+        s.apply_sessions(vec![cypher_proto::Session {
+            chat_id: "sess-anim-1".into(),
+            status: SessionStatus::Working,
+            started_at: Some(now),
+            updated_at: now,
+            ..crate::test_fixtures::session()
+        }]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            work: vec![work],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+
+    let pane = shell.read_with(vcx, |s, _| s.panel_pane.clone());
+    let ticker = shell.read_with(vcx, |s, _| s.pulse_ticker.clone());
+    let panel_live = shell.read_with(vcx, |s, _| s.board.panel_live.clone());
+
+    // 1. Open running WorkItem first: BotPanelPane caches it and panel_live
+    //    drives its running-step loaders on pulse ticks.
+    shell.update(vcx, |s, cx| {
+        s.open_panel(PanelItem::WorkItem("w-sess-anim".into()), cx);
+        s.settle_panel_for_test();
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        panel_live.has_visible_loaders(),
+        "running WorkItem panel must record its visible loaders in panel_live"
+    );
+
+    // 2. Switch WorkItem -> PanelItem::Session: panel_live clears cleanly and
+    //    the session's own Transcript.cached() + transcript.live take over.
+    shell.update(vcx, |s, cx| {
+        s.open_panel(PanelItem::Session("sess-anim-1".into()), cx);
+        s.settle_panel_for_test();
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let session_sid = shell.read_with(vcx, |s, _| {
+        s.board
+            .session_slot
+            .expect("PanelItem::Session must create board.session_slot")
+    });
+    let (session_state, session_transcript) = shell.read_with(vcx, |s, _| {
+        let slot = &s.tiles.slots[&session_sid];
+        (slot.state.clone(), slot.transcript.clone())
+    });
+
+    session_state.update(vcx, |s, cx| {
+        s.apply_transcript(vec![SessionMessageEntry {
+            id: "m-sess-working".into(),
+            role: MessageRole::Assistant,
+            status: Some(MessageStatus::Streaming),
+            parts: vec![
+                MessagePart::Text {
+                    id: "t-1".into(),
+                    text: "Checking the build logs…".into(),
+                    agent_text: None,
+                },
+                MessagePart::Tool {
+                    id: "tool-1".into(),
+                    call: ToolCall::Unknown {
+                        name: "bash".into(),
+                        input: Some(serde_json::json!({ "command": "cargo test" })),
+                    },
+                    is_error: false,
+                    resolved: false,
+                    output: None,
+                    progress: None,
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: None,
+                    diff_ref: None,
+                    diff_stats: None,
+                    permission: None,
+                },
+            ],
+            ..crate::test_fixtures::entry()
+        }]);
+        cx.notify();
+    });
+    // Settle layout measurements (bottom_stack, area, viewport_size) across two frames.
+    for _ in 0..2 {
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+
+    let transcript_live = session_transcript
+        .read_with(vcx, |t, _| t.live_layer_for_test())
+        .expect("right-panel session Transcript must have an attached LiveLayer");
+    assert!(
+        !panel_live.has_loaders(),
+        "switching WorkItem -> Session must clear stale slots from panel_live"
+    );
+    assert!(
+        transcript_live.has_visible_loaders(),
+        "working right-panel session Transcript must record visible loaders in its own LiveLayer"
+    );
+
+    // Quiet 20Hz pulse ticks: Transcript stays cached (0 rebuilds), while
+    // transcript.live paints a fresh overlay frame on EVERY tick.
+    let transcript_renders = session_transcript.read_with(vcx, |t, _| t.render_count());
+    let overlay_frames_before = transcript_live.painted_frames();
+    assert!(overlay_frames_before >= 1);
+    for _ in 0..3 {
+        ticker.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        session_transcript.read_with(vcx, |t, _| t.render_count()),
+        transcript_renders,
+        "pulse_ticker ticks must hit Transcript.cached() without rebuilding rows"
+    );
+    assert_eq!(
+        transcript_live.painted_frames(),
+        overlay_frames_before + 3,
+        "transcript.live must repaint visible loaders on every pulse_ticker frame (not frozen by outer cache)"
+    );
+
+    // Unrelated Shell notifies and left-side workspace chat streaming must NOT
+    // penetrate or bust the right-panel session's Transcript cache.
+    let left_state = shell.read_with(vcx, |s, _| s.tiles.slots[&left_sid].state.clone());
+    shell.update(vcx, |_, cx| cx.notify());
+    vcx.run_until_parked();
+    left_state.update(vcx, |s, cx| {
+        s.apply_transcript(vec![SessionMessageEntry {
+            id: "m-left-stream".into(),
+            role: MessageRole::Assistant,
+            status: Some(MessageStatus::Streaming),
+            parts: vec![MessagePart::Text {
+                id: "t-left".into(),
+                text: "Streaming update on the left primary topic.".into(),
+                agent_text: None,
+            }],
+            ..crate::test_fixtures::entry()
+        }]);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        session_transcript.read_with(vcx, |t, _| t.render_count()),
+        transcript_renders,
+        "unrelated Shell notifies and left chat updates must not bust right-panel session Transcript cache"
+    );
+    assert!(
+        transcript_live.painted_frames() > overlay_frames_before + 3,
+        "right-panel session overlay must keep painting across unrelated Shell frames"
+    );
+
+    // 3. Slide Session shut via panel_last: mid-slide stays clean (no
+    //    panel_live pollution), and settling disposes session_slot cleanly.
+    let t0 = Instant::now();
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+    shell.update(vcx, |s, cx| {
+        s.motion.clock_override = Some(t0);
+        s.close_panel(cx);
+        if let Some(t) = s.board.panel_tween.as_mut() {
+            t.started = t0;
+        }
+        s.motion.clock_override = Some(t0 + Duration::from_millis(60));
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.board.panel_last,
+            Some(PanelItem::Session("sess-anim-1".into()))
+        );
+        assert!(s.board.session_slot.is_some());
+    });
+    assert!(
+        !panel_live.has_loaders(),
+        "sliding PanelItem::Session shut via panel_last must not record loaders into panel_live"
+    );
+
+    shell.update(vcx, |s, cx| {
+        s.motion.clock_override = Some(t0 + Duration::from_secs(5));
+        cx.notify();
+    });
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel_last, None);
+        assert!(s.board.session_slot.is_none());
+    });
+    assert!(!panel_live.has_loaders());
+
+    // 4. Switch back to WorkItem: BotPanelPane.cached() still replays cleanly
+    //    on pulse ticks and panel_live repaints its running-step loaders.
+    shell.update(vcx, |s, cx| {
+        s.open_panel(PanelItem::WorkItem("w-sess-anim".into()), cx);
+        s.settle_panel_for_test();
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(panel_live.has_visible_loaders());
+    let pane_renders = pane.read_with(vcx, |p, _| p.render_count());
+    let panel_frames_before = panel_live.painted_frames();
+    for _ in 0..3 {
+        ticker.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        pane.read_with(vcx, |p, _| p.render_count()),
+        pane_renders,
+        "switching back to WorkItem must preserve BotPanelPane.cached() replay on pulse ticks"
+    );
+    assert_eq!(
+        panel_live.painted_frames(),
+        panel_frames_before + 3,
+        "panel_live must animate WorkItem loaders on every pulse tick after returning from Session"
+    );
+}

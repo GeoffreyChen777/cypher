@@ -928,26 +928,37 @@ impl Shell {
                 self.sync_panel_session(cx);
             }
             self.board.panel_tween = None;
+            self.board.panel_live.clear();
             if self.board.panel.is_none() {
                 self.drop_panel_extras();
             }
             return None;
         }
-        let _item = column_item.as_ref().or(self.board.panel_last.as_ref())?;
-        // Render the panel card behind the cached `BotPanelPane` boundary with
-        // its live loader/hover overlay painted outside the cache so 20Hz pulse
-        // ticks never rebuild heavy markdown cards.
-        let live = self.board.panel_live.clone();
-        let pane = self.panel_pane.clone();
-        let card = div()
-            .relative()
-            .size_full()
-            .child(
-                pane.clone()
-                    .cached(gpui::StyleRefinement::default().size_full()),
-            )
-            .child(live.overlay(pane.entity_id(), self.pulse_ticker.entity_id()))
-            .into_any_element();
+        let item = column_item.as_ref().or(self.board.panel_last.as_ref())?;
+        let card = if matches!(item, PanelItem::Session(_)) {
+            // A live session already caches its own `Transcript` (and any dock
+            // surfaces) with inner `LiveLayer` overlays painted underneath the
+            // floating glass chrome. Rendering it directly avoids double
+            // `.cached()` penetration from unrelated `Shell` notifies and
+            // prevents outer-cache baking of its animated loaders.
+            self.board.panel_live.clear();
+            self.render_panel_pane_content(window, cx)
+        } else {
+            // Render the panel card behind the cached `BotPanelPane` boundary
+            // with its live loader/hover overlay painted outside the cache so
+            // 20Hz pulse ticks never rebuild heavy markdown cards.
+            let live = self.board.panel_live.clone();
+            let pane = self.panel_pane.clone();
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    pane.clone()
+                        .cached(gpui::StyleRefinement::default().size_full()),
+                )
+                .child(live.overlay(pane.entity_id(), self.pulse_ticker.entity_id()))
+                .into_any_element()
+        };
         // The handle is the gap itself, drawn like the gap between split
         // tiles: a faint wash on hover. A drag resizes, a double click
         // resets.
