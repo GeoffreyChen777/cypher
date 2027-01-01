@@ -74,6 +74,12 @@ enum OnAsk {
     Wait,
     /// The agent child dies while the question is up (stream error).
     Die,
+    /// On interrupt's empty unpark answer, drop the stream immediately without
+    /// waiting for `controls.interrupt` (exercises cancel-vs-EOF ordering).
+    DropImmediatelyOnEmptyAnswer,
+    /// On interrupt's empty unpark answer, emit a stream error immediately
+    /// (exercises child-killed-mid-frame teardown during interrupt).
+    ErrorImmediatelyOnEmptyAnswer,
 }
 
 /// Records every request. A prompt starting "ask" streams some text and asks
@@ -118,10 +124,23 @@ fn harness(requests: RequestLog, on_ask: OnAsk) -> support::TestHarness {
                         .send(Ok(support::done_with(DoneStatus::Completed, Some("hs-1"))))
                         .await;
                 }
-                None => {
-                    controls.interrupt.cancelled().await;
-                    drop(tx);
-                }
+                None => match on_ask {
+                    OnAsk::DropImmediatelyOnEmptyAnswer => {
+                        drop(tx);
+                    }
+                    OnAsk::ErrorImmediatelyOnEmptyAnswer => {
+                        let _ = tx
+                            .send(Err(HarnessError::Protocol(
+                                "agent child terminated during interrupt".into(),
+                            )))
+                            .await;
+                        drop(tx);
+                    }
+                    OnAsk::Wait | OnAsk::Die => {
+                        controls.interrupt.cancelled().await;
+                        drop(tx);
+                    }
+                },
             }
         });
         Ok(futures::stream::unfold(rx, |mut rx| async move {
@@ -742,4 +761,44 @@ async fn a_second_answer_to_a_live_question_never_starts_a_turn() {
     assert_eq!(requests.lock().unwrap().len(), 1, "no duplicate turn");
     assert_eq!(asking(&core), None);
     core.shutdown().await;
+}
+
+/// Regression for the multi-thread interrupt-vs-EOF race: even when a harness
+/// drops or errors its stream immediately upon unparking its pending question
+/// (before `interrupt_token` is observed), `SessionsEngine::interrupt` flips
+/// `cancel` first and `RunLoop` latches `cancel_rx` synchronously before
+/// classifying the stream end — so the entry always settles `Aborted` (never
+/// `Complete`) with its question closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn immediate_stream_eof_or_error_on_interrupt_always_settles_aborted() {
+    for on_ask in [
+        OnAsk::DropImmediatelyOnEmptyAnswer,
+        OnAsk::ErrorImmediatelyOnEmptyAnswer,
+    ] {
+        for _ in 0..8 {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("data");
+            let requests: RequestLog = Default::default();
+            let core = engine(&dir, &requests, on_ask);
+            start_asking_run(&core);
+            let request_id = live_question(&core).await;
+            core.shutdown().await;
+            assert_eq!(
+                support::status(&core, CHAT),
+                Some(SessionStatus::Idle),
+                "interrupt teardown must settle Idle (not Errored)"
+            );
+            drop(core);
+
+            let core = engine(&dir, &requests, on_ask);
+            assert_eq!(streaming_entries(&core), 0);
+            assert_eq!(
+                question_state(&core, &request_id),
+                Some((Some(MessageStatus::Aborted), true)),
+                "interrupt teardown must stamp Aborted even when harness drops/errors immediately"
+            );
+            assert_eq!(asking(&core), None);
+            core.shutdown().await;
+        }
+    }
 }
