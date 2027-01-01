@@ -229,7 +229,7 @@ impl Shell {
         let cypher_update::InstallKind::MacApp { bundle } = self.updates.install.clone() else {
             return;
         };
-        match cypher_update::apply_mac_app(&staged, &bundle) {
+        match cypher_update::apply_mac_app_for_data_dir(&staged, &bundle, &self.data_dir) {
             Ok(()) => {
                 cypher_update::relaunch_app_after_exit(&bundle);
                 cx.quit();
