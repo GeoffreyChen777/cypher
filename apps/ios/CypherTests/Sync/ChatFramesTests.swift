@@ -35,7 +35,8 @@ final class ChatFramesTests: XCTestCase {
             "rowsDone": ChatFrameType.rowsDone, "push": ChatFrameType.push,
             "ack": ChatFrameType.ack, "presence": ChatFrameType.presence,
             "probe": ChatFrameType.probe, "probeOk": ChatFrameType.probeOk,
-            "error": ChatFrameType.error,
+            "error": ChatFrameType.error, "stream": ChatFrameType.stream,
+            "peers": ChatFrameType.peers,
         ]
         let shared = try XCTUnwrap(v["types"] as? [String: NSNumber])
         XCTAssertEqual(shared.mapValues(\.uint8Value), types)
@@ -82,14 +83,53 @@ final class ChatFramesTests: XCTestCase {
     }
 
     func testStateHeaderParsesServerShape() {
-        let state = ChatStateHeader([
+        let legacy = ChatStateHeader([
             "headSeq": 10, "seqFloor": 3, "checkpointSeq": 3,
             "checkpointSize": 160_000, "rowCount": 7, "rowBytes": 14_000,
         ])
-        XCTAssertEqual(state?.headSeq, 10)
-        XCTAssertEqual(state?.checkpointSeq, 3)
-        XCTAssertEqual(state?.checkpointSize, 160_000)
+        XCTAssertEqual(legacy?.headSeq, 10)
+        XCTAssertEqual(legacy?.checkpointSeq, 3)
+        XCTAssertEqual(legacy?.checkpointSize, 160_000)
+        XCTAssertEqual(legacy?.ephemeral, false)
+        XCTAssertEqual(legacy?.peers, 0)
+        XCTAssertEqual(legacy?.allEphemeral, false)
+
+        let wave3 = ChatStateHeader([
+            "headSeq": 10, "seqFloor": 3, "checkpointSeq": 3,
+            "checkpointSize": 160_000, "rowCount": 7, "rowBytes": 14_000,
+            "ephemeral": true, "peers": 2, "allEphemeral": true,
+        ])
+        XCTAssertEqual(wave3?.ephemeral, true)
+        XCTAssertEqual(wave3?.peers, 2)
+        XCTAssertEqual(wave3?.allEphemeral, true)
+
+        // Wrong-typed Wave 3 fields fall back to safe defaults rather than coercing numbers/bools.
+        let badTypes = ChatStateHeader([
+            "headSeq": 1, "ephemeral": 1, "peers": true, "allEphemeral": 1,
+        ])
+        XCTAssertEqual(badTypes?.ephemeral, false)
+        XCTAssertEqual(badTypes?.peers, 0)
+        XCTAssertEqual(badTypes?.allEphemeral, false)
+
         XCTAssertNil(ChatStateHeader(["nope": 1]))
+    }
+
+    func testPeersAndStreamHeadersParseAndValidate() {
+        XCTAssertEqual(
+            ChatPeersHeader(["allEphemeral": true, "peers": 2]),
+            ChatPeersHeader(peers: 2, allEphemeral: true))
+        XCTAssertEqual(
+            ChatPeersHeader(["allEphemeral": false, "peers": 0]),
+            ChatPeersHeader(peers: 0, allEphemeral: false))
+        XCTAssertNil(ChatPeersHeader(["peers": 2]))
+        XCTAssertNil(ChatPeersHeader(["allEphemeral": true]))
+        XCTAssertNil(ChatPeersHeader(["allEphemeral": 1, "peers": 2]))
+        XCTAssertNil(ChatPeersHeader(["allEphemeral": true, "peers": true]))
+        XCTAssertNil(ChatPeersHeader(["allEphemeral": true, "peers": -1]))
+
+        XCTAssertEqual(ChatStreamHeader(["device": "dev-a"]), ChatStreamHeader(device: "dev-a"))
+        XCTAssertEqual(ChatStreamHeader([:]), ChatStreamHeader(device: nil))
+        XCTAssertNil(ChatStreamHeader(["device": 42]))
     }
 
     /// The catch-up decision table from chat_client.rs plan_catch_up.

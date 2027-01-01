@@ -214,10 +214,10 @@ final class RegistryClientLifecycleTests: XCTestCase {
 
     // MARK: Chain-head pushes (T1, docs/design/do-cost.md)
 
-    func testHelloDeclaresTheTrustE2e1AndNotifyCapabilities() async throws {
+    func testHelloDeclaresTheTrustE2e1NotifyAndConnPresenceCapabilities() async throws {
         let socket = try await open()
         let hello = socket.sentStrings.first { $0.contains(#""t":"hello""#) } ?? ""
-        XCTAssertTrue(hello.contains(#""caps":["trust","e2e1","notify"]"#), hello)
+        XCTAssertTrue(hello.contains(#""caps":["trust","e2e1","notify","conn_presence"]"#), hello)
     }
 
     func testStateTrustAndTrustFramesBecomeTrustEvents() async throws {
@@ -427,7 +427,7 @@ final class RegistryClientLifecycleTests: XCTestCase {
     func testNotifyAndNotifiedWireFrameCodecRoundTrip() throws {
         let helloData = try JSONEncoder().encode(HelloFrame(cursor: nil, device: "phone"))
         let hello = try XCTUnwrap(JSONSerialization.jsonObject(with: helloData) as? [String: Any])
-        XCTAssertEqual(hello["caps"] as? [String], ["trust", "e2e1", "notify"])
+        XCTAssertEqual(hello["caps"] as? [String], ["trust", "e2e1", "notify", "conn_presence"])
 
         let report = ActivityReport(
             clientId: "install-1", sequence: 42, foreground: true, interactionAgeMs: 0, chatId: nil)
@@ -446,9 +446,13 @@ final class RegistryClientLifecycleTests: XCTestCase {
 
         let stateWithNotify = try JSONDecoder().decode(
             RegistryServerFrame.self,
-            from: Data(#"{"t":"state","seq":1,"full":true,"rows":[],"notify":true}"#.utf8))
-        if case .state(_, _, _, _, _, _, _, let notify) = stateWithNotify {
+            from: Data(
+                #"{"t":"state","seq":1,"full":true,"rows":[],"notify":true,"connPresence":true,"legacyPeers":false}"#
+                    .utf8))
+        if case .state(_, _, _, _, _, _, _, let notify, let connPresence, let legacyPeers) = stateWithNotify {
             XCTAssertTrue(notify)
+            XCTAssertTrue(connPresence)
+            XCTAssertFalse(legacyPeers)
         } else {
             XCTFail("expected state frame")
         }
@@ -456,8 +460,10 @@ final class RegistryClientLifecycleTests: XCTestCase {
         let stateLegacy = try JSONDecoder().decode(
             RegistryServerFrame.self,
             from: Data(#"{"t":"state","seq":1,"full":true,"rows":[]}"#.utf8))
-        if case .state(_, _, _, _, _, _, _, let notify) = stateLegacy {
+        if case .state(_, _, _, _, _, _, _, let notify, let connPresence, let legacyPeers) = stateLegacy {
             XCTAssertFalse(notify)
+            XCTAssertFalse(connPresence)
+            XCTAssertTrue(legacyPeers)
         } else {
             XCTFail("expected state frame")
         }
@@ -567,6 +573,281 @@ final class RegistryClientLifecycleTests: XCTestCase {
         } catch let error as RegistryNotifyError {
             XCTAssertEqual(error, .timedOut)
         }
+    }
+
+    // MARK: Connection-lifecycle presence (W3-5, conn_presence)
+
+    private func presenceBeats(_ socket: FakeWebSocket) -> [[String: Any]] {
+        socket.sentStrings.compactMap { text -> [String: Any]? in
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                obj["t"] as? String == "presence"
+            else { return nil }
+            return obj
+        }
+    }
+
+    private func advancePresenceTick(_ clock: ManualRoomClock) async {
+        await eventually("presence timer never re-armed") {
+            clock.hasSleeper(lasting: RegistryClient.presenceIntervalNs, for: .extra(0))
+        }
+        clock.advance(nanoseconds: RegistryClient.presenceIntervalNs)
+        await settle()
+    }
+
+    func testConnPresenceFrameDecodingSupportsIntAndDoubleTimestamps() throws {
+        let goneInt = try JSONDecoder().decode(
+            RegistryServerFrame.self,
+            from: Data(#"{"t":"presence_gone","device":"mac-a","at":1735689600123}"#.utf8))
+        if case .presenceGone(let device, let at) = goneInt {
+            XCTAssertEqual(device, "mac-a")
+            XCTAssertEqual(at, 1_735_689_600_123)
+        } else {
+            XCTFail("expected presenceGone frame")
+        }
+
+        let goneDouble = try JSONDecoder().decode(
+            RegistryServerFrame.self,
+            from: Data(#"{"t":"presence_gone","device":"mac-b","at":1735689600123.5}"#.utf8))
+        if case .presenceGone(let device, let at) = goneDouble {
+            XCTAssertEqual(device, "mac-b")
+            XCTAssertEqual(at, 1_735_689_600_123)
+        } else {
+            XCTFail("expected presenceGone frame")
+        }
+
+        let mode = try JSONDecoder().decode(
+            RegistryServerFrame.self,
+            from: Data(#"{"t":"presence_mode","legacyPeers":true}"#.utf8))
+        if case .presenceMode(let legacyPeers) = mode {
+            XCTAssertTrue(legacyPeers)
+        } else {
+            XCTFail("expected presenceMode frame")
+        }
+    }
+
+    func testConnPresenceGoneAndModeUpdateClientWithoutRedial() async throws {
+        let socket = try await open()
+        socket.deliver(
+            .string(
+                #"{"t":"state","seq":1,"full":true,"rows":[],"presence":{"mac":1000},"connPresence":true,"legacyPeers":false}"#
+            ))
+        await eventually { log.count("connected") == 1 }
+        await eventually("initial presence beat never sent") { !self.presenceBeats(socket).isEmpty }
+
+        let initialMode = await client.presenceMode
+        XCTAssertEqual(initialMode, RegistryPresenceMode(connPresence: true, legacyPeers: false))
+        XCTAssertTrue(initialMode.isRelaxed)
+        let macOnline = await client.isPeerOnline("mac")
+        XCTAssertTrue(macOnline)
+        let liveBefore = await client.livePresence
+        XCTAssertEqual(liveBefore["mac"], 1000)
+
+        // Authoritative presence_gone marks peer offline immediately without redialing.
+        socket.deliver(.string(#"{"t":"presence_gone","device":"mac","at":2000}"#))
+        await eventually { log.events.contains(#"presenceGone(device: "mac", at: 2000)"#) }
+        let macAfterGone = await client.isPeerOnline("mac")
+        XCTAssertFalse(macAfterGone)
+        let liveAfterGone = await client.livePresence
+        XCTAssertNil(liveAfterGone["mac"])
+        XCTAssertNil(socket.closeCode)
+        XCTAssertEqual(transport.sockets.count, 1)
+
+        // presence_mode flipping legacyPeers false -> true updates mode and beats immediately.
+        let beatsBeforeFlip = presenceBeats(socket).count
+        socket.deliver(.string(#"{"t":"presence_mode","legacyPeers":true}"#))
+        await eventually("immediate beat on legacyPeers=true") {
+            self.presenceBeats(socket).count == beatsBeforeFlip + 1
+        }
+        let legacyMode = await client.presenceMode
+        XCTAssertEqual(legacyMode, RegistryPresenceMode(connPresence: true, legacyPeers: true))
+        XCTAssertFalse(legacyMode.isRelaxed)
+        XCTAssertNil(socket.closeCode)
+        XCTAssertEqual(transport.sockets.count, 1)
+
+        // Flipping back to legacyPeers: false relaxes mode without redial or extra beat.
+        let beatsBeforeRelax = presenceBeats(socket).count
+        socket.deliver(.string(#"{"t":"presence_mode","legacyPeers":false}"#))
+        await eventually {
+            await self.client.presenceMode == RegistryPresenceMode(connPresence: true, legacyPeers: false)
+        }
+        await settle()
+        XCTAssertEqual(presenceBeats(socket).count, beatsBeforeRelax)
+        XCTAssertNil(socket.closeCode)
+        XCTAssertEqual(transport.sockets.count, 1)
+    }
+
+    func testConnPresenceRelaxesPeriodicBeatsAndPreservesForegroundChatActivityLease() async throws {
+        var activity: ActivityReport?
+        let localLog = EventLog()
+        let localTransport = FakeWebSocketTransport()
+        let localClock = ManualRoomClock()
+        let localClient = RegistryClient(
+            device: "phone",
+            urlProvider: { URL(string: "wss://edge.test/registry/org/ws") },
+            rowsRequest: { _ in nil },
+            pushRequest: { nil },
+            delegate: .init(
+                helloCursor: { nil }, takePushable: { [] }, resetPushable: {},
+                acknowledge: { _, _ in }, event: { localLog.append($0) },
+                pendingActivity: { activity }),
+            transport: localTransport, clock: localClock)
+
+        await localClient.start()
+        try await waitUntil("initial hello never sent") {
+            localTransport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true
+        }
+        let socket = try localTransport.socket(at: 0)
+        socket.deliver(
+            .string(#"{"t":"state","seq":1,"full":true,"rows":[],"connPresence":true,"legacyPeers":false}"#))
+        await eventually { localLog.count("connected") == 1 }
+        await eventually("connect presence beat never sent") { self.presenceBeats(socket).count == 1 }
+
+        // Idle in relaxed mode: 7 ticks (105s) send zero periodic beats; 8th tick (120s) sends 1 safety beat.
+        for _ in 0..<7 {
+            await advancePresenceTick(localClock)
+            socket.deliver(.string("pong"))
+        }
+        XCTAssertEqual(presenceBeats(socket).count, 1, "no 15s beats while idle in relaxed conn_presence mode")
+
+        await advancePresenceTick(localClock)
+        socket.deliver(.string("pong"))
+        await eventually("120s safety beat never sent") { self.presenceBeats(socket).count == 2 }
+
+        // Active foreground chat: fresh sequence on each 15s tick renews Edge's 45s activity lease.
+        activity = ActivityReport(
+            clientId: "inst-1", sequence: 10, foreground: true, interactionAgeMs: 0, chatId: "chat-1")
+        await advancePresenceTick(localClock)
+        socket.deliver(.string("pong"))
+        await eventually("foreground chat activity beat never sent") { self.presenceBeats(socket).count == 3 }
+        let fgBeat1 = try XCTUnwrap(presenceBeats(socket).last?["activity"] as? [String: Any])
+        XCTAssertEqual(fgBeat1["chatId"] as? String, "chat-1")
+        XCTAssertEqual(fgBeat1["sequence"] as? Int, 10)
+
+        activity = ActivityReport(
+            clientId: "inst-1", sequence: 11, foreground: true, interactionAgeMs: 0, chatId: "chat-1")
+        await advancePresenceTick(localClock)
+        socket.deliver(.string("pong"))
+        await eventually("second foreground chat refresh never sent") { self.presenceBeats(socket).count == 4 }
+
+        // Activity transition to background goes out promptly, then relaxes back to 120s.
+        activity = ActivityReport(
+            clientId: "inst-1", sequence: 12, foreground: false, interactionAgeMs: 0, chatId: nil)
+        await advancePresenceTick(localClock)
+        socket.deliver(.string("pong"))
+        await eventually("background transition beat never sent") { self.presenceBeats(socket).count == 5 }
+
+        // Unchanged background report does not beat at 15s/30s.
+        await advancePresenceTick(localClock)
+        socket.deliver(.string("pong"))
+        await advancePresenceTick(localClock)
+        socket.deliver(.string("pong"))
+        XCTAssertEqual(presenceBeats(socket).count, 5, "backgrounded steady state stays quiet between 120s beats")
+
+        // Flipping legacyPeers -> true beats immediately and resumes 15s cadence.
+        socket.deliver(.string(#"{"t":"presence_mode","legacyPeers":true}"#))
+        await eventually("immediate beat on legacyPeers flip") { self.presenceBeats(socket).count == 6 }
+        await advancePresenceTick(localClock)
+        socket.deliver(.string("pong"))
+        await eventually("legacy 15s cadence resumed") { self.presenceBeats(socket).count == 7 }
+
+        await localClient.stop()
+    }
+
+    func testOlderEdgeWithoutConnPresenceKeeps15sBeatsAnd45sTtl() async throws {
+        let socket = try await open()
+        socket.deliver(.string(#"{"t":"state","seq":1,"full":true,"rows":[],"presence":{"mac":500}}"#))
+        await eventually { log.count("connected") == 1 }
+        await eventually("initial beat") { self.presenceBeats(socket).count == 1 }
+
+        let mode = await client.presenceMode
+        XCTAssertEqual(mode, RegistryPresenceMode(connPresence: false, legacyPeers: true))
+        XCTAssertFalse(mode.isRelaxed)
+
+        // Legacy mode beats on every 15s tick.
+        await advancePresenceTick(clock)
+        socket.deliver(.string("pong"))
+        await eventually("15s beat on older Edge") { self.presenceBeats(socket).count == 2 }
+        let onlineAt15s = await client.isPeerOnline("mac")
+        XCTAssertTrue(onlineAt15s)
+
+        await advancePresenceTick(clock)
+        socket.deliver(.string("pong"))
+        await eventually("30s beat on older Edge") { self.presenceBeats(socket).count == 3 }
+        let onlineAt30s = await client.isPeerOnline("mac")
+        XCTAssertTrue(onlineAt30s)
+
+        // 45s without a fresh beat from mac expires mac on legacy Edge.
+        await advancePresenceTick(clock)
+        socket.deliver(.string("pong"))
+        await eventually("45s beat on older Edge") { self.presenceBeats(socket).count == 4 }
+        let onlineAt45s = await client.isPeerOnline("mac")
+        XCTAssertFalse(onlineAt45s)
+    }
+
+    func testWorkspaceStoreConnPresenceTtlSwitchingPresenceGoneAndLegacyFallback() {
+        var now: Int64 = 1_000_000
+        let config = AppConfig(
+            edgeURL: URL(string: "http://localhost:1")!, mode: .dev, userId: "u", orgId: "o",
+            deviceId: "phone", deviceName: "Phone", devBearer: "dev")
+        let store = WorkspaceStore(config: config)
+        store.clockMs = { now }
+
+        // Default / older Edge: exact 45s fallback TTL.
+        XCTAssertEqual(store.activePresenceTtlMs, 45_000)
+        store.handle(.state(seq: 1, full: true, gcFloor: 0, rows: [], presence: ["mac": now]))
+        store.handle(.connected)
+        now += 44_999
+        XCTAssertTrue(store.deviceOnline("mac"), "online right before 45s legacy TTL")
+        now += 1
+        XCTAssertFalse(store.deviceOnline("mac"), "offline at 45s legacy TTL")
+
+        // Wave 3 conn_presence relaxed mode: 180s safety TTL.
+        store.handle(.presenceMode(RegistryPresenceMode(connPresence: true, legacyPeers: false)))
+        XCTAssertEqual(store.activePresenceTtlMs, 180_000)
+        store.handle(.state(seq: 2, full: false, gcFloor: 0, rows: [], presence: ["mac": now, "linux": now]))
+        now += 60_000
+        XCTAssertTrue(store.deviceOnline("mac"), "stays online past 45s under relaxed conn_presence")
+        XCTAssertTrue(store.deviceOnline("linux"))
+        now += 119_999
+        XCTAssertTrue(store.deviceOnline("mac"), "still online at 179.999s under 180s safety TTL")
+        now += 1
+        XCTAssertFalse(store.deviceOnline("mac"), "expires at 180s safety TTL ceiling")
+
+        // Immediate offline on presence_gone even right after a fresh beat.
+        store.handle(.presence(device: "mac", at: now))
+        XCTAssertTrue(store.deviceOnline("mac"))
+        now += 10
+        store.handle(.presenceGone(device: "mac", at: now))
+        XCTAssertFalse(store.deviceOnline("mac"), "presence_gone marks peer offline immediately")
+        XCTAssertNil(store.presence["mac"])
+
+        // Authoritative state replace in conn_presence drops peers absent from fresh snapshot.
+        store.handle(.presence(device: "mac", at: now))
+        store.handle(.presence(device: "linux", at: now))
+        XCTAssertTrue(store.deviceOnline("mac"))
+        XCTAssertTrue(store.deviceOnline("linux"))
+        store.handle(.state(seq: 3, full: false, gcFloor: 0, rows: [], presence: ["linux": now]))
+        XCTAssertFalse(store.deviceOnline("mac"), "conn_presence state snapshot is authoritative")
+        XCTAssertTrue(store.deviceOnline("linux"))
+
+        // Switching legacyPeers -> true drops TTL back to 45s immediately.
+        now += 60_000
+        XCTAssertTrue(store.deviceOnline("linux"), "60s old peer still online while relaxed")
+        store.handle(.presenceMode(RegistryPresenceMode(connPresence: true, legacyPeers: true)))
+        XCTAssertEqual(store.activePresenceTtlMs, 45_000)
+        XCTAssertFalse(store.deviceOnline("linux"), "60s old peer falls under 45s TTL once legacyPeers=true")
+        store.handle(.presence(device: "linux", at: now))
+        now += 44_999
+        XCTAssertTrue(store.deviceOnline("linux"))
+        now += 1
+        XCTAssertFalse(store.deviceOnline("linux"))
+
+        // Disconnect resets presenceMode back to legacy default.
+        store.handle(.presenceMode(RegistryPresenceMode(connPresence: true, legacyPeers: false)))
+        XCTAssertEqual(store.activePresenceTtlMs, 180_000)
+        store.handle(.disconnected)
+        XCTAssertEqual(store.presenceMode, RegistryPresenceMode())
+        XCTAssertEqual(store.activePresenceTtlMs, 45_000)
     }
 }
 

@@ -25,6 +25,7 @@ final class WorkspaceStore: WorkspaceData {
     private(set) var chats: [Chat] = []
     private(set) var sessions: [String: SessionRow] = [:]
     private(set) var presence: [String: Int64] = [:]  // deviceId → last beat ms
+    private(set) var presenceMode = RegistryPresenceMode()
     private(set) var connected = false
     /// Workspaces (registry `bots` rows), oldest first.
     private(set) var bots: [Bot] = []
@@ -35,10 +36,19 @@ final class WorkspaceStore: WorkspaceData {
     /// registry/record churn.
     private(set) var historyVersion: UInt64 = 1
 
-    /// Presence entries older than this are expired (mirrors the Rust
-    /// client's 30s TTL, measured from RECEIPT — beats carry the sender's
-    /// wall clock, which we never trust for freshness).
-    static let presenceTtlMs: Int64 = 30_000
+    /// Presence entries older than this are expired in legacy mode (mirrors
+    /// the desktop host's 45s freshness window = 3 missed 15s beats, measured
+    /// from RECEIPT — beats carry the sender's wall clock, which we never
+    /// trust for freshness).
+    static let presenceTtlMs: Int64 = presenceFreshMs
+    /// Safety TTL for peer presence when `conn_presence` is active without
+    /// legacy peers (W3-5: 120s safety beats, immediate offline on
+    /// `presence_gone`, 180s fallback ceiling).
+    static let connPresenceTtlMs: Int64 = 180_000
+    /// Active peer freshness TTL (`180s` when `conn_presence` is relaxed, `45s` otherwise).
+    var activePresenceTtlMs: Int64 {
+        presenceMode.isRelaxed ? Self.connPresenceTtlMs : Self.presenceTtlMs
+    }
     /// Grace window during a post-suspension registry redial: devices that were
     /// online right before suspension remain tentatively online until either
     /// the fresh `.state` frame arrives, `.disconnected` fires, or this window
@@ -214,9 +224,10 @@ final class WorkspaceStore: WorkspaceData {
             return
         }
         let now = clockMs()
+        let ttl = activePresenceTtlMs
         preSuspensionOnlineDevices = Set(
             presenceReceivedAt.compactMap { deviceId, received in
-                now - received < Self.presenceTtlMs ? deviceId : nil
+                now - received < ttl ? deviceId : nil
             })
     }
 
@@ -254,6 +265,7 @@ final class WorkspaceStore: WorkspaceData {
         }
         relayClients.removeAll()
         connected = false
+        presenceMode = RegistryPresenceMode()
         clearPostSuspensionPresenceGrace()
         config.trust?.registryLeft()
         config.e2e?.registryLeft()
@@ -279,6 +291,10 @@ final class WorkspaceStore: WorkspaceData {
             }
             clearPostSuspensionPresenceGrace()
             let now = clockMs()
+            if presenceMode.connPresence {
+                presence.removeAll()
+                presenceReceivedAt.removeAll()
+            }
             for (device, at) in beats {
                 presence[device] = at
                 presenceReceivedAt[device] = now
@@ -316,8 +332,15 @@ final class WorkspaceStore: WorkspaceData {
         case .presence(let device, let at):
             presence[device] = at
             presenceReceivedAt[device] = clockMs()
+        case .presenceGone(let device, _):
+            presence.removeValue(forKey: device)
+            presenceReceivedAt.removeValue(forKey: device)
+            preSuspensionOnlineDevices.remove(device)
+        case .presenceMode(let mode):
+            presenceMode = mode
         case .disconnected:
             connected = false
+            presenceMode = RegistryPresenceMode()
             clearPostSuspensionPresenceGrace()
             doc.markDisconnected()
             config.trust?.registryLeft()
@@ -342,7 +365,7 @@ final class WorkspaceStore: WorkspaceData {
 
     func deviceOnline(_ deviceId: String) -> Bool {
         let now = clockMs()
-        if let received = presenceReceivedAt[deviceId], now - received < Self.presenceTtlMs {
+        if let received = presenceReceivedAt[deviceId], now - received < activePresenceTtlMs {
             return true
         }
         if let graceUntil = postSuspensionPresenceGraceUntil, now < graceUntil,

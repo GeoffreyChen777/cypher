@@ -20,6 +20,17 @@ enum ChatFrameType {
     static let probe: UInt8 = 0x09
     static let probeOk: UInt8 = 0x0a
     static let error: UInt8 = 0x0b
+    /// Ephemeral live streaming delta (W3-4, bidirectional, 0 SQLite writes on DO).
+    static let stream: UInt8 = 0x0c
+    /// Peer count & ephemeral capability summary (W3-4, server -> client).
+    static let peers: UInt8 = 0x0d
+}
+
+/// Capabilities declared in `FRAME.hello` (`crates/sync/src/chat_frames.rs` `CHAT_CAPS`).
+enum ChatCaps {
+    /// Ephemeral live streaming deltas & peer visibility (W3-4).
+    static let ephemeral = "ephemeral"
+    static let hello = [ephemeral]
 }
 
 /// Headers are ids + a few integers; anything bigger is a peer bug.
@@ -70,8 +81,23 @@ enum ChatWire {
 
 // ── typed server headers (loose-dictionary reads; absent = 0) ───────────────
 
+private func jsonBool(_ value: Any?) -> Bool? {
+    if let number = value as? NSNumber {
+        guard CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+    return value as? Bool
+}
+
+private func jsonNonNegativeInt(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+    let intValue = number.intValue
+    guard intValue >= 0 else { return nil }
+    return intValue
+}
+
 /// The hello answer: server log metadata only — the CLIENT plans catch-up.
-struct ChatStateHeader: Equatable {
+struct ChatStateHeader: Equatable, Sendable {
     var headSeq: UInt64
     var seqFloor: UInt64
     var checkpointSeq: UInt64
@@ -81,6 +107,15 @@ struct ChatStateHeader: Equatable {
     /// `e2e1`: the room is an encrypted chat's stub; its content lives in
     /// the room this names (docs/design/e2e-chats.md §5.2).
     var stub: String?
+    /// True when the server negotiated `caps: ["ephemeral"]` (W3-4).
+    /// Omitted by older Edge deployments (defaults to `false`).
+    var ephemeral: Bool
+    /// Number of other distinct ready devices currently in the room (W3-4).
+    /// Omitted by older Edge deployments (defaults to `0`).
+    var peers: Int
+    /// True iff every other ready device also negotiated `ephemeral` (W3-4).
+    /// Omitted by older Edge deployments (defaults to `false`).
+    var allEphemeral: Bool
 
     init?(_ header: [String: Any]) {
         func u64(_ key: String) -> UInt64 { (header[key] as? NSNumber)?.uint64Value ?? 0 }
@@ -92,7 +127,55 @@ struct ChatStateHeader: Equatable {
         rowCount = u64("rowCount")
         rowBytes = u64("rowBytes")
         stub = header["stub"] as? String
+        ephemeral = jsonBool(header["ephemeral"]) ?? false
+        peers = jsonNonNegativeInt(header["peers"]) ?? 0
+        allEphemeral = jsonBool(header["allEphemeral"]) ?? false
     }
+}
+
+/// Peer count & ephemeral capability summary (`FRAME.peers`, 0x0d, W3-4).
+struct ChatPeersHeader: Equatable, Sendable {
+    var peers: Int
+    var allEphemeral: Bool
+
+    init(peers: Int, allEphemeral: Bool) {
+        self.peers = peers
+        self.allEphemeral = allEphemeral
+    }
+
+    init?(_ header: [String: Any]) {
+        guard let peers = jsonNonNegativeInt(header["peers"]),
+            let allEphemeral = jsonBool(header["allEphemeral"])
+        else { return nil }
+        self.peers = peers
+        self.allEphemeral = allEphemeral
+    }
+}
+
+/// Ephemeral streaming delta header (`FRAME.stream`, 0x0c, W3-4).
+struct ChatStreamHeader: Equatable, Sendable {
+    var device: String?
+
+    init(device: String? = nil) {
+        self.device = device
+    }
+
+    init?(_ header: [String: Any]) {
+        if let raw = header["device"] {
+            guard let device = raw as? String else { return nil }
+            self.device = device
+        } else {
+            self.device = nil
+        }
+    }
+}
+
+/// Live peer visibility & ephemeral capability reported by a Wave 3 ChatRoom
+/// (`FRAME.state` and `FRAME.peers`, W3-4).
+struct ChatPeerState: Equatable, Sendable {
+    var ephemeral = false
+    var peers = 0
+    var allEphemeral = false
 }
 
 // ── catch-up planning (pure — the client-side precision rule) ───────────────

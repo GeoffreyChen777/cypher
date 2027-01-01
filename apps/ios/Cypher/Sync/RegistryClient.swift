@@ -18,6 +18,22 @@
 import Foundation
 import os
 
+/// Connection-derived presence mode negotiated on the live registry session
+/// (`hello.caps: ["conn_presence"]`, W3-5).
+struct RegistryPresenceMode: Equatable, Sendable {
+    /// True while connected to a Wave 3 room that answered `connPresence: true`.
+    /// False while disconnected or against an older Edge.
+    var connPresence = false
+    /// True while any other connected peer lacks `conn_presence`, or while
+    /// disconnected / talking to an older Edge.
+    var legacyPeers = true
+
+    /// True iff connection-derived presence is actively relaxing beat and
+    /// freshness timers (120s beat / 180s safety TTL): requires a Wave 3 room
+    /// AND no legacy peers connected.
+    var isRelaxed: Bool { connPresence && !legacyPeers }
+}
+
 enum RegistryEvent: Sendable {
     /// The hello's `state` answer (also a late duplicate — applying twice is
     /// harmless and simpler than special-casing).
@@ -31,6 +47,10 @@ enum RegistryEvent: Sendable {
     case ack(batch: String, seq: UInt64, applied: UInt64)
     /// A remote device's presence beat.
     case presence(device: String, at: Int64)
+    /// A remote device's last ready socket closed (`conn_presence`, W3-5).
+    case presenceGone(device: String, at: Int64)
+    /// The session's `conn_presence` / `legacyPeers` mode changed (W3-5).
+    case presenceMode(RegistryPresenceMode)
     /// The connection dropped; unacked batches become pushable again.
     case disconnected
     /// The room reported the user's trust chain length: in the join's
@@ -63,6 +83,16 @@ actor RegistryClient {
     // Constants mirrored from crates/sync/src/registry.rs; the socket
     // timings shared with the chat client live in RoomSocketLifecycle.Timing.
     static let presenceIntervalNs: UInt64 = 15_000_000_000
+    /// Relaxed safety presence beat cadence when `conn_presence` is active,
+    /// no legacy peers are connected, and no active foreground chat lease
+    /// needs 15s renewal (W3-5).
+    static let relaxedPresenceIntervalNs: UInt64 = 120_000_000_000
+    /// Legacy peer presence freshness TTL (3 missed 15s beats).
+    static let presenceTtlNs: UInt64 = 45_000_000_000
+    /// Safety TTL for peer presence when `conn_presence` is active without
+    /// legacy peers (W3-5: 120s safety beats, immediate offline on `presence_gone`,
+    /// 180s fallback ceiling).
+    static let connPresenceTtlNs: UInt64 = 180_000_000_000
     static let maxHttpPullBytes = 8 * 1024 * 1024
     static let maxNotifyBodyBytes = 16_384
 
@@ -95,6 +125,37 @@ actor RegistryClient {
     }
     private var pendingNotifies: [String: PendingNotify] = [:]
     private var serverSupportsNotify = false
+    /// Negotiated `conn_presence` / `legacyPeers` mode on the active session.
+    private(set) var presenceMode = RegistryPresenceMode()
+    /// Peer presence received on the active session (`device -> (sender at ms, local clock ns)`).
+    private var peerPresence: [String: (at: Int64, receivedAt: UInt64)] = [:]
+    /// Local clock instant (`life.clock.now()`) of the last outbound presence beat.
+    private var lastPresenceSentAt: UInt64?
+    /// Last `ActivityReport` carried on a presence beat over the current socket.
+    private var lastSentActivity: ActivityReport?
+
+    /// Active peer freshness TTL (`180s` when `conn_presence` is relaxed, `45s` otherwise).
+    var activePresenceTtlNs: UInt64 {
+        presenceMode.isRelaxed ? Self.connPresenceTtlNs : Self.presenceTtlNs
+    }
+
+    /// Live remote peers within `activePresenceTtlNs` (`device -> sender at ms`).
+    var livePresence: [String: Int64] {
+        let now = life.clock.now()
+        let ttl = activePresenceTtlNs
+        var out: [String: Int64] = [:]
+        for (device, entry) in peerPresence where now >= entry.receivedAt && now - entry.receivedAt < ttl {
+            out[device] = entry.at
+        }
+        return out
+    }
+
+    /// True iff `deviceId` has live presence within `activePresenceTtlNs`.
+    func isPeerOnline(_ deviceId: String) -> Bool {
+        guard let entry = peerPresence[deviceId] else { return false }
+        let now = life.clock.now()
+        return now >= entry.receivedAt && now - entry.receivedAt < activePresenceTtlNs
+    }
 
     private struct HTTPPull: Decodable {
         let seq: UInt64
@@ -135,7 +196,7 @@ actor RegistryClient {
                 wake: { client, wake, gen in await client.lifecycle(wake, gen: gen) },
                 probe: { client in await client.send(ProbeFrame()) },
                 disconnected: { client in
-                    await client.failPendingNotifies()
+                    await client.resetSessionState()
                     await client.delegate.event(.disconnected)
                 },
                 timers: [RegistryClient.presenceIntervalNs]))
@@ -205,7 +266,7 @@ actor RegistryClient {
     }
 
     func stop() {
-        failPendingNotifies()
+        resetSessionState()
         life.stop()
     }
 
@@ -284,9 +345,17 @@ actor RegistryClient {
         }
     }
 
+    private func resetSessionState() {
+        failPendingNotifies()
+        presenceMode = RegistryPresenceMode()
+        peerPresence.removeAll()
+        lastPresenceSentAt = nil
+        lastSentActivity = nil
+    }
+
     private func failSession(gen: Int) async {
         if gen == life.generation {
-            failPendingNotifies()
+            resetSessionState()
         }
         await life.fail(gen: gen, owner: self)
     }
@@ -337,13 +406,13 @@ actor RegistryClient {
     /// only proves liveness; it cannot repair rows that were missed.
     func redial() {
         guard !life.closed else { return }
-        failPendingNotifies()
+        resetSessionState()
         life.scheduleReconnect(gen: life.generation, owner: self)
     }
 
     private func connect(afterSuspension: Bool = false) {
         guard let gen = life.beginDial(preserveConnectedGrace: afterSuspension, owner: self) else { return }
-        failPendingNotifies()
+        resetSessionState()
         Task {
             guard let url = await urlProvider() else {
                 // No URL = no token (refresh failed or signed out) — the most
@@ -371,7 +440,43 @@ actor RegistryClient {
 
     private func presenceTick(gen: Int) async {
         guard gen == life.generation, life.joined else { return }
-        await send(PresenceFrame(at: nowMs(), activity: await delegate.pendingActivity()))
+        let activity = await delegate.pendingActivity()
+        if !presenceMode.isRelaxed {
+            await sendPresenceBeat(activity: activity)
+            return
+        }
+        // Relaxed `conn_presence` mode (W3-5):
+        // - Keep active foreground chat viewport leases renewed on the 15s tick
+        //   (< 45s Edge ACTIVITY_LEASE_MS) whenever a fresh foreground chat
+        //   report is pending, and relay activity transitions promptly.
+        // - Otherwise (idle, backgrounded, or off a chat), relax periodic
+        //   safety beats to 120s (`relaxedPresenceIntervalNs`).
+        let hasUnsentForegroundChat =
+            activity.map {
+                $0.foreground && $0.chatId != nil && $0.sequence != lastSentActivity?.sequence
+            } ?? false
+        let hasActivityTransition =
+            activity.map {
+                $0.sequence != lastSentActivity?.sequence && $0.isTransition(from: lastSentActivity)
+            } ?? false
+        if hasUnsentForegroundChat || hasActivityTransition {
+            await sendPresenceBeat(activity: activity)
+            return
+        }
+        let now = life.clock.now()
+        let due = lastPresenceSentAt.map { now >= $0 && now - $0 >= Self.relaxedPresenceIntervalNs } ?? true
+        if due {
+            let carry = activity.flatMap { $0.sequence != lastSentActivity?.sequence ? $0 : nil }
+            await sendPresenceBeat(activity: carry)
+        }
+    }
+
+    private func sendPresenceBeat(activity: ActivityReport?) async {
+        lastPresenceSentAt = life.clock.now()
+        if let activity {
+            lastSentActivity = activity
+        }
+        await send(PresenceFrame(at: nowMs(), activity: activity))
     }
 
     // MARK: Inbound
@@ -394,11 +499,23 @@ actor RegistryClient {
         life.noteProtocolFrame()
 
         switch frame {
-        case .state(let seq, let full, let gcFloor, let rows, let presence, let trust, let clients, let notify):
+        case .state(
+            let seq, let full, let gcFloor, let rows, let presence, let trust, let clients, let notify,
+            let connPresence, let legacyPeers):
             life.helloAnswered()
             let wasJoined = life.joined
             life.didJoin()
             serverSupportsNotify = notify
+            let mode = RegistryPresenceMode(connPresence: connPresence, legacyPeers: legacyPeers)
+            presenceMode = mode
+            let rxNow = life.clock.now()
+            if connPresence {
+                peerPresence.removeAll()
+            }
+            for (peer, at) in presence {
+                peerPresence[peer] = (at: at, receivedAt: rxNow)
+            }
+            await delegate.event(.presenceMode(mode))
             await delegate.event(
                 .state(
                     seq: seq, full: full, gcFloor: gcFloor,
@@ -412,7 +529,9 @@ actor RegistryClient {
             // Anything pending (offline writes, reseeds) pushes now, and our
             // beat announces this device without waiting for the timer.
             await pushPending()
-            await send(PresenceFrame(at: nowMs(), activity: nil))
+            let activity = await delegate.pendingActivity()
+            let carry = activity.flatMap { $0.sequence != lastSentActivity?.sequence ? $0 : nil }
+            await sendPresenceBeat(activity: carry)
 
         case .rows(let seq, let rows):
             await delegate.event(.rows(seq: seq, rows: rows))
@@ -421,7 +540,26 @@ actor RegistryClient {
             await delegate.event(.ack(batch: batch, seq: seq, applied: applied))
 
         case .presence(let device, let at):
+            peerPresence[device] = (at: at, receivedAt: life.clock.now())
             await delegate.event(.presence(device: device, at: at))
+
+        case .presenceGone(let device, let at):
+            peerPresence.removeValue(forKey: device)
+            await delegate.event(.presenceGone(device: device, at: at))
+
+        case .presenceMode(let legacyPeers):
+            let prev = presenceMode
+            let next = RegistryPresenceMode(connPresence: true, legacyPeers: legacyPeers)
+            presenceMode = next
+            await delegate.event(.presenceMode(next))
+            // When `legacyPeers` flips false -> true while connected, beat
+            // immediately so the newly joined legacy peer sees this device
+            // online without waiting out the next 15s tick.
+            if prev.isRelaxed && !next.isRelaxed {
+                let activity = await delegate.pendingActivity()
+                let carry = activity.flatMap { $0.sequence != lastSentActivity?.sequence ? $0 : nil }
+                await sendPresenceBeat(activity: carry)
+            }
 
         case .probeOk:
             break  // liveness proven; clocks already advanced above
@@ -469,6 +607,8 @@ struct HelloFrame: Encodable {
     /// §8.2): the room answers with `state.clients` and key heads.
     /// `notify`: it understands the `notify` / `notified` request-reply pair
     /// for notification reports (N2, docs/design/do-cost.md).
+    /// `conn_presence`: it derives peer liveness from live WebSockets +
+    /// `presence_gone` / `presence_mode` (W3-5).
     var caps = RegistryCaps.hello
 
     // Explicit null for a nil cursor (synthesized Codable would omit the key;
@@ -486,7 +626,7 @@ struct HelloFrame: Encodable {
 
 /// What this client declares in its hello (`registry::frames::CAPS`).
 enum RegistryCaps {
-    static let hello = ["trust", "e2e1", "notify"]
+    static let hello = ["trust", "e2e1", "notify", "conn_presence"]
 }
 
 struct NotifyFrame: Encodable {
@@ -552,10 +692,12 @@ private struct ProbeFrame: Encodable {
 enum RegistryServerFrame: Decodable {
     case state(
         seq: UInt64, full: Bool, gcFloor: UInt64, rows: [RegistryRow], presence: [String: Int64], trust: TrustHead?,
-        clients: [E2EReadinessInput.Client]?, notify: Bool)
+        clients: [E2EReadinessInput.Client]?, notify: Bool, connPresence: Bool, legacyPeers: Bool)
     case rows(seq: UInt64, rows: [RegistryRow])
     case ack(batch: String, seq: UInt64, applied: UInt64)
     case presence(device: String, at: Int64)
+    case presenceGone(device: String, at: Int64)
+    case presenceMode(legacyPeers: Bool)
     case probeOk
     case error(code: String, message: String)
     case trust(length: UInt64, e2e: E2EHead?)
@@ -563,7 +705,7 @@ enum RegistryServerFrame: Decodable {
 
     private enum Keys: String, CodingKey {
         case t, seq, full, gcFloor, rows, presence, batch, applied, device, at, code, message, trust, length, e2e,
-            clients, notify, id, status, body
+            clients, notify, connPresence, legacyPeers, id, status, body
     }
 
     struct TrustHead: Decodable {
@@ -583,6 +725,11 @@ enum RegistryServerFrame: Decodable {
         let c = try decoder.container(keyedBy: Keys.self)
         switch try c.decode(String.self, forKey: .t) {
         case "state":
+            let connPresence = (try? c.decodeIfPresent(Bool.self, forKey: .connPresence)) ?? false
+            let legacyPeers =
+                connPresence
+                ? ((try? c.decodeIfPresent(Bool.self, forKey: .legacyPeers)) ?? true)
+                : true
             self = .state(
                 seq: try c.decode(UInt64.self, forKey: .seq),
                 full: try c.decode(Bool.self, forKey: .full),
@@ -592,7 +739,9 @@ enum RegistryServerFrame: Decodable {
                 trust: try c.decodeIfPresent(TrustHead.self, forKey: .trust),
                 // A malformed list costs the readiness lines, never the join.
                 clients: (try? c.decodeIfPresent([E2EReadinessInput.Client].self, forKey: .clients)) ?? nil,
-                notify: (try? c.decodeIfPresent(Bool.self, forKey: .notify)) ?? false)
+                notify: (try? c.decodeIfPresent(Bool.self, forKey: .notify)) ?? false,
+                connPresence: connPresence,
+                legacyPeers: legacyPeers)
         case "trust":
             self = .trust(
                 length: try c.decode(UInt64.self, forKey: .length),
@@ -610,6 +759,19 @@ enum RegistryServerFrame: Decodable {
             self = .presence(
                 device: try c.decode(String.self, forKey: .device),
                 at: try c.decode(Int64.self, forKey: .at))
+        case "presence_gone":
+            let at: Int64
+            if let intAt = try? c.decode(Int64.self, forKey: .at) {
+                at = intAt
+            } else {
+                at = Int64(try c.decode(Double.self, forKey: .at))
+            }
+            self = .presenceGone(
+                device: try c.decode(String.self, forKey: .device),
+                at: at)
+        case "presence_mode":
+            self = .presenceMode(
+                legacyPeers: try c.decode(Bool.self, forKey: .legacyPeers))
         case "probe-ok":  // the tag has a hyphen — bit the Rust side too
             self = .probeOk
         case "notified":
