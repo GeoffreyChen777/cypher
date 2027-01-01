@@ -72,7 +72,9 @@ const SNAPSHOT_DEBOUNCE_MS: u64 = 1_000;
 #[derive(Clone)]
 pub struct EdgeConfig {
     pub preview: Option<cypher_sync::preview_link::PreviewOptions>,
-    /// Edge base URL (`http(s)://…`); rewritten to `ws(s)` for the room socket.
+    /// Edge base URL (`http(s)://…`); [`EdgeConfig::new`] also accepts
+    /// `ws(s)://…` origins and normalizes them to `http(s)://…` for HTTP
+    /// transports, while [`EdgeConfig::room_url`] rewrites to `ws(s)://…`.
     pub url: String,
     /// Fresh-bearer provider (the relay's `TokenSource`), consulted per
     /// connect/request. `None` from the provider = signed out.
@@ -100,7 +102,7 @@ impl EdgeConfig {
     pub fn new(url: impl Into<String>, token: Arc<dyn cypher_rpc::TokenSource>) -> Self {
         Self {
             preview: None,
-            url: url.into(),
+            url: normalize_edge_http_url(&url.into()),
             token,
             device_id: String::new(),
             viewport_activity: Default::default(),
@@ -141,12 +143,55 @@ impl EdgeConfig {
     /// the bearer is re-fetched before every connect, so reconnects after a
     /// token expiry present a fresh `?token=` instead of the boot-time one.
     pub fn room_url(&self, path: impl Into<String>) -> Arc<dyn cypher_sync::UrlProvider> {
-        let ws_base = self.url.replacen("http", "ws", 1);
+        let ws_base = edge_ws_base(&self.url);
         Arc::new(EdgeRoomUrl {
-            base: format!("{}{}", ws_base.trim_end_matches('/'), path.into()),
+            base: format!("{ws_base}{}", path.into()),
             token: self.token.clone(),
             device_id: self.device_id.clone(),
         })
+    }
+}
+
+fn strip_scheme_ci<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    url.get(..scheme.len())?
+        .eq_ignore_ascii_case(scheme)
+        .then(|| &url[scheme.len()..])
+}
+
+/// Normalize an Edge origin URL to its canonical `http(s)://` base (no
+/// trailing slash). Accepts `http://`, `https://`, `ws://`, and `wss://`
+/// (case-insensitive) so callers passing `ws://127.0.0.1:…` work for both
+/// HTTP transports and WebSocket room dials.
+fn normalize_edge_http_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Some(rest) =
+        strip_scheme_ci(trimmed, "wss://").or_else(|| strip_scheme_ci(trimmed, "https://"))
+    {
+        format!("https://{rest}")
+    } else if let Some(rest) =
+        strip_scheme_ci(trimmed, "ws://").or_else(|| strip_scheme_ci(trimmed, "http://"))
+    {
+        format!("http://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Convert an Edge base URL (`http(s)://` or `ws(s)://`) to its `ws(s)://`
+/// base without a trailing slash. Only the leading scheme is rewritten, never
+/// a substring inside the host or path.
+fn edge_ws_base(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Some(rest) =
+        strip_scheme_ci(trimmed, "https://").or_else(|| strip_scheme_ci(trimmed, "wss://"))
+    {
+        format!("wss://{rest}")
+    } else if let Some(rest) =
+        strip_scheme_ci(trimmed, "http://").or_else(|| strip_scheme_ci(trimmed, "ws://"))
+    {
+        format!("ws://{rest}")
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -1573,13 +1618,83 @@ fn encode_part_segment(part_id: &str) -> String {
 
 #[cfg(test)]
 mod part_segment_tests {
-    use super::encode_part_segment;
+    use super::{EdgeConfig, encode_part_segment};
 
     #[test]
     fn hash_and_colon_are_escaped_unreserved_pass_through() {
         assert_eq!(encode_part_segment("m1#c1"), "m1%23c1");
         assert_eq!(encode_part_segment("tool:call_9"), "tool%3Acall_9");
         assert_eq!(encode_part_segment("plain-id_0.diff~"), "plain-id_0.diff~");
+    }
+
+    #[tokio::test]
+    async fn edge_config_normalizes_http_and_ws_origins_cleanly() {
+        let cases = [
+            (
+                "http://127.0.0.1:27693",
+                "http://127.0.0.1:27693",
+                "ws://127.0.0.1:27693",
+            ),
+            (
+                "http://127.0.0.1:27693/",
+                "http://127.0.0.1:27693",
+                "ws://127.0.0.1:27693",
+            ),
+            (
+                "ws://127.0.0.1:27693",
+                "http://127.0.0.1:27693",
+                "ws://127.0.0.1:27693",
+            ),
+            (
+                "WS://127.0.0.1:27693/",
+                "http://127.0.0.1:27693",
+                "ws://127.0.0.1:27693",
+            ),
+            (
+                "https://edge.example/",
+                "https://edge.example",
+                "wss://edge.example",
+            ),
+            (
+                "wss://edge.example/",
+                "https://edge.example",
+                "wss://edge.example",
+            ),
+            (
+                "WSS://edge.example",
+                "https://edge.example",
+                "wss://edge.example",
+            ),
+            (
+                "ws://http-edge.local:8787/",
+                "http://http-edge.local:8787",
+                "ws://http-edge.local:8787",
+            ),
+        ];
+        for (input, expected_http, expected_ws) in cases {
+            let cfg = EdgeConfig::with_static_token(input, "alice@org").with_device("dev-1");
+            assert_eq!(cfg.url, expected_http, "http base for {input}");
+            let dialed = cfg.room_url("/registry/org/ws").url().await.unwrap();
+            assert_eq!(
+                dialed,
+                format!("{expected_ws}/registry/org/ws?token=alice@org&device=dev-1"),
+                "ws dial url for {input}"
+            );
+        }
+
+        // Direct struct literal with a ws:// scheme and "http" in the host
+        // must never rewrite the hostname substring.
+        let direct = EdgeConfig {
+            preview: None,
+            url: "ws://http-edge.local:8787/".into(),
+            token: std::sync::Arc::new(cypher_rpc::StaticToken("tok".into())),
+            device_id: String::new(),
+            viewport_activity: Default::default(),
+        };
+        assert_eq!(
+            direct.room_url("/registry/org/ws").url().await.unwrap(),
+            "ws://http-edge.local:8787/registry/org/ws?token=tok"
+        );
     }
 }
 

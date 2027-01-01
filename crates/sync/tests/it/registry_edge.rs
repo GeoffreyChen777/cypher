@@ -34,8 +34,22 @@ async fn wait_until(condition: impl FnMut() -> bool) {
 }
 
 fn edge_url(org: &str, user: &str) -> String {
-    let base = cypher_env::var("EDGE_WS")
+    let raw = cypher_env::var("EDGE_WS")
         .expect("set CYPHER_EDGE_WS to the edge origin, e.g. ws://127.0.0.1:27640");
+    let trimmed = raw.trim().trim_end_matches('/');
+    let strip_ci = |scheme: &str| {
+        trimmed
+            .get(..scheme.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            .map(|_| &trimmed[scheme.len()..])
+    };
+    let base = if let Some(rest) = strip_ci("https://").or_else(|| strip_ci("wss://")) {
+        format!("wss://{rest}")
+    } else if let Some(rest) = strip_ci("http://").or_else(|| strip_ci("ws://")) {
+        format!("ws://{rest}")
+    } else {
+        trimmed.to_string()
+    };
     // Dev-mode bearer `user@org` carries the org claim the registry route checks.
     format!("{base}/registry/{org}/ws?token={user}@{org}&device=it")
 }

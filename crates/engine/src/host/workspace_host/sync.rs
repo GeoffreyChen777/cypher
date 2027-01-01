@@ -92,9 +92,18 @@ impl WorkspaceHost {
                         // before either HTTP or WS has returned server truth.
                         // Do not open the orphan-sweep gate until the first
                         // state response has actually been applied.
-                        if client.stats().server_known {
+                        let stats = client.stats();
+                        if stats.server_known {
                             inner.registry_synced.store(true, Ordering::Relaxed);
                             inner.reconcile_own_device();
+                        }
+                        // A local mutation that ran while `inner.room` was still
+                        // `None` (e.g. during initial join or `token_revoked`)
+                        // could not nudge; once connected, push any remaining
+                        // pending batches without triggering a duplicate HTTP
+                        // cycle while still dialing.
+                        if stats.connected && lock(&inner.reg).pending_len() > 0 {
+                            client.nudge();
                         }
                         inner.bump_changed();
                         tracing::info!(org = %org_id, "registry room joined");
@@ -122,10 +131,10 @@ impl WorkspaceHost {
                                             inner.wake_relay_probe(ExpediteScope::RecentDay);
                                             inner.presence_tick_now(true);
                                         }
-                                        if lock(&inner.room)
+                                        let server_known = lock(&inner.room)
                                             .as_ref()
-                                            .is_some_and(|room| room.stats().server_known)
-                                        {
+                                            .is_some_and(|room| room.stats().server_known);
+                                        if server_known {
                                             inner.registry_synced.store(true, Ordering::Relaxed);
                                             inner.reconcile_own_device();
                                         }
@@ -170,6 +179,14 @@ impl WorkspaceHost {
                                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                         let Some(inner) = weak.upgrade() else { return };
                                         was_relaxed = inner.presence_relaxed();
+                                        let server_known = lock(&inner.room)
+                                            .as_ref()
+                                            .is_some_and(|room| room.stats().server_known);
+                                        if server_known {
+                                            inner.registry_synced.store(true, Ordering::Relaxed);
+                                            inner.reconcile_own_device();
+                                        }
+                                        inner.bump_changed();
                                         inner.report_trust_session();
                                         inner.publish();
                                     }

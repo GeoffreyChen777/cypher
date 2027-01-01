@@ -1171,3 +1171,158 @@ async fn conn_presence_handles_180s_freshness_immediate_gone_legacy_peer_flip_an
     );
     host_old.disconnect_edge();
 }
+
+fn open_edge_host(
+    dir: &std::path::Path,
+    device_id: &str,
+    edge_url: String,
+    allow_rejoin: bool,
+) -> WorkspaceHost {
+    WorkspaceHost::open(
+        Arc::new(DocsStore::open(dir).unwrap()),
+        WorkspaceHostConfig {
+            device_id: device_id.into(),
+            device_name: format!("Device {device_id}"),
+            platform: "linux".into(),
+            org_id: "org".into(),
+            user_id: "alice".into(),
+            edge: Some(crate::EdgeConfig::with_static_token(edge_url, "alice@org")),
+            allow_device_rejoin: allow_rejoin,
+        },
+    )
+    .unwrap()
+}
+
+/// Regression: synced runtimes defer `announce_device()` until authoritative
+/// `state` triggers `reconcile_own_device()`. On WS join, `RegistryClient`
+/// runs its initial `push_pending()` right after `apply_state()` (before the
+/// event pump calls `reconcile_own_device()`), so `announce_device()` writes
+/// stay stranded in `RegistryDoc::pending` forever unless `reconcile_own_device`
+/// nudges the room.
+#[tokio::test]
+async fn reconcile_own_device_nudges_room_after_initial_push_pending() {
+    use std::time::Duration;
+
+    let server = cypher_sync::registry::mock_server::MockRegistryServer::start().await;
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let host_a = open_edge_host(dir_a.path(), "dev-a", server.url(), false);
+    let host_b = open_edge_host(dir_b.path(), "dev-b", server.url(), false);
+
+    let mut devices_a = host_a.watch_devices();
+    let mut devices_b = host_b.watch_devices();
+    let mut changes_a = host_a.watch_changes();
+    let mut changes_b = host_b.watch_changes();
+
+    let converged = |ds: &Vec<Device>| {
+        let mut ids: Vec<&str> = ds.iter().map(|d| d.id.as_str()).collect();
+        ids.sort_unstable();
+        ids == ["dev-a", "dev-b"]
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), devices_a.wait_for(converged))
+        .await
+        .expect("dev-a should observe both announced devices via WS push")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), devices_b.wait_for(converged))
+        .await
+        .expect("dev-b should observe both announced devices via WS push")
+        .unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        changes_a.wait_for(|_| host_a.read(|doc| doc.pending_len()) == 0),
+    )
+    .await
+    .expect("dev-a announce batch should be pushed and acked")
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        changes_b.wait_for(|_| host_b.read(|doc| doc.pending_len()) == 0),
+    )
+    .await
+    .expect("dev-b announce batch should be pushed and acked")
+    .unwrap();
+
+    assert!(server.row("devices", "dev-a").is_some_and(|r| !r.deleted));
+    assert!(server.row("devices", "dev-b").is_some_and(|r| !r.deleted));
+    assert!(server.pushes("dev-a") >= 1);
+    assert!(server.pushes("dev-b") >= 1);
+
+    host_a.disconnect_edge();
+    host_b.disconnect_edge();
+}
+
+/// Regression: reviving a tombstoned own device (`allow_device_rejoin = true`)
+/// inside `reconcile_own_device()` must also nudge the room so the revival
+/// reaches the server and peers immediately.
+#[tokio::test]
+async fn reconcile_own_device_revival_nudges_room_when_rejoin_allowed() {
+    use std::time::Duration;
+
+    let server = cypher_sync::registry::mock_server::MockRegistryServer::start().await;
+    let dir_peer = tempfile::tempdir().unwrap();
+    let peer = open_edge_host(dir_peer.path(), "dev-peer", server.url(), false);
+
+    // Wait for peer to finish its own boot announce, then seed and tombstone dev-a.
+    let mut peer_changes = peer.watch_changes();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        peer_changes.wait_for(|_| {
+            peer.registry_synced()
+                && server
+                    .row("devices", "dev-peer")
+                    .is_some_and(|r| !r.deleted)
+        }),
+    )
+    .await
+    .expect("peer should announce itself first")
+    .unwrap();
+
+    peer.mutate(|doc| {
+        doc.upsert_device(&Device {
+            id: "dev-a".into(),
+            name: "Old A".into(),
+            platform: "linux".into(),
+            last_seen_at: None,
+            created_at: Some(Utc::now()),
+            version: None,
+        })
+    })
+    .unwrap();
+    peer.delete_device("dev-a").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        peer_changes.wait_for(|_| server.row("devices", "dev-a").is_some_and(|r| r.deleted)),
+    )
+    .await
+    .expect("tombstone for dev-a should land on server")
+    .unwrap();
+
+    // Fresh sign-in of dev-a with allow_device_rejoin = true must revive and push.
+    let dir_a = tempfile::tempdir().unwrap();
+    let host_a = open_edge_host(dir_a.path(), "dev-a", server.url(), true);
+    let mut peer_devices = peer.watch_devices();
+    let mut a_changes = host_a.watch_changes();
+
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        peer_devices.wait_for(|ds| ds.iter().any(|d| d.id == "dev-a")),
+    )
+    .await
+    .expect("peer should see revived dev-a")
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        a_changes.wait_for(|_| host_a.read(|doc| doc.pending_len()) == 0),
+    )
+    .await
+    .expect("revived dev-a batch should be pushed and acked")
+    .unwrap();
+
+    assert!(server.row("devices", "dev-a").is_some_and(|r| !r.deleted));
+    assert!(!*host_a.watch_evicted().borrow());
+
+    host_a.disconnect_edge();
+    peer.disconnect_edge();
+}
