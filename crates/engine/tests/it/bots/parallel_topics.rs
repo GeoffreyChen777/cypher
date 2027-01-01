@@ -1879,7 +1879,58 @@ async fn size_rollover_continues_parallel_topic_in_place_without_hijacking_focus
     assert_eq!(rig.bot(&bot.id).chat_id, topic_1);
 
     let now = p::now_ms();
-    // Attach a live Work and an enabled topic-scoped Routine to Topic 2.
+    // Attach a live Work (with a backing Working thread row so background
+    // `work_host` keeps it genuinely Running) and an enabled topic-scoped
+    // Routine to Topic 2.
+    let work_thread = "thread-w-t2-size";
+    rig.core
+        .workspace
+        .import_chat_row(&p::Chat {
+            id: work_thread.into(),
+            device_id: rig.core.device_id.clone(),
+            title: Some("Work thread".into()),
+            archived: false,
+            pinned: false,
+            cwd: Some("/tmp".into()),
+            branch: None,
+            checkout_id: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: chrono::Utc::now(),
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: Some(chrono::Utc::now()),
+            room_gen: Some(2),
+            child: None,
+            bot: Some(p::BotChat::thread(
+                &bot.id,
+                p::BotOrigin::Owner,
+                BotThread::Work {
+                    work_id: "w-t2-size".into(),
+                },
+            )),
+            memory: None,
+            started_by: None,
+            runtime: None,
+            encryption: None,
+        })
+        .unwrap();
+    rig.core.workspace.record_session(&p::Session {
+        chat_id: work_thread.into(),
+        device_id: rig.core.device_id.clone(),
+        status: SessionStatus::Working,
+        started_at: Some(chrono::Utc::now()),
+        updated_at: chrono::Utc::now(),
+        subagents: Vec::new(),
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking: None,
+    });
     let live_work = BotWork {
         id: "w-t2-size".into(),
         bot_id: bot.id.clone(),
@@ -1893,7 +1944,7 @@ async fn size_rollover_continues_parallel_topic_in_place_without_hijacking_focus
         state: WorkState::Running,
         chat_id: topic_2.clone(),
         tool_call_id: None,
-        thread_chat_id: None,
+        thread_chat_id: Some(work_thread.into()),
         created_at: now,
         started_at: Some(now),
         ended_at: None,
@@ -1959,8 +2010,7 @@ async fn size_rollover_continues_parallel_topic_in_place_without_hijacking_focus
         .unwrap();
 
     // Push incompressible payload into Topic 2 to exceed SOFT_BYTES (1 MiB) +
-    // a recognizable final turn for the tail handoff check, then tick after
-    // SOFT_QUIET_MS (15 min) so SegmentReason::Size fires cleanly.
+    // a recognizable final turn for the tail handoff check.
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut chunk = String::with_capacity(256 * 1024);
     for _ in 0..(256 * 1024) {
@@ -1979,14 +2029,84 @@ async fn size_rollover_continues_parallel_topic_in_place_without_hijacking_focus
     push_owner_message(
         &rig.core,
         &topic_2,
-        "u-tail-marker",
+        "u-tail-marker-soft",
         "KEEP_BILLING_TAIL_MARKER",
         now + 1_000,
     );
 
+    // 1. While `live_work` is `WorkState::Running`, SOFT cap must NOT auto-close Topic 2.
     rig.core
         .bots
         .topics_tick_at(now + 1_000 + p::SOFT_QUIET_MS + 60_000)
+        .await;
+    assert_eq!(
+        rig.segment(&topic_2).unwrap().state,
+        SegmentState::Open,
+        "running Work must block Size (soft cap) rollover"
+    );
+    assert_eq!(rig.segment(&topic_2).unwrap().next, None);
+
+    // 2. Push past HARD_BYTES (4 MiB) too: while `live_work` is still Running,
+    //    HARD cap must ALSO NOT auto-close Topic 2.
+    for i in 6..20 {
+        push_owner_message(
+            &rig.core,
+            &topic_2,
+            &format!("u-big-{i}"),
+            &chunk,
+            now + 1_100 + i * 10,
+        );
+    }
+    push_owner_message(
+        &rig.core,
+        &topic_2,
+        "u-tail-marker",
+        "KEEP_BILLING_TAIL_MARKER",
+        now + 2_000,
+    );
+    rig.core.bots.topics_tick_at(now + 2_000).await;
+    assert_eq!(
+        rig.segment(&topic_2).unwrap().state,
+        SegmentState::Open,
+        "running Work must block Size (hard cap) rollover"
+    );
+    assert_eq!(rig.segment(&topic_2).unwrap().next, None);
+
+    // 3. Once the Work and its thread finish, the idle `enabled` routine does
+    //    NOT block Size rollover: ticking rolls Topic 2 in-place, carrying
+    //    forward its title, idle enabled routine, and tail context without
+    //    hijacking focus.
+    rig.core.workspace.record_session(&p::Session {
+        chat_id: work_thread.into(),
+        device_id: rig.core.device_id.clone(),
+        status: SessionStatus::Idle,
+        started_at: None,
+        updated_at: chrono::Utc::now(),
+        subagents: Vec::new(),
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking: None,
+    });
+    let mut finished_work = live_work.clone();
+    finished_work.state = WorkState::Done;
+    finished_work.ended_at = Some(now + 2_500);
+    finished_work.result = Some("Cache deployed".into());
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &finished_work.id,
+            &finished_work,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+
+    rig.core
+        .bots
+        .topics_tick_at(now + 2_500 + p::SOFT_QUIET_MS + 60_000)
         .await;
 
     let old_seg = rig.segment(&topic_2).expect("old topic 2 segment");
@@ -2017,14 +2137,15 @@ async fn size_rollover_continues_parallel_topic_in_place_without_hijacking_focus
     assert!(open_ids.contains(&topic_2_next));
     assert_eq!(open_ids.len(), 2);
 
-    // Live Work moved to the continuation and topic-scoped Routine stayed
-    // attached to the continuation (NOT promoted away to standing).
-    let moved_work: BotWork = rig
+    // Finished Work stays on its original topic while the idle `enabled`
+    // topic-scoped Routine carried forward to the continuation (NOT promoted
+    // away to standing).
+    let work_after: BotWork = rig
         .core
         .workspace
         .record(p::KIND_BOT_WORK, &live_work.id)
         .unwrap();
-    assert_eq!(moved_work.chat_id, topic_2_next);
+    assert_eq!(work_after.chat_id, topic_2);
     assert_eq!(
         rig.routine(&scoped_routine.id).topic_chat_id.as_deref(),
         Some(topic_2_next.as_str()),
@@ -2046,6 +2167,918 @@ async fn size_rollover_continues_parallel_topic_in_place_without_hijacking_focus
         first.prompt.contains("KEEP_BILLING_TAIL_MARKER"),
         "expected recent turn tail in continuation first turn prompt: {}",
         first.prompt
+    );
+
+    rig.core.shutdown().await;
+}
+
+fn push_incompressible(core: &EngineCore, chat_id: &str, prefix: &str, chunks: i64, start_at: i64) {
+    let mut state: u64 = 0x517c_c1b7_2722_0a95;
+    let mut chunk = String::with_capacity(256 * 1024);
+    for _ in 0..(256 * 1024) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        chunk.push((b'!' + ((state >> 56) as u8 % 94)) as char);
+    }
+    for i in 0..chunks {
+        push_owner_message(
+            core,
+            chat_id,
+            &format!("{prefix}-{i}"),
+            &chunk,
+            start_at + i * 10,
+        );
+    }
+}
+
+fn make_work(
+    id: &str,
+    bot_id: &str,
+    chat_id: &str,
+    kind: p::WorkKind,
+    state: WorkState,
+    now: i64,
+) -> BotWork {
+    BotWork {
+        id: id.into(),
+        bot_id: bot_id.into(),
+        kind,
+        context_entry_id: None,
+        worktree: None,
+        title: format!("Work {id}"),
+        instruction: "run".into(),
+        summary: None,
+        steps: Vec::new(),
+        state,
+        chat_id: chat_id.into(),
+        tool_call_id: None,
+        thread_chat_id: None,
+        created_at: now,
+        started_at: (state != WorkState::Proposed).then_some(now),
+        ended_at: None,
+        result: None,
+        decision: None,
+        stop_requested_at: None,
+        notify: false,
+        time_limit_minutes: None,
+        time_added_minutes: None,
+        warned_at: None,
+        coordinator_choice: Default::default(),
+        body_rev: None,
+        result_rev: None,
+        level: None,
+        proposed_level: None,
+        level_quote: None,
+        applied_level: None,
+        last_seen_at: None,
+        steered: Vec::new(),
+    }
+}
+
+fn make_topic_routine(
+    id: &str,
+    bot_id: &str,
+    topic_chat_id: &str,
+    enabled: bool,
+    now: i64,
+) -> BotRoutine {
+    BotRoutine {
+        id: id.into(),
+        bot_id: bot_id.into(),
+        name: format!("Routine {id}"),
+        prompt: "check".into(),
+        target: p::RoutineTarget::Workspace,
+        model: None,
+        thinking: None,
+        fast: None,
+        schedule: p::Schedule::Manual,
+        enabled,
+        write_notes: false,
+        work_directly: false,
+        worktree_path: None,
+        topic_chat_id: Some(topic_chat_id.into()),
+        created_at: now,
+        updated_at: now,
+        run_requested_at: None,
+        run_note: None,
+        thread_chat_id: None,
+        manual_chat_id: None,
+        last_run: None,
+        last_seen_run_at: None,
+        next_run_at: None,
+    }
+}
+
+// ── 9. Active Work / Routine / Approval Auto-Close Protection ───────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_delegate_and_orchestrate_work_block_size_and_idle_auto_close() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false, true).await;
+    let topic_1 = bot.chat_id.clone();
+    rig.core
+        .workspace
+        .update_bot(
+            &bot.id,
+            &cypher_doc::BotUpdate {
+                topics: Some(p::TopicSettings { idle_minutes: 360 }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    for (label, kind) in [
+        ("delegate", p::WorkKind::Delegate),
+        ("orchestrate", p::WorkKind::Orchestrate),
+    ] {
+        let topic = rig
+            .open_topic(p::OpenWorkspaceTopicRequest {
+                bot_id: bot.id.clone(),
+                title: Some(format!("Work {label}")),
+                ..Default::default()
+            })
+            .await
+            .chat_id;
+        rig.focus_topic(&bot.id, &topic_1).await;
+
+        let now = p::now_ms();
+        // Enough owner messages for Idle AND > SOFT_BYTES for Size soft cap.
+        push_incompressible(&rig.core, &topic, &format!("soft-{label}"), 6, now);
+
+        let worker_chat = format!("worker-{label}");
+        let thread_chat = format!("thread-{label}");
+        let import_child_chat = |cid: &str, bot_marker: Option<p::BotChat>| {
+            rig.core
+                .workspace
+                .import_chat_row(&p::Chat {
+                    id: cid.into(),
+                    device_id: rig.core.device_id.clone(),
+                    title: Some(format!("Session {cid}")),
+                    archived: false,
+                    pinned: false,
+                    cwd: Some("/tmp".into()),
+                    branch: None,
+                    checkout_id: None,
+                    config: None,
+                    last_message_preview: None,
+                    last_message_at: None,
+                    created_at: chrono::Utc::now(),
+                    harness_session_id: None,
+                    harness_session_cwd: None,
+                    space_id: Some("sp-repo".into()),
+                    last_seen_at: Some(chrono::Utc::now()),
+                    room_gen: Some(2),
+                    child: None,
+                    bot: bot_marker,
+                    memory: None,
+                    started_by: None,
+                    runtime: None,
+                    encryption: None,
+                })
+                .unwrap();
+        };
+        let set_session_status = |cid: &str, status: SessionStatus| {
+            rig.core.workspace.record_session(&p::Session {
+                chat_id: cid.into(),
+                device_id: rig.core.device_id.clone(),
+                status,
+                started_at: (status == SessionStatus::Working).then_some(chrono::Utc::now()),
+                updated_at: chrono::Utc::now(),
+                subagents: Vec::new(),
+                context_usage: None,
+                throughput: None,
+                recovery: None,
+                progress: None,
+                notice: None,
+                asking: None,
+            });
+        };
+
+        import_child_chat(&worker_chat, None);
+        set_session_status(&worker_chat, SessionStatus::Working);
+        if kind == p::WorkKind::Orchestrate {
+            import_child_chat(
+                &thread_chat,
+                Some(p::BotChat::thread(
+                    &bot.id,
+                    p::BotOrigin::Owner,
+                    BotThread::Work {
+                        work_id: format!("w-{label}"),
+                    },
+                )),
+            );
+            set_session_status(&thread_chat, SessionStatus::Working);
+        }
+
+        let mut work = make_work(
+            &format!("w-{label}"),
+            &bot.id,
+            &topic,
+            kind,
+            WorkState::Running,
+            now,
+        );
+        if kind == p::WorkKind::Orchestrate {
+            work.thread_chat_id = Some(thread_chat.clone());
+        }
+        work.steps = vec![p::WorkStep {
+            id: format!("step-{label}"),
+            title: "Run".into(),
+            project: None,
+            detail: None,
+            state: p::StepState::Running,
+            sessions: vec![worker_chat.clone()],
+            note: None,
+            started_at: Some(now),
+            ended_at: None,
+            session_choice: Default::default(),
+        }];
+        rig.core
+            .workspace
+            .put_record(
+                p::KIND_BOT_WORK,
+                &work.id,
+                &work,
+                cypher_engine::RecordFields::All,
+            )
+            .unwrap();
+
+        // Soft Size cap + Idle window (7 h > 6 h): must stay Open.
+        rig.core
+            .bots
+            .topics_tick_at(now + p::SOFT_QUIET_MS + 60_000)
+            .await;
+        assert_eq!(
+            rig.segment(&topic).unwrap().state,
+            SegmentState::Open,
+            "{label} Running work must block Size soft cap"
+        );
+        rig.core.bots.topics_tick_at(now + 7 * H).await;
+        assert_eq!(
+            rig.segment(&topic).unwrap().state,
+            SegmentState::Open,
+            "{label} Running work must block Idle archive"
+        );
+
+        // Push past HARD_BYTES (4 MiB): hard cap must ALSO stay blocked.
+        push_incompressible(&rig.core, &topic, &format!("hard-{label}"), 14, now + 1_000);
+        rig.core.bots.topics_tick_at(now + 2_000).await;
+        assert_eq!(
+            rig.segment(&topic).unwrap().state,
+            SegmentState::Open,
+            "{label} Running work must block Size hard cap"
+        );
+
+        // Mark work Done+seen (and coordinator thread idle), but keep its worker
+        // session in `plan_chat_ids()` Working -> still blocked!
+        if kind == p::WorkKind::Orchestrate {
+            set_session_status(&thread_chat, SessionStatus::Idle);
+        }
+        work.state = WorkState::Done;
+        work.ended_at = Some(now + 2_100);
+        work.last_seen_at = Some(now + 2_200);
+        work.steps[0].state = p::StepState::Done;
+        rig.core
+            .workspace
+            .put_record(
+                p::KIND_BOT_WORK,
+                &work.id,
+                &work,
+                cypher_engine::RecordFields::All,
+            )
+            .unwrap();
+        rig.core.bots.topics_tick_at(now + 7 * H).await;
+        assert_eq!(
+            rig.segment(&topic).unwrap().state,
+            SegmentState::Open,
+            "{label} working child session must still block auto-close"
+        );
+
+        // Once the worker session settles to Idle, Size rollover proceeds.
+        set_session_status(&worker_chat, SessionStatus::Idle);
+        rig.core.bots.topics_tick_at(now + 2_500).await;
+        assert_eq!(
+            rig.segment(&topic).unwrap().state,
+            SegmentState::Closed,
+            "{label} topic should roll over once Work and worker session finish"
+        );
+        // Archive the continuation so the next loop starts cleanly.
+        let cont = rig.segment(&topic).unwrap().next.unwrap();
+        rig.archive_topic(&bot.id, &cont).await;
+    }
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proposed_work_and_pending_approval_block_size_auto_close() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false, true).await;
+    let topic_1 = bot.chat_id.clone();
+
+    let topic_2 = rig
+        .open_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: Some("Approvals Guard".into()),
+            ..Default::default()
+        })
+        .await
+        .chat_id;
+    rig.focus_topic(&bot.id, &topic_1).await;
+
+    let now = p::now_ms();
+    // Exceed HARD_BYTES (covers both soft and hard Size thresholds).
+    push_incompressible(&rig.core, &topic_2, "ap-big", 20, now);
+
+    // 1. Proposed Work awaiting approval blocks Size (both soft & hard).
+    let mut proposed = make_work(
+        "w-proposed",
+        &bot.id,
+        &topic_2,
+        p::WorkKind::Orchestrate,
+        WorkState::Proposed,
+        now,
+    );
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &proposed.id,
+            &proposed,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.core
+        .bots
+        .topics_tick_at(now + p::SOFT_QUIET_MS + 60_000)
+        .await;
+    assert_eq!(
+        rig.segment(&topic_2).unwrap().state,
+        SegmentState::Open,
+        "Proposed work awaiting approval must block Size auto-close"
+    );
+
+    // Cancel the proposed work and attach a pending BotApproval instead.
+    proposed.state = WorkState::Cancelled;
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &proposed.id,
+            &proposed,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    let mut approval = p::BotApproval {
+        id: "ap-topic-2".into(),
+        bot_id: bot.id.clone(),
+        thread_chat_id: topic_2.clone(),
+        work_id: None,
+        action: "Publish release".into(),
+        reason: "Needs owner confirmation".into(),
+        created_at: now,
+        state: p::ApprovalState::Pending,
+        decision: None,
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_APPROVALS,
+            &approval.id,
+            &approval,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.core
+        .bots
+        .topics_tick_at(now + p::SOFT_QUIET_MS + 120_000)
+        .await;
+    assert_eq!(
+        rig.segment(&topic_2).unwrap().state,
+        SegmentState::Open,
+        "Pending BotApproval on topic must block Size auto-close"
+    );
+
+    // Resolve the approval -> Size rollover now fires cleanly.
+    approval.state = p::ApprovalState::Approved;
+    approval.decision = Some(p::PlanDecision {
+        approve: true,
+        at: now + 5_000,
+    });
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_APPROVALS,
+            &approval.id,
+            &approval,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.core
+        .bots
+        .topics_tick_at(now + p::SOFT_QUIET_MS + 180_000)
+        .await;
+    assert_eq!(
+        rig.segment(&topic_2).unwrap().state,
+        SegmentState::Closed,
+        "Size rollover must resume once pending approval resolves"
+    );
+    assert!(rig.segment(&topic_2).unwrap().next.is_some());
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_and_requested_topic_routine_block_size_and_idle_auto_close() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false, false).await;
+    let topic_1 = bot.chat_id.clone();
+    rig.core
+        .workspace
+        .update_bot(
+            &bot.id,
+            &cypher_doc::BotUpdate {
+                topics: Some(p::TopicSettings { idle_minutes: 360 }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Part A: Idle auto-archive blocked by Running and run_requested_at, then recovers.
+    let topic_idle = rig
+        .open_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: Some("Idle Routine Guard".into()),
+            ..Default::default()
+        })
+        .await
+        .chat_id;
+    rig.focus_topic(&bot.id, &topic_1).await;
+
+    let t0 = p::now_ms();
+    for i in 0..p::IDLE_MIN_OWNER_MESSAGES {
+        push_owner_message(
+            &rig.core,
+            &topic_idle,
+            &format!("idle-u-{i}"),
+            &format!("msg {i}"),
+            t0 + i64::from(i) * 100,
+        );
+    }
+
+    // Disabled routine (so idle `enabled` alone wouldn't protect it) with `RunOutcome::Running`.
+    let r_idle_chat = "r-idle-thread";
+    rig.core
+        .workspace
+        .import_chat_row(&p::Chat {
+            id: r_idle_chat.into(),
+            device_id: rig.core.device_id.clone(),
+            title: Some("Idle routine thread".into()),
+            archived: false,
+            pinned: false,
+            cwd: Some("/tmp".into()),
+            branch: None,
+            checkout_id: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: chrono::Utc::now(),
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: Some(chrono::Utc::now()),
+            room_gen: Some(2),
+            child: None,
+            bot: Some(p::BotChat::thread(
+                &bot.id,
+                p::BotOrigin::Routine,
+                BotThread::Routine {
+                    routine_id: "r-idle-guard".into(),
+                },
+            )),
+            memory: None,
+            started_by: None,
+            runtime: None,
+            encryption: None,
+        })
+        .unwrap();
+    rig.core.workspace.record_session(&p::Session {
+        chat_id: r_idle_chat.into(),
+        device_id: rig.core.device_id.clone(),
+        status: SessionStatus::Working,
+        started_at: Some(chrono::Utc::now()),
+        updated_at: chrono::Utc::now(),
+        subagents: Vec::new(),
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking: None,
+    });
+    let mut r_idle = make_topic_routine("r-idle-guard", &bot.id, &topic_idle, false, t0);
+    r_idle.prompt = "check [hold]".into();
+    r_idle.thread_chat_id = Some(r_idle_chat.into());
+    r_idle.last_run = Some(p::RunRecord {
+        at: t0,
+        ended_at: None,
+        outcome: RunOutcome::Running,
+        summary: None,
+        chat_id: Some(r_idle_chat.into()),
+        manual: true,
+    });
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_ROUTINES,
+            &r_idle.id,
+            &r_idle,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.core.bots.topics_tick_at(t0 + 7 * H).await;
+    assert_eq!(
+        rig.segment(&topic_idle).unwrap().state,
+        SegmentState::Open,
+        "Running topic routine must block Idle archive"
+    );
+
+    // Finish that run and idle its thread, then set an unconsumed
+    // `run_requested_at` -> still blocks Idle.
+    rig.core.workspace.record_session(&p::Session {
+        chat_id: r_idle_chat.into(),
+        device_id: rig.core.device_id.clone(),
+        status: SessionStatus::Idle,
+        started_at: None,
+        updated_at: chrono::Utc::now(),
+        subagents: Vec::new(),
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking: None,
+    });
+    r_idle.last_run = Some(p::RunRecord {
+        at: t0,
+        ended_at: Some(t0 + 2_000),
+        outcome: RunOutcome::Done,
+        summary: Some("ok".into()),
+        chat_id: Some(r_idle_chat.into()),
+        manual: true,
+    });
+    r_idle.run_requested_at = Some(t0 + 3_000);
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_ROUTINES,
+            &r_idle.id,
+            &r_idle,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.core.bots.topics_tick_at(t0 + 7 * H).await;
+    assert_eq!(
+        rig.segment(&topic_idle).unwrap().state,
+        SegmentState::Open,
+        "Unconsumed run_requested_at must block Idle archive"
+    );
+
+    // Consume `run_requested_at` with a finished run -> Idle archive now closes topic_idle!
+    r_idle.last_run = Some(p::RunRecord {
+        at: t0 + 3_500,
+        ended_at: Some(t0 + 4_000),
+        outcome: RunOutcome::Done,
+        summary: Some("done".into()),
+        chat_id: Some(r_idle_chat.into()),
+        manual: true,
+    });
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_ROUTINES,
+            &r_idle.id,
+            &r_idle,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    // Release any manual run if the scheduler happened to pick it up before our overwrite.
+    if let Some(manual_id) = rig.routine(&r_idle.id).manual_chat_id {
+        rig.release_held(&manual_id);
+        wait_for(
+            || support::status(&rig.core, &manual_id) != Some(SessionStatus::Working),
+            "manual routine run settled",
+        )
+        .await;
+    }
+    rig.core.bots.topics_tick_at(t0 + 7 * H).await;
+    assert_eq!(
+        rig.segment(&topic_idle).unwrap().state,
+        SegmentState::Closed,
+        "Idle archive must resume once routine run completes"
+    );
+
+    // Part B: Size (soft & hard) blocked by Running and run_requested_at, then recovers
+    // while carrying an enabled idle routine forward.
+    let topic_size = rig
+        .open_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: Some("Size Routine Guard".into()),
+            ..Default::default()
+        })
+        .await
+        .chat_id;
+    rig.focus_topic(&bot.id, &topic_1).await;
+
+    let t1 = p::now_ms();
+    push_incompressible(&rig.core, &topic_size, "r-size-big", 20, t1);
+
+    let r_size_chat = "r-size-thread";
+    rig.core
+        .workspace
+        .import_chat_row(&p::Chat {
+            id: r_size_chat.into(),
+            device_id: rig.core.device_id.clone(),
+            title: Some("Size routine thread".into()),
+            archived: false,
+            pinned: false,
+            cwd: Some("/tmp".into()),
+            branch: None,
+            checkout_id: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: chrono::Utc::now(),
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: Some(chrono::Utc::now()),
+            room_gen: Some(2),
+            child: None,
+            bot: Some(p::BotChat::thread(
+                &bot.id,
+                p::BotOrigin::Routine,
+                BotThread::Routine {
+                    routine_id: "r-size-guard".into(),
+                },
+            )),
+            memory: None,
+            started_by: None,
+            runtime: None,
+            encryption: None,
+        })
+        .unwrap();
+
+    let mut r_size = make_topic_routine("r-size-guard", &bot.id, &topic_size, true, t1);
+    r_size.prompt = "check [hold]".into();
+    r_size.thread_chat_id = Some(r_size_chat.into());
+    r_size.run_requested_at = Some(t1 + 1_000);
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_ROUTINES,
+            &r_size.id,
+            &r_size,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.core
+        .bots
+        .topics_tick_at(t1 + p::SOFT_QUIET_MS + 60_000)
+        .await;
+    assert_eq!(
+        rig.segment(&topic_size).unwrap().state,
+        SegmentState::Open,
+        "Pending run_requested_at must block Size auto-close"
+    );
+
+    // Start the run (`RunOutcome::Running`): still blocks Size!
+    rig.core.workspace.record_session(&p::Session {
+        chat_id: r_size_chat.into(),
+        device_id: rig.core.device_id.clone(),
+        status: SessionStatus::Working,
+        started_at: Some(chrono::Utc::now()),
+        updated_at: chrono::Utc::now(),
+        subagents: Vec::new(),
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking: None,
+    });
+    r_size.last_run = Some(p::RunRecord {
+        at: t1 + 1_500,
+        ended_at: None,
+        outcome: RunOutcome::Running,
+        summary: None,
+        chat_id: Some(r_size_chat.into()),
+        manual: true,
+    });
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_ROUTINES,
+            &r_size.id,
+            &r_size,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.core
+        .bots
+        .topics_tick_at(t1 + p::SOFT_QUIET_MS + 120_000)
+        .await;
+    assert_eq!(
+        rig.segment(&topic_size).unwrap().state,
+        SegmentState::Open,
+        "Running topic routine must block Size auto-close"
+    );
+
+    // Finish the run (still enabled, now idle): Size rollover proceeds and
+    // keeps the enabled routine attached to the continuation segment.
+    rig.core.workspace.record_session(&p::Session {
+        chat_id: r_size_chat.into(),
+        device_id: rig.core.device_id.clone(),
+        status: SessionStatus::Idle,
+        started_at: None,
+        updated_at: chrono::Utc::now(),
+        subagents: Vec::new(),
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking: None,
+    });
+    r_size.last_run = Some(p::RunRecord {
+        at: t1 + 1_500,
+        ended_at: Some(t1 + 2_000),
+        outcome: RunOutcome::Done,
+        summary: Some("ok".into()),
+        chat_id: Some(r_size_chat.into()),
+        manual: true,
+    });
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_ROUTINES,
+            &r_size.id,
+            &r_size,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    if let Some(manual_id) = rig.routine(&r_size.id).manual_chat_id {
+        rig.release_held(&manual_id);
+        wait_for(
+            || support::status(&rig.core, &manual_id) != Some(SessionStatus::Working),
+            "manual size routine run settled",
+        )
+        .await;
+    }
+    rig.core
+        .bots
+        .topics_tick_at(t1 + p::SOFT_QUIET_MS + 180_000)
+        .await;
+    let old_seg = rig.segment(&topic_size).unwrap();
+    assert_eq!(
+        old_seg.state,
+        SegmentState::Closed,
+        "Size rollover must resume once topic routine finishes"
+    );
+    let cont = old_seg.next.expect("continuation topic");
+    assert_eq!(
+        rig.routine(&r_size.id).topic_chat_id.as_deref(),
+        Some(cont.as_str()),
+        "Enabled idle routine carries forward to Size continuation"
+    );
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_topic_command_still_rolls_and_migrates_running_work() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false, true).await;
+    let topic_1 = bot.chat_id.clone();
+
+    // Give Topic 1 a real owner turn so `/topic` has content to close.
+    rig.send(&topic_1, "working on migration");
+    wait_for(
+        || support::status(&rig.core, &topic_1) == Some(SessionStatus::Idle),
+        "initial turn settled",
+    )
+    .await;
+
+    // Attach a genuinely running Work (with a Working coordinator thread row so
+    // background `work_host` does not settle it early) + plan body to Topic 1.
+    let now = p::now_ms();
+    let work_thread = "thread-w-owner-roll";
+    rig.core
+        .workspace
+        .import_chat_row(&p::Chat {
+            id: work_thread.into(),
+            device_id: rig.core.device_id.clone(),
+            title: Some("Owner roll work thread".into()),
+            archived: false,
+            pinned: false,
+            cwd: Some("/tmp".into()),
+            branch: None,
+            checkout_id: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: chrono::Utc::now(),
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: Some(chrono::Utc::now()),
+            room_gen: Some(2),
+            child: None,
+            bot: Some(p::BotChat::thread(
+                &bot.id,
+                p::BotOrigin::Owner,
+                BotThread::Work {
+                    work_id: "w-owner-roll".into(),
+                },
+            )),
+            memory: None,
+            started_by: None,
+            runtime: None,
+            encryption: None,
+        })
+        .unwrap();
+    rig.core.workspace.record_session(&p::Session {
+        chat_id: work_thread.into(),
+        device_id: rig.core.device_id.clone(),
+        status: SessionStatus::Working,
+        started_at: Some(chrono::Utc::now()),
+        updated_at: chrono::Utc::now(),
+        subagents: Vec::new(),
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking: None,
+    });
+    let mut running_work = make_work(
+        "w-owner-roll",
+        &bot.id,
+        &topic_1,
+        p::WorkKind::Orchestrate,
+        WorkState::Running,
+        now,
+    );
+    running_work.thread_chat_id = Some(work_thread.into());
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &running_work.id,
+            &running_work,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    let plan_body = p::PlanBody::new("Detailed running plan body".into(), Default::default(), now);
+    rig.core
+        .doc_host
+        .open(&topic_1)
+        .unwrap()
+        .doc()
+        .put_plan_body(&running_work.id, &plan_body)
+        .unwrap();
+
+    // Explicit `/topic` (`SegmentReason::Owner`) is NOT blocked by running Work.
+    rig.core.bots.hold_topics_host(false);
+    rig.send(&topic_1, "/topic");
+    wait_for(
+        || rig.bot(&bot.id).chat_id != topic_1,
+        "explicit /topic rolls over even with running Work",
+    )
+    .await;
+    let new_topic = rig.bot(&bot.id).chat_id;
+    assert_eq!(rig.segment(&topic_1).unwrap().state, SegmentState::Closed);
+    let new_seg = rig.segment(&new_topic).unwrap();
+    assert_eq!(new_seg.state, SegmentState::Open);
+    assert_eq!(new_seg.reason, p::SegmentReason::Owner);
+
+    // Running Work and its plan body migrated to the new topic.
+    let moved: BotWork = rig
+        .core
+        .workspace
+        .record(p::KIND_BOT_WORK, &running_work.id)
+        .unwrap();
+    assert_eq!(moved.state, WorkState::Running);
+    assert_eq!(moved.chat_id, new_topic);
+    let body = rig
+        .core
+        .doc_host
+        .open(&new_topic)
+        .unwrap()
+        .doc()
+        .plan_body(&running_work.id);
+    assert_eq!(
+        body.and_then(|b| b.plan).map(|p| p.instruction).as_deref(),
+        Some("Detailed running plan body")
     );
 
     rig.core.shutdown().await;

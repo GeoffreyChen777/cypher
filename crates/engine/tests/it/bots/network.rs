@@ -1883,3 +1883,245 @@ async fn a_peer_thread_falls_back_to_its_own_readonly_config_when_main_has_none(
     assert!(!cfg.model_options.contains_key(SWITCH_RUNTIME_OPTION));
     assert_eq!(cfg.sandbox, SandboxLevel::ReadOnly);
 }
+
+/// Regression for the `link_pending` ack race: when Bob is between `inbox()`
+/// (reading rev 1) and `ack()` while Alice republishes a new photo (rev 2) or
+/// revokes the connection (rev 3), Bob's stale ack must not clear the newer
+/// revision. Also verifies fallback to legacy unversioned `ack.links` when an
+/// older Edge omits `rev`.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_link_ack_does_not_swallow_concurrent_profile_or_revoke() {
+    use cypher_engine::bots::{BotEdge, NetError};
+    use cypher_proto::{AckRequest, BotFrame, InboxPage, LinkAck, LinkOp};
+
+    let (hub, alice, bob) = pair().await;
+    let photo1 = "https://avatars.githubusercontent.com/u/1?v=4";
+    alice.owner.lock().unwrap().avatar_url = Some(photo1.into());
+    // Hold nudges briefly while driving the exact inbox/publish/ack interleaving.
+    hub.lose_nudges(true);
+    let invite = call(
+        &alice.core,
+        cypher_rpc::methods::CREATE_BOT_INVITE,
+        serde_json::json!({ "targetDeviceId": alice.core.device_id, "botId": alice.bot.id }),
+    )
+    .await;
+    let code = invite["code"].as_str().expect("code").to_string();
+    let conn: BotConnection = serde_json::from_value(
+        call(
+            &bob.core,
+            cypher_rpc::methods::REDEEM_BOT_INVITE,
+            serde_json::json!({ "targetDeviceId": bob.core.device_id, "botId": bob.bot.id, "code": code }),
+        )
+        .await,
+    )
+    .unwrap();
+    alice.core.bots.sync_network().await;
+    let bob_room = hub.room_named("Release bot").expect("bob room");
+    let bob_edge = hub.client("bob");
+
+    // 1. Bob pulls rev 1 (photo1) before Alice republishes photo2 (rev 2).
+    let page1 = bob_edge.inbox(&bob_room).await.expect("inbox rev 1");
+    let rev1 = page1
+        .entries
+        .iter()
+        .find_map(|f| match f {
+            BotFrame::Link {
+                connection_id,
+                op: LinkOp::Added,
+                rev,
+                ..
+            } if connection_id == &conn.id => *rev,
+            _ => None,
+        })
+        .expect("initial link frame carries rev");
+    assert_eq!(rev1, 1);
+
+    let photo2 = "https://lh3.googleusercontent.com/a/new-photo";
+    alice.owner.lock().unwrap().avatar_url = Some(photo2.into());
+    call(
+        &alice.core,
+        cypher_rpc::methods::CREATE_BOT_INVITE,
+        serde_json::json!({ "targetDeviceId": alice.core.device_id, "botId": alice.bot.id }),
+    )
+    .await;
+
+    // 2. Bob sends the stale rev 1 ack: rev 2 (photo2) must remain pending.
+    bob_edge
+        .ack(
+            &bob_room,
+            &AckRequest {
+                link_revs: vec![LinkAck {
+                    connection_id: conn.id.clone(),
+                    rev: rev1,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stale rev 1 ack");
+    let page2 = bob_edge
+        .inbox(&bob_room)
+        .await
+        .expect("inbox still has rev 2");
+    let rev2 = page2
+        .entries
+        .iter()
+        .find_map(|f| match f {
+            BotFrame::Link {
+                connection_id,
+                op: LinkOp::Added,
+                peer,
+                rev,
+                ..
+            } if connection_id == &conn.id => {
+                assert_eq!(
+                    peer.as_ref().and_then(|p| p.owner_avatar_url.as_deref()),
+                    Some(photo2)
+                );
+                *rev
+            }
+            _ => None,
+        })
+        .expect("rev 2 survives stale rev 1 ack");
+    assert_eq!(rev2, 2);
+
+    // Bob's real host pull consumes rev 2 and updates the connection row.
+    bob.core.bots.sync_network().await;
+    let updated = connections(&bob)
+        .into_iter()
+        .find(|c| c.id == conn.id)
+        .expect("bob connection");
+    assert_eq!(updated.peer.owner_avatar_url.as_deref(), Some(photo2));
+
+    // 3. Alice revokes (rev 3) while Bob sends a stale rev 2 ack: revocation must survive.
+    let alice_room = hub.room_named("Billing bot").expect("alice room");
+    hub.client("alice")
+        .revoke_connection(&alice_room, &conn.id)
+        .await
+        .expect("alice revokes");
+    bob_edge
+        .ack(
+            &bob_room,
+            &AckRequest {
+                link_revs: vec![LinkAck {
+                    connection_id: conn.id.clone(),
+                    rev: rev2,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stale rev 2 ack");
+    bob.core.bots.sync_network().await;
+    let revoked = connections(&bob)
+        .into_iter()
+        .find(|c| c.id == conn.id)
+        .expect("bob connection after revoke");
+    assert!(
+        revoked.revoked_at.is_some(),
+        "concurrent revocation must survive stale link rev ack"
+    );
+
+    // 4. Backward compatibility: when a legacy Edge omits `rev`, the engine
+    //    falls back to unversioned `ack.links`.
+    struct LegacyEdge {
+        inner: Arc<bot_edge::FakeEdge>,
+        last_ack: Arc<Mutex<Option<AckRequest>>>,
+    }
+    #[async_trait::async_trait]
+    impl BotEdge for LegacyEdge {
+        async fn publish(
+            &self,
+            room: &str,
+            request: &cypher_proto::PublishRequest,
+        ) -> Result<(), NetError> {
+            self.inner.publish(room, request).await
+        }
+        async fn inbox(&self, room: &str) -> Result<InboxPage, NetError> {
+            let mut page = self.inner.inbox(room).await?;
+            for entry in &mut page.entries {
+                if let BotFrame::Link { ref mut rev, .. } = *entry {
+                    *rev = None;
+                }
+            }
+            Ok(page)
+        }
+        async fn create_invite(
+            &self,
+            room: &str,
+            request: &cypher_proto::InviteRequest,
+        ) -> Result<cypher_proto::InviteCreated, NetError> {
+            self.inner.create_invite(room, request).await
+        }
+        async fn revoke_invite(&self, room: &str, invite_id: &str) -> Result<(), NetError> {
+            self.inner.revoke_invite(room, invite_id).await
+        }
+        async fn connect(
+            &self,
+            room: &str,
+            request: &cypher_proto::ConnectRequest,
+        ) -> Result<cypher_proto::Connected, NetError> {
+            self.inner.connect(room, request).await
+        }
+        async fn revoke_connection(&self, room: &str, connection_id: &str) -> Result<(), NetError> {
+            self.inner.revoke_connection(room, connection_id).await
+        }
+        async fn ask(
+            &self,
+            room: &str,
+            request: &cypher_proto::AskRequest,
+        ) -> Result<cypher_proto::AskSent, NetError> {
+            self.inner.ask(room, request).await
+        }
+        async fn answer(
+            &self,
+            room: &str,
+            request: &cypher_proto::AnswerRequest,
+        ) -> Result<(), NetError> {
+            self.inner.answer(room, request).await
+        }
+        async fn state(
+            &self,
+            room: &str,
+            request: &cypher_proto::StateRequest,
+        ) -> Result<(), NetError> {
+            self.inner.state(room, request).await
+        }
+        async fn ack(&self, room: &str, request: &AckRequest) -> Result<(), NetError> {
+            *self.last_ack.lock().unwrap() = Some(request.clone());
+            self.inner.ack(room, request).await
+        }
+    }
+
+    let (hub2, alice2, bob2) = pair().await;
+    hub2.lose_nudges(true);
+    let last_ack = Arc::new(Mutex::new(None));
+    bob2.core.bots.attach_network(Arc::new(LegacyEdge {
+        inner: hub2.client("bob"),
+        last_ack: last_ack.clone(),
+    }));
+    let inv2 = call(
+        &alice2.core,
+        cypher_rpc::methods::CREATE_BOT_INVITE,
+        serde_json::json!({ "targetDeviceId": alice2.core.device_id, "botId": alice2.bot.id }),
+    )
+    .await;
+    let code2 = inv2["code"].as_str().expect("code2").to_string();
+    let conn2: BotConnection = serde_json::from_value(
+        call(
+            &bob2.core,
+            cypher_rpc::methods::REDEEM_BOT_INVITE,
+            serde_json::json!({ "targetDeviceId": bob2.core.device_id, "botId": bob2.bot.id, "code": code2 }),
+        )
+        .await,
+    )
+    .unwrap();
+    bob2.core.bots.sync_network().await;
+    let recorded = last_ack
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("legacy edge received ack");
+    assert_eq!(recorded.links, vec![conn2.id]);
+    assert!(recorded.link_revs.is_empty());
+}

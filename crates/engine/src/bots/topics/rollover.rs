@@ -137,6 +137,16 @@ pub(super) fn row_asks(row: &p::Session) -> bool {
     row.asking.is_some() || row.status == SessionStatus::AwaitingInput
 }
 
+/// Whether a session row is actively executing (its own turn is working, or a
+/// background subagent launched from it is still running).
+fn row_working(row: &p::Session) -> bool {
+    row.status == SessionStatus::Working
+        || row
+            .subagents
+            .iter()
+            .any(|run| run.status == p::SubagentRunStatus::Running)
+}
+
 /// Whether `chat_id` waits on the owner: its row asks ([`row_asks`]) or its
 /// doc holds an unanswered question. Reads local state without opening the
 /// handle, touching `last_access`, or dialing a room (CH1).
@@ -391,9 +401,7 @@ impl Bots {
             ) else {
                 continue;
             };
-            if reason == SegmentReason::Idle
-                && self.topic_has_protected_children(&live_bot.id, &chat_id)
-            {
+            if self.auto_close_blocked_by_children(&live_bot.id, &chat_id, reason) {
                 continue;
             }
             let remaining: Vec<&BotSegment> = p::all_open_topics(&live_rows, &live_bot.id)
@@ -403,8 +411,10 @@ impl Bots {
             if reason == SegmentReason::Idle && !remaining.is_empty() {
                 // Other open topics remain: auto-archive this idle topic cleanly
                 // without creating a new empty replacement topic.
-                self.close_open_topic_without_replacement(&live_bot, &current, &remaining, now)
-                    .await?;
+                self.close_open_topic_without_replacement(
+                    &live_bot, &current, &remaining, now, true,
+                )
+                .await?;
             } else {
                 // Oversized topics (`Size`), explicit `/topic` requests (`Owner`),
                 // and idle auto-archive of the sole remaining open topic roll over
@@ -419,22 +429,140 @@ impl Bots {
         Ok(())
     }
 
-    /// Whether `chat_id` still owns active/unread `Work`, enabled/live
-    /// topic-scoped `Routine`s, or pending `Needs you` items that must exempt
-    /// it from idle auto-archiving.
-    pub(super) fn topic_has_protected_children(&self, bot_id: &str, chat_id: &str) -> bool {
+    /// Whether `reason` is blocked from closing `chat_id` by live or
+    /// idle-protected children:
+    /// - `SegmentReason::Idle` checks [`Self::topic_has_protected_children`];
+    /// - `SegmentReason::Size` checks [`Self::topic_has_active_children`];
+    /// - `SegmentReason::Owner` (explicit `/topic`) and other non-automatic
+    ///   reasons are never blocked here.
+    pub(super) fn auto_close_blocked_by_children(
+        &self,
+        bot_id: &str,
+        chat_id: &str,
+        reason: SegmentReason,
+    ) -> bool {
+        match reason {
+            SegmentReason::Idle => self.topic_has_protected_children(bot_id, chat_id),
+            SegmentReason::Size => self.topic_has_active_children(bot_id, chat_id),
+            _ => false,
+        }
+    }
+
+    /// Whether `chat_id` currently owns any live or waiting child activity
+    /// that must never be interrupted by automatic topic closure (`Size` or
+    /// `Idle`):
+    /// - live `Work` (`Proposed` or `Running`, both `Delegate` and
+    ///   `Orchestrate`), or any associated work session still `Working` /
+    ///   asking;
+    /// - running or pending-start (`run_requested_at`, unless skipped)
+    ///   topic-scoped `Routine`, or any of its sessions still `Working` /
+    ///   asking;
+    /// - any active session / background subagent on `chat_id` itself;
+    /// - any pending `Needs you` item attributed to `chat_id` (direct topic
+    ///   question, `BotApproval`, worker/routine session question, or proposed
+    ///   plan).
+    pub(super) fn topic_has_active_children(&self, bot_id: &str, chat_id: &str) -> bool {
         let records = self.inner.workspace.read_bot_records();
         let sessions = self.inner.workspace.read_sessions().unwrap_or_default();
+        self.topic_has_active_children_in(&records, &sessions, bot_id, chat_id)
+    }
+
+    fn topic_has_active_children_in(
+        &self,
+        records: &p::BotRecords,
+        sessions: &[p::Session],
+        bot_id: &str,
+        chat_id: &str,
+    ) -> bool {
         let asking = |cid: &str| {
             sessions.iter().any(|s| s.chat_id == cid && row_asks(s))
                 || has_open_question(&self.inner.doc_host, cid)
         };
-        if !p::topic_spine_children(chat_id, &records.work, &records.routines, asking).is_empty() {
+        let working = |cid: &str| {
+            self.inner
+                .doc_host
+                .sessions()
+                .and_then(|s| s.session_status(cid))
+                .is_some_and(|s| row_working(&s))
+                || sessions.iter().any(|s| s.chat_id == cid && row_working(s))
+        };
+
+        if working(chat_id) {
             return true;
         }
-        p::aggregated_needs_you(&records, bot_id, None, asking)
+
+        // 1. Live Work (Proposed / Running, Delegate or Orchestrate) or any
+        //    associated work session still working or asking.
+        for work in records
+            .work
+            .iter()
+            .filter(|w| w.bot_id == bot_id && w.chat_id == chat_id)
+        {
+            if work.is_live() {
+                return true;
+            }
+            if work
+                .plan_chat_ids()
+                .into_iter()
+                .chain(work.thread_chat_id.as_deref())
+                .any(|cid| working(cid) || asking(cid))
+            {
+                return true;
+            }
+        }
+
+        // 2. Active topic-scoped Routine: currently Running, has an unconsumed
+        //    non-skipped manual `run_requested_at`, or any of its sessions is
+        //    still working or asking.
+        let bot = self.inner.workspace.bot(bot_id).ok().flatten();
+        let spaces = self.inner.workspace.read_spaces().unwrap_or_default();
+        for routine in records.routines.iter().filter(|r| {
+            r.bot_id == bot_id && r.topic_chat_id.as_deref().map(str::trim) == Some(chat_id)
+        }) {
+            if routine
+                .last_run
+                .as_ref()
+                .is_some_and(|run| run.outcome == p::RunOutcome::Running)
+            {
+                return true;
+            }
+            if bot
+                .as_ref()
+                .is_some_and(|bot| crate::bots::memory::routine_run_pending(bot, routine, &spaces))
+            {
+                return true;
+            }
+            if routine
+                .session_ids()
+                .into_iter()
+                .any(|cid| working(cid) || asking(cid))
+            {
+                return true;
+            }
+        }
+
+        // 3. Pending `Needs you` items belonging to this topic (direct topic
+        //    question, `BotApproval`, asking worker/routine session, proposed
+        //    plan).
+        p::aggregated_needs_you(records, bot_id, None, asking)
             .into_iter()
             .any(|item| item.topic.topic_chat_id.as_deref() == Some(chat_id))
+    }
+
+    /// Whether `chat_id` still owns active children or idle-protected children
+    /// (unread finished `Work`, enabled idle topic-scoped `Routine`s) that must
+    /// exempt it from idle auto-archiving.
+    pub(super) fn topic_has_protected_children(&self, bot_id: &str, chat_id: &str) -> bool {
+        let records = self.inner.workspace.read_bot_records();
+        let sessions = self.inner.workspace.read_sessions().unwrap_or_default();
+        if self.topic_has_active_children_in(&records, &sessions, bot_id, chat_id) {
+            return true;
+        }
+        let asking = |cid: &str| {
+            sessions.iter().any(|s| s.chat_id == cid && row_asks(s))
+                || has_open_question(&self.inner.doc_host, cid)
+        };
+        !p::topic_spine_children(chat_id, &records.work, &records.routines, asking).is_empty()
     }
 
     /// `/topic`'s text with the command it came in.
@@ -481,7 +609,11 @@ impl Bots {
                 return Err(err);
             }
         };
-        if facts.running || facts.asking || facts.pending {
+        if facts.running
+            || facts.asking
+            || facts.pending
+            || self.auto_close_blocked_by_children(&bot.id, &from, reason)
+        {
             self.inner.doc_host.release_commands(&from);
             return Ok(());
         }
@@ -1466,6 +1598,399 @@ mod tests {
         );
         drop(warm);
         server_task.abort();
+        doc_host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn active_and_protected_children_guard_rules_and_toctou_recheck() {
+        use std::sync::Arc;
+
+        use cypher_proto::{
+            ApprovalState, BotApproval, BotRoutine, BotScope, BotSegment, BotWork, HarnessId,
+            ProjectGrant, RoutineTarget, RunOutcome, RunRecord, Schedule, Session, SubagentRun,
+            SubagentRunMode, SubagentRunStatus, WorkKind, WorkState, WorkStep,
+        };
+        use cypher_sync::DocsStore;
+
+        use crate::git::repos::Repos;
+        use crate::host::doc_host::{DocHost, DocHostConfig};
+        use crate::host::workspace_host::{Fields, WorkspaceHost, WorkspaceHostConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc_host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "dev".into(),
+                default_harness: HarnessId::Pi,
+                edge: None,
+            },
+        );
+        let workspace = WorkspaceHost::open(
+            store,
+            WorkspaceHostConfig {
+                device_id: "dev".into(),
+                device_name: "Test".into(),
+                platform: "macos".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                allow_device_rejoin: false,
+            },
+        )
+        .unwrap();
+        let bots = Bots::new(
+            workspace.clone(),
+            doc_host.clone(),
+            Repos::new(dir.path(), "dev"),
+            dir.path().join("bots"),
+        );
+
+        let now = chrono::Utc::now();
+        let now_ms = now.timestamp_millis();
+        workspace
+            .create_space("sp-1", "dev", "/tmp/sp-1", Some("Repo".into()), true)
+            .unwrap();
+        let bot = Bot {
+            id: "bot-1".into(),
+            name: "Atlas".into(),
+            icon: None,
+            color: None,
+            host_device_id: "dev".into(),
+            chat_id: "t1".into(),
+            instructions: None,
+            scope: BotScope {
+                projects: ProjectGrant::Selected {
+                    space_ids: vec!["sp-1".into()],
+                },
+                ..Default::default()
+            },
+            capabilities: p::BotCapabilities {
+                coordinate: true,
+                ..Default::default()
+            },
+            paused: false,
+            created_at: now,
+            plans: Default::default(),
+            session_choice: Default::default(),
+            topics: Default::default(),
+            bot_room_id: None,
+            migrated_at: None,
+        };
+        let make_chat = |cid: &str, title: &str| Chat {
+            id: cid.into(),
+            device_id: "dev".into(),
+            title: Some(title.into()),
+            archived: false,
+            pinned: false,
+            cwd: Some("/tmp".into()),
+            branch: None,
+            checkout_id: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: now,
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: Some(now),
+            room_gen: Some(2),
+            child: None,
+            bot: Some(BotChat::owner(&bot.id)),
+            memory: None,
+            started_by: None,
+            runtime: None,
+            encryption: None,
+        };
+        let chat_t1 = make_chat("t1", "Topic 1");
+        workspace.create_bot(&bot, &chat_t1).unwrap();
+        workspace
+            .import_chat_row(&make_chat("t2", "Topic 2"))
+            .unwrap();
+        for (idx, cid) in ["t1", "t2"].into_iter().enumerate() {
+            let seg = BotSegment {
+                id: cid.into(),
+                bot_id: bot.id.clone(),
+                chat_id: cid.into(),
+                seq: (idx + 1) as u32,
+                state: SegmentState::Open,
+                reason: SegmentReason::Owner,
+                opened_at: now_ms,
+                ..Bots::first_row(&bot)
+            };
+            workspace
+                .put_record(p::KIND_BOT_SEGMENTS, &seg.id, &seg, Fields::All)
+                .unwrap();
+        }
+
+        let make_session = |chat_id: &str, status: SessionStatus| Session {
+            chat_id: chat_id.into(),
+            device_id: "dev".into(),
+            status,
+            started_at: (status == SessionStatus::Working).then_some(now),
+            updated_at: now,
+            subagents: Vec::new(),
+            context_usage: None,
+            throughput: None,
+            recovery: None,
+            progress: None,
+            notice: None,
+            asking: None,
+        };
+
+        // Baseline: clean topic has neither active nor protected children.
+        assert!(!bots.topic_has_active_children(&bot.id, "t1"));
+        assert!(!bots.topic_has_protected_children(&bot.id, "t1"));
+
+        // 1. Live background subagent on the topic's own session blocks Size & Idle.
+        let mut t1_session = make_session("t1", SessionStatus::Idle);
+        t1_session.subagents = vec![SubagentRun {
+            run_id: "sub-1".into(),
+            tool_call_id: None,
+            agent: "research".into(),
+            model: None,
+            task: "scan".into(),
+            mode: SubagentRunMode::Async,
+            status: SubagentRunStatus::Running,
+            progress: None,
+            started_at: now_ms,
+            updated_at: now_ms,
+            ended_at: None,
+            child_chat_id: None,
+        }];
+        workspace.record_session(&t1_session);
+        assert!(bots.topic_has_active_children(&bot.id, "t1"));
+        assert!(bots.topic_has_protected_children(&bot.id, "t1"));
+        t1_session.subagents[0].status = SubagentRunStatus::Done;
+        workspace.record_session(&t1_session);
+        assert!(!bots.topic_has_active_children(&bot.id, "t1"));
+
+        // 2. Unconsumed `run_requested_at` blocks when runnable, but NOT when paused
+        //    or when a project routine lacks permission / space.
+        let mut routine = BotRoutine {
+            id: "r-1".into(),
+            bot_id: bot.id.clone(),
+            name: "Project Check".into(),
+            prompt: "check".into(),
+            target: RoutineTarget::Project {
+                space_id: "sp-1".into(),
+                worktree: false,
+                model: None,
+            },
+            model: None,
+            thinking: None,
+            fast: None,
+            schedule: Schedule::Manual,
+            enabled: false,
+            write_notes: false,
+            work_directly: false,
+            worktree_path: None,
+            topic_chat_id: Some("t1".into()),
+            created_at: now_ms,
+            updated_at: now_ms,
+            run_requested_at: Some(now_ms),
+            run_note: None,
+            thread_chat_id: None,
+            manual_chat_id: None,
+            last_run: None,
+            last_seen_run_at: None,
+            next_run_at: None,
+        };
+        workspace
+            .put_record(p::KIND_BOT_ROUTINES, &routine.id, &routine, Fields::All)
+            .unwrap();
+        assert!(
+            bots.topic_has_active_children(&bot.id, "t1"),
+            "runnable pending run_requested_at must protect topic"
+        );
+
+        // Paused bot skips run_requested_at -> must NOT block forever.
+        workspace
+            .update_bot(
+                &bot.id,
+                &cypher_doc::BotUpdate {
+                    paused: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            !bots.topic_has_active_children(&bot.id, "t1"),
+            "paused workspace skips run_requested_at and must not deadlock auto-close"
+        );
+
+        // Unpause, then remove Coordinate capability -> project routine skipped.
+        workspace
+            .update_bot(
+                &bot.id,
+                &cypher_doc::BotUpdate {
+                    paused: Some(false),
+                    capabilities: Some(p::BotCapabilities {
+                        coordinate: false,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            !bots.topic_has_active_children(&bot.id, "t1"),
+            "missing Coordinate skips project routine request"
+        );
+
+        // Restore Coordinate, target a missing space -> must not block forever.
+        workspace
+            .update_bot(
+                &bot.id,
+                &cypher_doc::BotUpdate {
+                    capabilities: Some(p::BotCapabilities {
+                        coordinate: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        routine.target = RoutineTarget::Project {
+            space_id: "sp-missing".into(),
+            worktree: false,
+            model: None,
+        };
+        workspace
+            .put_record(p::KIND_BOT_ROUTINES, &routine.id, &routine, Fields::All)
+            .unwrap();
+        assert!(
+            !bots.topic_has_active_children(&bot.id, "t1"),
+            "missing space cannot run request"
+        );
+
+        // Switch to workspace routine, mark consumed (last_run.at >= run_requested_at)
+        // and enabled+idle: active=false (Size allowed), protected=true (Idle blocked).
+        routine.target = RoutineTarget::Workspace;
+        routine.enabled = true;
+        routine.last_run = Some(RunRecord {
+            at: now_ms,
+            ended_at: Some(now_ms + 10),
+            outcome: RunOutcome::Done,
+            summary: Some("ok".into()),
+            chat_id: None,
+            manual: true,
+        });
+        workspace
+            .put_record(p::KIND_BOT_ROUTINES, &routine.id, &routine, Fields::All)
+            .unwrap();
+        assert!(
+            !bots.topic_has_active_children(&bot.id, "t1"),
+            "idle enabled routine does not block Size rollover"
+        );
+        assert!(
+            bots.topic_has_protected_children(&bot.id, "t1"),
+            "idle enabled routine still blocks Idle archive"
+        );
+
+        // 3. Done Work with a child session still Working blocks both Size & Idle.
+        routine.enabled = false;
+        workspace
+            .put_record(p::KIND_BOT_ROUTINES, &routine.id, &routine, Fields::All)
+            .unwrap();
+        let work = BotWork {
+            id: "w-1".into(),
+            bot_id: bot.id.clone(),
+            kind: WorkKind::Delegate,
+            context_entry_id: None,
+            worktree: None,
+            title: "Sub-task".into(),
+            instruction: "do".into(),
+            summary: None,
+            steps: vec![WorkStep {
+                id: "s-1".into(),
+                title: "Run".into(),
+                project: None,
+                detail: None,
+                state: p::StepState::Done,
+                sessions: vec!["worker-1".into()],
+                note: None,
+                started_at: Some(now_ms),
+                ended_at: Some(now_ms + 5),
+                session_choice: Default::default(),
+            }],
+            state: WorkState::Done,
+            chat_id: "t1".into(),
+            tool_call_id: None,
+            thread_chat_id: None,
+            created_at: now_ms,
+            started_at: Some(now_ms),
+            ended_at: Some(now_ms + 5),
+            result: Some("done".into()),
+            decision: None,
+            stop_requested_at: None,
+            notify: false,
+            time_limit_minutes: None,
+            time_added_minutes: None,
+            warned_at: None,
+            coordinator_choice: Default::default(),
+            body_rev: None,
+            result_rev: None,
+            level: None,
+            proposed_level: None,
+            level_quote: None,
+            applied_level: None,
+            last_seen_at: Some(now_ms + 10),
+            steered: Vec::new(),
+        };
+        workspace
+            .put_record(p::KIND_BOT_WORK, &work.id, &work, Fields::All)
+            .unwrap();
+        assert!(!bots.topic_has_active_children(&bot.id, "t1"));
+        workspace.record_session(&make_session("worker-1", SessionStatus::Working));
+        assert!(
+            bots.topic_has_active_children(&bot.id, "t1"),
+            "working child session under Done work still protects topic"
+        );
+
+        // 4. Direct TOCTOU recheck inside `roll()` and `close_open_topic_without_replacement(..., true)`:
+        //    calling them directly while active children exist must abort cleanly and keep t1 Open.
+        let seg_t1 = segment(&workspace, "t1").unwrap();
+        let seg_t2 = segment(&workspace, "t2").unwrap();
+        bots.roll(&bot, &seg_t1, 3, SegmentReason::Size, None, None, now_ms)
+            .await
+            .unwrap();
+        assert_eq!(
+            segment(&workspace, "t1").unwrap().state,
+            SegmentState::Open,
+            "roll() post-hold recheck must abort Size rollover when active children exist"
+        );
+        bots.close_open_topic_without_replacement(&bot, &seg_t1, &[&seg_t2], now_ms, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            segment(&workspace, "t1").unwrap().state,
+            SegmentState::Open,
+            "auto-idle close post-hold recheck must abort when protected children exist"
+        );
+
+        // Clear working worker session, add pending BotApproval on t1 -> still blocks Size!
+        workspace.record_session(&make_session("worker-1", SessionStatus::Idle));
+        assert!(!bots.topic_has_active_children(&bot.id, "t1"));
+        let approval = BotApproval {
+            id: "ap-1".into(),
+            bot_id: bot.id.clone(),
+            thread_chat_id: "t1".into(),
+            work_id: None,
+            action: "Deploy".into(),
+            reason: "Check".into(),
+            created_at: now_ms,
+            state: ApprovalState::Pending,
+            decision: None,
+        };
+        workspace
+            .put_record(p::KIND_BOT_APPROVALS, &approval.id, &approval, Fields::All)
+            .unwrap();
+        assert!(
+            bots.topic_has_active_children(&bot.id, "t1"),
+            "pending BotApproval on topic blocks Size & Idle"
+        );
+
         doc_host.shutdown_workers().await;
     }
 }

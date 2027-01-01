@@ -27,6 +27,33 @@ mod tests;
 
 pub(super) use host::ScheduleState;
 
+/// Whether `routine` has a manual "Run now" request (`run_requested_at`) that
+/// has not yet been consumed by a run and will not be immediately skipped by
+/// the scheduler (paused workspace, missing Coordinate permission, or
+/// out-of-scope / deleted project).
+pub(super) fn routine_run_pending(bot: &Bot, routine: &BotRoutine, spaces: &[p::Space]) -> bool {
+    let unconsumed = routine
+        .run_requested_at
+        .is_some_and(|asked| routine.last_run.as_ref().is_none_or(|run| run.at < asked));
+    if !unconsumed {
+        return false;
+    }
+    if schedule::skip_reason(bot.paused).is_some() {
+        return false;
+    }
+    if let Some(space_id) = routine.target.space_id() {
+        if schedule::project_skip(bot.capabilities.coordinate, bot.scope.sees_space(space_id))
+            .is_some()
+        {
+            return false;
+        }
+        if !spaces.iter().any(|s| s.id == space_id) {
+            return false;
+        }
+    }
+    true
+}
+
 /// How far a hidden run started at `run_at` has got, from its latest Run
 /// command and session status: `None` while it runs, else `(failed,
 /// reason)`. The memory service settles consolidation passes with it.
