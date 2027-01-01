@@ -33,6 +33,7 @@ mod digest;
 mod forward;
 mod migrate;
 mod parallel;
+mod recall;
 mod rollover;
 mod search;
 mod summary;
@@ -42,6 +43,11 @@ pub use summary::FINISH_TOPIC_TOOL;
 
 pub(crate) use digest::turn_block_head;
 pub(crate) use forward::{ForwardAction, forward_action};
+pub(crate) use recall::RECALL_HEAD;
+
+pub(crate) fn recall_block_head() -> &'static str {
+    RECALL_HEAD
+}
 
 /// How often the host looks without being woken.
 const TICK: Duration = Duration::from_secs(60);
@@ -512,9 +518,14 @@ impl crate::session::engine::TopicsHook for TopicsLink {
         }
     }
 
-    fn turn_block(&self, chat_id: &str, message_id: Option<&str>) -> Option<String> {
+    fn turn_block(
+        &self,
+        chat_id: &str,
+        message_id: Option<&str>,
+        user_prompt: Option<&str>,
+    ) -> Option<String> {
         let bots = self.bots()?;
-        match bots.turn_block(chat_id, message_id) {
+        match bots.turn_block(chat_id, message_id, user_prompt) {
             Some(block) => Some(block),
             // A thread other than the current topic: where its plans stand,
             // as before.

@@ -528,6 +528,7 @@ impl Bots {
             &new_chat_id,
             Some(&closed_seg.id),
             tail,
+            true,
             now_ms,
         ) {
             tracing::warn!(bot = %updated_bot.id, chat = %new_chat_id, error = %err, "topics: migration digest not written");

@@ -275,6 +275,126 @@ impl SearchIndex {
             Ok(Lookup { hits, indexed })
         })
     }
+
+    /// Candidate messages matching ANY of `terms` among `chat_ids`, used by
+    /// Turn 1 local relevance recall before multi-term scoring and high-threshold
+    /// filtering. Terms of >= 3 chars use one FTS5 `OR` query (with BM25);
+    /// 2-char terms (e.g. two-character CJK words) use bounded `LIKE` OR.
+    pub(super) fn search_any(
+        &self,
+        terms: &[String],
+        chat_ids: &[String],
+        limit: usize,
+    ) -> Result<Lookup, EngineError> {
+        if chat_ids.is_empty() || limit == 0 || (lock(&self.conn).is_none() && !self.path.exists())
+        {
+            return Ok(Lookup::default());
+        }
+        let fts_terms: Vec<String> = terms
+            .iter()
+            .filter(|w| w.chars().any(char::is_alphanumeric) && w.chars().count() >= 3)
+            .take(16)
+            .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+            .collect();
+        let short_terms: Vec<String> = terms
+            .iter()
+            .filter(|w| w.chars().any(char::is_alphanumeric) && w.chars().count() == 2)
+            .take(12)
+            .map(|w| {
+                let escaped = w
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("%{escaped}%")
+            })
+            .collect();
+        if fts_terms.is_empty() && short_terms.is_empty() {
+            return Ok(Lookup::default());
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS scope (chat_id TEXT PRIMARY KEY) WITHOUT ROWID;
+                 DELETE FROM temp.scope;",
+            )?;
+            {
+                let mut insert = tx.prepare("INSERT OR IGNORE INTO temp.scope VALUES (?1)")?;
+                for id in chat_ids {
+                    insert.execute([id])?;
+                }
+            }
+            let indexed = {
+                let mut stmt = tx.prepare(
+                    "SELECT c.chat_id, c.stored FROM chats c JOIN temp.scope s USING (chat_id)",
+                )?;
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<HashMap<String, bool>>>()?
+            };
+            let mut hits: Vec<Hit> = Vec::new();
+            let mut seen: HashSet<(String, usize)> = HashSet::new();
+            if !fts_terms.is_empty() {
+                let fts_expr = fts_terms.join(" OR ");
+                let sql = format!(
+                    "SELECT e.chat_id, e.idx, e.role, messages.text, messages.rank
+                     FROM messages JOIN entries e ON e.id = messages.rowid
+                     WHERE e.chat_id IN (SELECT chat_id FROM temp.scope)
+                       AND messages MATCH ?1
+                     ORDER BY messages.rank
+                     LIMIT {limit}"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let rows = stmt.query_map([fts_expr], |row| {
+                    Ok(Hit {
+                        chat_id: row.get(0)?,
+                        index: row.get::<_, i64>(1)? as usize,
+                        role: row.get(2)?,
+                        text: row.get(3)?,
+                        score: row.get(4)?,
+                    })
+                })?;
+                for hit in rows {
+                    let hit = hit?;
+                    if seen.insert((hit.chat_id.clone(), hit.index)) {
+                        hits.push(hit);
+                    }
+                }
+            }
+            if !short_terms.is_empty() {
+                let clauses: Vec<String> = (1..=short_terms.len())
+                    .map(|i| format!("messages.text LIKE ?{i} ESCAPE '\\'"))
+                    .collect();
+                let sql = format!(
+                    "SELECT e.chat_id, e.idx, e.role, messages.text, 0.0
+                     FROM messages JOIN entries e ON e.id = messages.rowid
+                     WHERE e.chat_id IN (SELECT chat_id FROM temp.scope)
+                       AND ({})
+                     ORDER BY e.id DESC
+                     LIMIT {limit}",
+                    clauses.join(" OR ")
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let rows =
+                    stmt.query_map(rusqlite::params_from_iter(short_terms.iter()), |row| {
+                        Ok(Hit {
+                            chat_id: row.get(0)?,
+                            index: row.get::<_, i64>(1)? as usize,
+                            role: row.get(2)?,
+                            text: row.get(3)?,
+                            score: row.get(4)?,
+                        })
+                    })?;
+                for hit in rows {
+                    let hit = hit?;
+                    if seen.insert((hit.chat_id.clone(), hit.index)) {
+                        hits.push(hit);
+                    }
+                }
+            }
+            tx.execute("DELETE FROM temp.scope", [])?;
+            tx.commit()?;
+            Ok(Lookup { hits, indexed })
+        })
+    }
 }
 
 fn open_at(path: &Path) -> rusqlite::Result<Connection> {

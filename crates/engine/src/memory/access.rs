@@ -233,6 +233,50 @@ pub(super) fn slugs<'a>(spaces: &[&'a Space]) -> Vec<(&'a Space, String)> {
 }
 
 impl Memory {
+    /// The non-archive memory roots visible to a workspace owner topic:
+    /// `/you`, `/workspace`, and read-only `/projects/<name>` for each project
+    /// in `bot.scope`.
+    pub(super) fn workspace_roots(&self, bot: &Bot) -> Vec<Root> {
+        let spaces = self.inner.workspace.read_spaces().unwrap_or_default();
+        let mut roots = vec![
+            Root {
+                path: "/you".into(),
+                scope: MemoryScope::You,
+                write: true,
+                title: "your memory of the user, across every project".into(),
+                archive: false,
+            },
+            Root {
+                path: "/workspace".into(),
+                scope: MemoryScope::Workspace {
+                    bot_id: bot.id.clone(),
+                },
+                write: true,
+                title: format!("“{}”'s own memory: what this workspace learned", bot.name),
+                archive: false,
+            },
+        ];
+        let visible: Vec<&Space> = spaces
+            .iter()
+            .filter(|s| bot.scope.sees_space(&s.id))
+            .collect();
+        for (space, name) in slugs(&visible) {
+            roots.push(Root {
+                path: format!("/projects/{name}"),
+                scope: MemoryScope::Project {
+                    space_id: space.id.clone(),
+                },
+                write: false,
+                title: format!(
+                    "the project “{}”'s memory, written by its sessions (read-only)",
+                    prompt_space_name(space)
+                ),
+                archive: false,
+            });
+        }
+        roots
+    }
+
     /// The reader for `chat_id`: `None` for a chat that has no memory (a
     /// peer thread, or a chat this engine doesn't know).
     pub(super) fn reader(&self, chat_id: &str) -> Option<Reader> {

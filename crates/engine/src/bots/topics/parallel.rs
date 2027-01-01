@@ -189,6 +189,7 @@ impl Bots {
             &chat_id,
             prev_id.as_deref(),
             routine_seed.map(|s| s.tail),
+            false,
             now,
         )?;
 
@@ -523,7 +524,7 @@ impl Bots {
             );
             to.doc().push_message(&post)?;
             doc_host.prepare_promotion(&fresh_id)?;
-            self.write_digest(bot, &fresh_id, Some(&target.id), None, now)?;
+            self.write_digest(bot, &fresh_id, Some(&target.id), None, false, now)?;
 
             let from_chat = ws
                 .chat(&from)?

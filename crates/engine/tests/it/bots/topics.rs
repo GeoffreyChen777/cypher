@@ -550,14 +550,24 @@ async fn idle_gap_starts_a_new_topic() {
             system.contains("This chat is split into topics."),
             "{system}"
         );
-        // The closed topic's line spans its messages and carries its title
-        // (its row's dates were published after the digest was written).
+        // An idle rollover opens a fresh topic whose frozen digest lists a
+        // lightweight single-line catalog (no verbose summary body, no retired
+        // decision tools).
         assert!(
-            system.contains(&format!(" UTC · \"Title\" (read_history session_id {old})"))
-                || system.contains(&format!(" UTC (read_history session_id {old})")),
+            system.contains(&format!(" · \"Title\" ({old})"))
+                || system.contains(&format!(" ({old})")),
             "{system}"
         );
-        assert!(first.tools.iter().any(|t| t == "record_decision"));
+        assert!(
+            !first.tools.iter().any(|t| t == "record_decision"),
+            "retired record_decision must not be offered: {:?}",
+            first.tools
+        );
+        assert!(
+            !first.tools.iter().any(|t| t == "list_decisions"),
+            "retired list_decisions must not be offered: {:?}",
+            first.tools
+        );
     }
 }
 
@@ -1260,9 +1270,12 @@ async fn the_digest_is_built_from_rows() {
         assert!(system.contains("## Where things stand"), "{system}");
         assert!(system.contains("This is topic 3."), "{system}");
         assert!(system.contains("\"Release prep\""), "{system}");
-        assert!(system.contains("Decisions your owner made"), "{system}");
         assert!(
-            system.contains("Their words: \"merge when checks pass\""),
+            !system.contains("Decisions your owner made"),
+            "retired decisions must not be injected into frozen digest: {system}"
+        );
+        assert!(
+            !system.contains("Their words: \"merge when checks pass\""),
             "{system}"
         );
         assert_eq!(
@@ -1400,31 +1413,52 @@ async fn the_turn_block_is_sent_only_when_it_changed() {
     let bot = rig.create_bot(false).await;
     let second = close_a_topic(&rig, &bot, "Week one", Some("ship through a PR")).await;
     let decision = rig.core.workspace.read_bot_records().decisions[0].clone();
-    // The first turn: the previous summary, ready since it opened.
+    // Fresh idle-rolled topic starts quiet (no unrelated previous summary or
+    // 24h ended work broadcast).
     rig.say(&second, "first").await;
-    let first = rig.seen_in(&second).last().unwrap().prompt.clone();
-    assert!(first.starts_with("[Workspace now, "), "{first}");
-    assert!(
-        first.contains("Summary of the previous topic is ready: Week one"),
-        "{first}"
-    );
-    // Nothing changed: no block.
+    assert_eq!(rig.seen_in(&second).last().unwrap().prompt, "first");
+    // Nothing changed: still no block.
     rig.say(&second, "second").await;
     assert_eq!(rig.seen_in(&second).last().unwrap().prompt, "second");
-    // The owner undoes a decision: the next block says so.
+    // Editing/undoing a legacy decision does NOT broadcast into `[Workspace now]`.
     rig.mutate(
         serde_json::json!({ "op": "undoBotDecision", "decisionId": decision.id, "undone": true }),
     )
     .await
     .unwrap();
     rig.say(&second, "third").await;
-    let third = rig.seen_in(&second).last().unwrap().prompt.clone();
-    assert!(
-        third.contains(&format!("[{}] undone by your owner", decision.id)),
-        "{third}"
-    );
+    assert_eq!(rig.seen_in(&second).last().unwrap().prompt, "third");
+
+    // Updating `/workspace/MEMORY.md` while this topic is open triggers a
+    // single incremental `[Workspace now]` notice on the next turn.
+    let scope = p::MemoryScope::Workspace {
+        bot_id: bot.id.clone(),
+    };
+    rig.core
+        .memory
+        .apply_edit(
+            &scope,
+            p::MemoryEdit::Save {
+                path: p::MEMORY_INDEX.into(),
+                text: "- Always run cargo fmt before committing.\n".into(),
+            },
+        )
+        .await
+        .unwrap();
     rig.say(&second, "fourth").await;
-    assert_eq!(rig.seen_in(&second).last().unwrap().prompt, "fourth");
+    let fourth = rig.seen_in(&second).last().unwrap().prompt.clone();
+    assert!(fourth.starts_with("[Workspace now, "), "{fourth}");
+    assert!(
+        fourth.contains("Memory updated since this topic opened: /workspace/MEMORY.md"),
+        "{fourth}"
+    );
+    assert!(
+        fourth.contains("call memory view /workspace/MEMORY.md if relevant"),
+        "{fourth}"
+    );
+    // Unchanged on the following turn: no duplicate notice.
+    rig.say(&second, "fifth").await;
+    assert_eq!(rig.seen_in(&second).last().unwrap().prompt, "fifth");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1570,7 +1604,7 @@ async fn the_close_pass_summarizes_and_catches_missed_decisions() {
     let decision = rig.core.workspace.read_bot_records().decisions[0].clone();
     assert_eq!(decision.source, p::DecisionSource::Summary);
     assert_eq!(decision.segment_id, chat);
-    // The pass's own request named the topic; its tools were three.
+    // The pass's own request named the topic; its tools are only read_history and finish_topic.
     let pass = rig
         .seen
         .lock()
@@ -1579,12 +1613,15 @@ async fn the_close_pass_summarizes_and_catches_missed_decisions() {
         .find(|s| s.tools.iter().any(|t| t == "finish_topic"))
         .cloned()
         .unwrap();
-    assert_eq!(
-        pass.tools,
-        ["read_history", "record_decision", "finish_topic"]
-    );
+    assert_eq!(pass.tools, ["read_history", "finish_topic"]);
     assert!(
         pass.prompt.contains(&format!("session_id {chat}")),
+        "{}",
+        pass.prompt
+    );
+    assert!(
+        !pass.prompt.contains("Decisions already recorded")
+            && !pass.prompt.contains("No decision is recorded"),
         "{}",
         pass.prompt
     );
@@ -2356,6 +2393,320 @@ async fn open_topic_auto_titles_with_title_model_and_skips_notices() {
             .title
             .as_deref(),
         Some("Discuss: Morning brief")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_realtime_sync_and_turn1_local_recall_work_across_parallel_topics() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    let topic_1 = bot.chat_id.clone();
+
+    // Seed Topic 1 with Chinese + English technical conversation.
+    rig.say(
+        &topic_1,
+        "计费分支 cypher/billing-and-quotas 上热切 Org 的本地试玩配置已经调通，RegistryRoom 也会按 deviceId 踢掉重复连接。",
+    )
+    .await;
+
+    // Seed a Memory subfile (non-MEMORY.md) in `/workspace`.
+    let ws_scope = p::MemoryScope::Workspace {
+        bot_id: bot.id.clone(),
+    };
+    rig.core
+        .memory
+        .apply_edit(
+            &ws_scope,
+            p::MemoryEdit::Save {
+                path: "/linux-sigsegv.md".into(),
+                text: "# Linux SIGSEGV\nbot_schedule integration test hits SIGSEGV under Linux userns sandbox.\n".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Open a fresh parallel Topic 2 (Chinese query -> recalls Topic 1).
+    let t2 = rig
+        .core
+        .bots
+        .open_workspace_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: None,
+            prompt: None,
+            from_routine_id: None,
+            model: None,
+            thinking: None,
+            fast: None,
+        })
+        .await
+        .unwrap();
+    let topic_2 = t2.chat_id;
+
+    // Capture frozen digest before Turn 1 to prove Turn 1 recall never mutates system prompt.
+    let frozen_before = rig
+        .core
+        .bots
+        .topic_digest(&topic_2)
+        .unwrap()
+        .text
+        .unwrap_or_default();
+
+    rig.say(&topic_2, "上次计费分支热切 Org 的本地试玩配置怎么弄？")
+        .await;
+    let t2_turn1 = rig.seen_in(&topic_2).last().unwrap().clone();
+    assert!(
+        t2_turn1
+            .prompt
+            .contains("[Relevant recent context for this message]"),
+        "expected Turn 1 Chinese recall: {}",
+        t2_turn1.prompt
+    );
+    assert!(
+        t2_turn1.prompt.contains(&format!("session_id {topic_1}")),
+        "expected sibling topic_1 session_id: {}",
+        t2_turn1.prompt
+    );
+    assert!(
+        t2_turn1.prompt.chars().count() <= 6_000,
+        "bounded prompt: {}",
+        t2_turn1.prompt
+    );
+    let frozen_after = rig
+        .core
+        .bots
+        .topic_digest(&topic_2)
+        .unwrap()
+        .text
+        .unwrap_or_default();
+    assert_eq!(
+        frozen_before, frozen_after,
+        "Turn 1 recall must not mutate the frozen digest / system prompt"
+    );
+
+    // Turn 2 with the same query must NOT repeat Turn 1 recall.
+    rig.say(&topic_2, "上次计费分支热切 Org 的本地试玩配置怎么弄？")
+        .await;
+    let t2_turn2 = rig.seen_in(&topic_2).last().unwrap().clone();
+    assert!(
+        !t2_turn2
+            .prompt
+            .contains("[Relevant recent context for this message]"),
+        "Turn 2 must never repeat recall: {}",
+        t2_turn2.prompt
+    );
+
+    // Open Topic 3 (English query -> recalls Topic 1 + Memory subfile `/workspace/linux-sigsegv.md`).
+    let t3 = rig
+        .core
+        .bots
+        .open_workspace_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: None,
+            prompt: None,
+            from_routine_id: None,
+            model: None,
+            thinking: None,
+            fast: None,
+        })
+        .await
+        .unwrap();
+    let topic_3 = t3.chat_id;
+    rig.say(
+        &topic_3,
+        "Why is bot_schedule hitting SIGSEGV on Linux userns, and how does RegistryRoom deviceId eviction work?",
+    )
+    .await;
+    let t3_turn1 = rig.seen_in(&topic_3).last().unwrap().clone();
+    assert!(
+        t3_turn1
+            .prompt
+            .contains("[Relevant recent context for this message]"),
+        "expected Turn 1 English recall: {}",
+        t3_turn1.prompt
+    );
+    assert!(
+        t3_turn1.prompt.contains("/workspace/linux-sigsegv.md"),
+        "expected Memory subfile hit: {}",
+        t3_turn1.prompt
+    );
+    assert!(
+        t3_turn1.prompt.contains(&format!("session_id {topic_1}")),
+        "expected sibling topic_1 hit: {}",
+        t3_turn1.prompt
+    );
+    // Recall block itself stays strictly within 1,500 chars.
+    let recall_start = t3_turn1
+        .prompt
+        .find("[Relevant recent context for this message]")
+        .unwrap();
+    let recall_end = t3_turn1.prompt[recall_start..]
+        .find("\n\nWhy is bot_schedule")
+        .unwrap();
+    assert!(
+        t3_turn1.prompt[recall_start..recall_start + recall_end]
+            .chars()
+            .count()
+            <= 1_500
+    );
+
+    // Open Topic 4 (unrelated topic -> zero recall injection).
+    let t4 = rig
+        .core
+        .bots
+        .open_workspace_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: None,
+            prompt: None,
+            from_routine_id: None,
+            model: None,
+            thinking: None,
+            fast: None,
+        })
+        .await
+        .unwrap();
+    rig.say(
+        &t4.chat_id,
+        "Please write a standalone Python script to parse CSV sales reports.",
+    )
+    .await;
+    let t4_turn1 = rig.seen_in(&t4.chat_id).last().unwrap().clone();
+    assert!(
+        !t4_turn1
+            .prompt
+            .contains("[Relevant recent context for this message]"),
+        "unrelated prompt must produce zero recall injection: {}",
+        t4_turn1.prompt
+    );
+
+    // Open Topic 5 (short greeting -> zero recall injection, and Turn 2 still doesn't recall).
+    let t5 = rig
+        .core
+        .bots
+        .open_workspace_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: None,
+            prompt: None,
+            from_routine_id: None,
+            model: None,
+            thinking: None,
+            fast: None,
+        })
+        .await
+        .unwrap();
+    rig.say(&t5.chat_id, "你好").await;
+    let t5_turn1 = rig.seen_in(&t5.chat_id).last().unwrap().clone();
+    assert!(
+        !t5_turn1
+            .prompt
+            .contains("[Relevant recent context for this message]"),
+        "short greeting must produce zero recall: {}",
+        t5_turn1.prompt
+    );
+
+    // Real-time Memory sync across already-open sibling topics:
+    // Topic 1 writes `/workspace/MEMORY.md` via the `memory` tool -> Topic 2 sees it on its next turn once.
+    let mem_write = rig
+        .core
+        .memory
+        .tool(
+            &topic_1,
+            "memory",
+            serde_json::json!({
+                "command": "create",
+                "path": "/workspace/MEMORY.md",
+                "file_text": "- Always keep PRs scoped to one worktree.\n"
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(mem_write.contains("/workspace/MEMORY.md"), "{mem_write}");
+
+    rig.say(&topic_2, "checking next turn after memory write")
+        .await;
+    let t2_after_mem = rig.seen_in(&topic_2).last().unwrap().clone();
+    assert!(
+        t2_after_mem
+            .prompt
+            .contains("Memory updated since this topic opened: /workspace/MEMORY.md"),
+        "open sibling topic_2 must see real-time MEMORY.md update: {}",
+        t2_after_mem.prompt
+    );
+    // Next turn with no further MEMORY.md edit: must not repeat the notice.
+    rig.say(&topic_2, "one more turn without memory changes")
+        .await;
+    let t2_no_repeat = rig.seen_in(&topic_2).last().unwrap().clone();
+    assert!(
+        !t2_no_repeat
+            .prompt
+            .contains("Memory updated since this topic opened:"),
+        "must not repeat memory update notice: {}",
+        t2_no_repeat.prompt
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollover_topic_keeps_previous_summary_while_fresh_topic_stays_slim() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    let first = bot.chat_id.clone();
+
+    rig.say(
+        &first,
+        "Let's finalize the rollover architecture and ship tests.",
+    )
+    .await;
+    // Trigger explicit `/topic` rollover (SegmentReason::Owner -> continuation rollover).
+    rig.say(&first, "/topic").await;
+    rig.tick(now()).await;
+    let rolled = rig.bot(&bot.id).chat_id;
+    assert_ne!(rolled, first);
+
+    let rolled_digest = rig
+        .core
+        .bots
+        .topic_digest(&rolled)
+        .unwrap()
+        .text
+        .unwrap_or_default();
+    assert!(
+        rolled_digest.contains(&format!("(read_history session_id {first})")),
+        "rollover topic must carry previous topic summary slot: {rolled_digest}"
+    );
+    assert!(
+        !rolled_digest.contains("Decisions your owner made"),
+        "{rolled_digest}"
+    );
+
+    // Meanwhile, opening a fresh independent parallel topic produces only a lightweight catalog.
+    let fresh = rig
+        .core
+        .bots
+        .open_workspace_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: None,
+            prompt: None,
+            from_routine_id: None,
+            model: None,
+            thinking: None,
+            fast: None,
+        })
+        .await
+        .unwrap();
+    let fresh_digest = rig
+        .core
+        .bots
+        .topic_digest(&fresh.chat_id)
+        .unwrap()
+        .text
+        .unwrap_or_default();
+    assert!(
+        fresh_digest.contains("Recent topics"),
+        "fresh topic must use lightweight recent topics catalog: {fresh_digest}"
+    );
+    assert!(
+        !fresh_digest.contains("Its summary isn't written yet"),
+        "fresh topic must not inject full previous summary block: {fresh_digest}"
     );
 }
 

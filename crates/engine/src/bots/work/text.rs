@@ -3,17 +3,12 @@
 //! (§6.2). The prompts describe; the tools enforce on every call.
 
 use cypher_proto::{
-    Bot, BotDecision, BotWork, Device, INSTRUCTION_BODY_MAX, INSTRUCTION_MAX, PLAN_WARN_BEFORE_MS,
-    PlanText, RESULT_BODY_MAX, Space, TextSource, Worktree, clip, describe_minutes,
+    Bot, BotWork, Device, INSTRUCTION_BODY_MAX, INSTRUCTION_MAX, PLAN_WARN_BEFORE_MS, PlanText,
+    RESULT_BODY_MAX, Space, TextSource, Worktree, describe_minutes,
 };
 
 use super::Role;
 use crate::bots::prompt::space_name;
-
-/// Active workspace decisions attached to a background brief at most.
-const BRIEF_DECISIONS_MAX: usize = 20;
-const BRIEF_DECISION_TEXT_MAX: usize = 240;
-const BRIEF_DECISION_QUOTE_MAX: usize = 160;
 
 /// The prompt section for `role`. `roots` are the checkouts the thread may
 /// work in directly.
@@ -29,7 +24,7 @@ pub(super) fn prompt(bot: &Bot, role: &Role, roots: &[String]) -> Option<String>
             lines.extend([
                 "You are carrying out one plan your owner approved, in a background \
                  session of your own. Your first message is the brief: the plan, your owner's \
-                 instruction, active workspace decisions, and what you may do. Your owner \
+                 instruction, and what you may do. Your owner \
                  follows the work page and reads your result. They do not answer questions you \
                  ask here, but they may send mid-run steer messages to redirect this \
                  orchestration at any time."
@@ -123,29 +118,12 @@ fn direct_lines(work_directly: bool, roots: &[String]) -> Vec<String> {
     }
 }
 
-/// Render active workspace decisions as concise bullet lines for a work brief.
-fn decision_lines(decisions: &[&BotDecision]) -> Vec<String> {
-    decisions
-        .iter()
-        .take(BRIEF_DECISIONS_MAX)
-        .map(|d| {
-            let text = clip(d.shown_text().trim(), BRIEF_DECISION_TEXT_MAX);
-            let quote = clip(d.words.trim(), BRIEF_DECISION_QUOTE_MAX);
-            if quote.is_empty() {
-                format!("- {text}")
-            } else {
-                format!("- {text} (owner: \"{quote}\")")
-            }
-        })
-        .collect()
-}
-
 /// The first message of an orchestration thread: the approved plan with
 /// step ids, projects and devices, the owner's instruction verbatim,
-/// originating topic anchor (`origin_topic_id`), active workspace decisions,
-/// and optional bounded context excerpt, plus what the thread may do in plain
-/// words. `text` is the plan's full text ([`PlanText::of`] with its body);
-/// the host never briefs from previews.
+/// originating topic anchor (`origin_topic_id`), and optional bounded context
+/// excerpt, plus what the thread may do in plain words. `text` is the plan's
+/// full text ([`PlanText::of`] with its body); the host never briefs from
+/// previews.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn brief(
     bot: &Bot,
@@ -155,7 +133,6 @@ pub(super) fn brief(
     devices: &[Device],
     this_device: &str,
     roots: &[String],
-    decisions: &[&BotDecision],
     topic_context: Option<&str>,
 ) -> String {
     let device = |id: &str| {
@@ -250,11 +227,6 @@ pub(super) fn brief(
         },
         "\"\"\"".to_string(),
     ]);
-    if !decisions.is_empty() {
-        lines.push(String::new());
-        lines.push("Active workspace decisions:".to_string());
-        lines.extend(decision_lines(decisions));
-    }
     if let Some(excerpt) = topic_context.map(str::trim).filter(|s| !s.is_empty()) {
         lines.extend([
             String::new(),
@@ -309,15 +281,15 @@ pub(super) fn brief(
 
 /// The initial prompt for a `WorkKind::Delegate` worker session (an ordinary
 /// project session with NO workspace tools): carries (a) the task brief &
-/// acceptance criteria, (b) active workspace Decisions, and (c) a clean bounded
-/// read-only excerpt of the originating topic up to `context_entry_id`.
+/// acceptance criteria and (b) a clean bounded read-only excerpt of the
+/// originating topic up to `context_entry_id`. Long-term rules come from
+/// `/you` and `/project` Memory automatically.
 pub(super) fn delegate_prompt(
     bot: &Bot,
     work: &BotWork,
     text: &PlanText,
     space: &Space,
     worktree: Option<&Worktree>,
-    decisions: &[&BotDecision],
     topic_context: Option<&str>,
 ) -> String {
     let task_brief = text
@@ -358,11 +330,6 @@ pub(super) fn delegate_prompt(
         "Brief and acceptance criteria:".to_string(),
         task_brief.to_string(),
     ]);
-    if !decisions.is_empty() {
-        lines.push(String::new());
-        lines.push("Relevant active workspace decisions (honor these constraints):".to_string());
-        lines.extend(decision_lines(decisions));
-    }
     if let Some(excerpt) = topic_context.map(str::trim).filter(|s| !s.is_empty()) {
         lines.extend([
             String::new(),
@@ -507,8 +474,11 @@ mod tests {
             &devices,
             "mac-a",
             &["/w/app-a".to_string()],
-            &[],
             None,
+        );
+        assert!(
+            !text.contains("Active workspace decisions"),
+            "retired decisions must not be injected: {text}"
         );
         assert!(text.contains("Plan: \"Fix rounding\" (work w1)"), "{text}");
         assert!(
@@ -539,7 +509,6 @@ mod tests {
             &devices,
             "mac-a",
             &[],
-            &[],
             None,
         );
         assert!(steering.contains("Other sessions only after your owner approves each"));
@@ -565,7 +534,6 @@ mod tests {
             &devices,
             "mac-a",
             &[],
-            &[],
             None,
         );
         assert!(full.contains(&format!("   {}END\n", "设".repeat(9_000))));
@@ -590,7 +558,6 @@ mod tests {
             &spaces,
             &devices,
             "mac-a",
-            &[],
             &[],
             None,
         );
@@ -622,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn delegate_prompt_carries_brief_decisions_and_bounded_context_without_workspace_tools() {
+    fn delegate_prompt_carries_brief_and_bounded_context_without_decisions_or_workspace_tools() {
         let work = BotWork {
             steered: Vec::new(),
             id: "w-del".into(),
@@ -671,22 +638,6 @@ mod tests {
             applied_level: Some(cypher_proto::SandboxLevel::WorkspaceWrite),
             last_seen_at: None,
         };
-        let decision = BotDecision {
-            id: "d1".into(),
-            bot_id: "b".into(),
-            at: 1,
-            recorded_at: 1,
-            text: "Use deterministic clocks in auth tests".into(),
-            words: "use a fake clock".into(),
-            source: cypher_proto::DecisionSource::Agent,
-            segment_id: "topic-1".into(),
-            chat_id: "topic-1".into(),
-            entry_id: Some("e-1".into()),
-            supersedes: vec![],
-            superseded_by: None,
-            edit: None,
-            undo: None,
-        };
         let sp = space("sp-a", "mac-a", "/w/app-a");
         let wt = Worktree {
             repo_path: "/w/app-a".into(),
@@ -702,7 +653,6 @@ mod tests {
             &row_text,
             &sp,
             Some(&wt),
-            &[&decision],
             Some("Owner: Please fix the auth tests\nAssistant: Found clock flake in auth.rs."),
         );
         assert!(
@@ -716,8 +666,8 @@ mod tests {
             "{prompt_text}"
         );
         assert!(
-            prompt_text.contains("Use deterministic clocks in auth tests"),
-            "{prompt_text}"
+            !prompt_text.contains("Relevant active workspace decisions"),
+            "retired decisions must not be injected: {prompt_text}"
         );
         assert!(
             prompt_text.contains("Found clock flake in auth.rs."),

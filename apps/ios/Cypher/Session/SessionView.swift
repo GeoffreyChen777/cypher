@@ -901,7 +901,6 @@ struct SessionView: View {
             confirmNewTopicChat = model.focusedTopicChat(for: bot) ?? model.data?.botChat(bot)
         }
         .disabled(!canControlWorkspace(bot))
-        Button("Decisions", systemImage: "flag") { openBoard(.decisions(segmentId: nil), botId: bot.id) }
         Divider()
         Button("Activity", systemImage: "waveform.path.ecg") { openBoard(.activity, botId: bot.id) }
         Button("Memory", systemImage: "book.closed") {

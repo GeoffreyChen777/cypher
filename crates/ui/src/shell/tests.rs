@@ -4163,8 +4163,9 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
         rail_dock.center().y,
     );
 
-    // 2. At default sidebar width (256px), all 6 toolbar actions fold into `…`,
-    //    and redundant bottom sidebar History / Decisions / Memory rows are gone.
+    // 2. At default sidebar width (256px), all 5 toolbar actions fold into `…`,
+    //    and redundant bottom sidebar History / Decisions / Memory rows and the
+    //    retired Decisions entry are gone.
     assert!(vcx.debug_bounds("bot-base-history").is_none());
     assert!(vcx.debug_bounds("bot-base-decisions").is_none());
     assert!(vcx.debug_bounds("bot-base-memory").is_none());
@@ -4172,9 +4173,11 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
         .debug_bounds("bot-toolbar-more")
         .expect("overflow menu trigger at default sidebar width");
     assert!(vcx.debug_bounds("bot-header-history").is_none());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_none());
     vcx.simulate_click(more.center(), Default::default());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("bot-toolbar-menu").is_some());
+    assert!(vcx.debug_bounds("bot-toolbar-menu-decisions").is_none());
     let history_item = vcx
         .debug_bounds("bot-toolbar-menu-history")
         .expect("History item inside overflow menu");
@@ -4188,9 +4191,13 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
         )),
         "clicking History in the overflow menu should open the History sheet"
     );
+    // Global sheet tab bar omits retired Decisions tab.
+    assert!(vcx.debug_bounds("bot-sheet-tab-history").is_some());
+    assert!(vcx.debug_bounds("bot-sheet-tab-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-sheet-tab-memory").is_some());
 
-    // 3. Intermediate width (330px): first two unfold inline without squeezing
-    //    the workspace tag, while the remaining four stay in `…`.
+    // 3. Intermediate width (330px): first two (History, Memory) unfold inline
+    //    without squeezing the workspace tag, while the remaining three stay in `…`.
     shell.update(vcx, |shell, cx| {
         shell.close_panel(cx);
         shell.settings.sidebar_width = 330.0;
@@ -4200,12 +4207,13 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
     vcx.update(|window, _| window.refresh());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("bot-header-history").is_some());
-    assert!(vcx.debug_bounds("bot-header-decisions").is_some());
+    assert!(vcx.debug_bounds("bot-header-memory").is_some());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_none());
     assert!(vcx.debug_bounds("bot-header-settings").is_none());
     assert!(vcx.debug_bounds("bot-toolbar-more").is_some());
 
-    // 4. Max sidebar width (400px): four views unfold inline while Pause and
-    //    Settings stay cleanly in `…` so the workspace tag never truncates.
+    // 4. Max sidebar width (400px): all 5 remaining toolbar actions fit inline
+    //    cleanly with no overflow button needed.
     shell.update(vcx, |shell, cx| {
         shell.settings.sidebar_width = crate::prefs::SIDEBAR_MAX;
         shell.motion.sidebar_tween = None;
@@ -4215,17 +4223,18 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
     vcx.run_until_parked();
     for id in [
         "bot-header-history",
-        "bot-header-decisions",
         "bot-header-memory",
         "bot-header-activity",
-        "bot-toolbar-more",
+        "bot-header-pause",
+        "bot-header-settings",
     ] {
         assert!(
             vcx.debug_bounds(id).is_some(),
             "expected {id} at SIDEBAR_MAX"
         );
     }
-    assert!(vcx.debug_bounds("bot-header-settings").is_none());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-toolbar-more").is_none());
 }
 
 /// A workspace routine's question answered in its Needs you card, whatever

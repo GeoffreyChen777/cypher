@@ -52,6 +52,8 @@ pub(in crate::shell) enum PanelItem {
     /// The search over every topic of the workspace chat.
     History,
     /// What the owner decided; `Some` narrows it to one topic's.
+    /// Retired UI entry; kept for legacy compatibility and edit/undo tests.
+    #[allow(dead_code)]
     Decisions(Option<String>),
 }
 
@@ -475,15 +477,6 @@ impl Shell {
         )
         .on_click(cx.listener(|this, _, _, cx| this.open_history(cx)));
 
-        let decisions_tab = tab_btn(
-            "bot-sheet-tab-decisions",
-            icons::FLAG,
-            "Decisions",
-            matches!(item, PanelItem::Decisions(_)),
-            theme,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.show_panel(PanelItem::Decisions(None), cx)));
-
         let activity_tab = tab_btn(
             "bot-sheet-tab-activity",
             icons::PULSE,
@@ -534,7 +527,6 @@ impl Shell {
             .items_center()
             .gap(px(3.0))
             .child(history_tab)
-            .child(decisions_tab)
             .child(activity_tab)
             .child(connections_tab)
             .child(

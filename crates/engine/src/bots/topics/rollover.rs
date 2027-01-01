@@ -743,13 +743,19 @@ impl Bots {
             }
         }
         doc_host.prepare_promotion(&progress.to)?;
-        let tail = matches!(
+        let is_rollover = matches!(
             progress.reason,
             SegmentReason::Size | SegmentReason::Owner | SegmentReason::HostTransfer
-        )
-        .then(|| self.tail_of(&progress.from))
-        .flatten();
-        self.write_digest(bot, &progress.to, Some(&progress.prev), tail, progress.at)?;
+        );
+        let tail = is_rollover.then(|| self.tail_of(&progress.from)).flatten();
+        self.write_digest(
+            bot,
+            &progress.to,
+            Some(&progress.prev),
+            tail,
+            is_rollover,
+            progress.at,
+        )?;
         Ok(())
     }
 

@@ -1514,7 +1514,7 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<(PanelHead, gpui::Div)> {
-        let (segment, decisions, executed_works): (BotSegment, usize, Vec<BotWork>) = {
+        let (segment, executed_works): (BotSegment, Vec<BotWork>) = {
             let state = self.state.read(cx);
             let records = &state.bot_records;
             let segment = records
@@ -1522,15 +1522,11 @@ impl Shell {
                 .iter()
                 .find(|s| s.id == segment_id && s.bot_id == bot.id)?
                 .clone();
-            // The topic's ACTIVE decisions, as its card counts them: an
-            // undone or superseded one is not a decision any more.
-            let decisions =
-                cypher_proto::topic_card_decisions(&records.decisions, &bot.id, &segment.id).len();
             let executed_works = topic_executed_works(&records.work, &bot.id, &segment.chat_id)
                 .into_iter()
                 .cloned()
                 .collect();
-            (segment, decisions, executed_works)
+            (segment, executed_works)
         };
         let card = crate::transcript::topic_card(
             &segment,
@@ -1598,21 +1594,6 @@ impl Shell {
                 .into_any_element(),
         );
         let mut actions = Vec::new();
-        if decisions > 0 {
-            let id = segment.id.clone();
-            actions.push(
-                super::items::icon_button(
-                    "topic-panel-decisions",
-                    icons::FLAG,
-                    cypher_proto::topic_decisions_label(decisions),
-                    theme,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_panel(PanelItem::Decisions(Some(id.clone())), cx)
-                }))
-                .into_any_element(),
-            );
-        }
         if card.fallback {
             let id = segment.id.clone();
             actions.push(
