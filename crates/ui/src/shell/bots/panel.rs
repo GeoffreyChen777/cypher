@@ -86,6 +86,10 @@ impl PanelItem {
 /// ticks replay the panel's paint list instead of rebuilding its markdown and
 /// layout tree, while [`BoardUi::panel_live`] paints animated loaders and
 /// hover fades on top.
+///
+/// [`PanelItem::Session`] bypasses this wrapper in [`Shell::render_panel_column`]
+/// because a live session manages its own cached `Transcript` / dock surfaces
+/// and inner `LiveLayer` overlays under its floating glass chrome.
 pub(in crate::shell) struct BotPanelPane {
     shell: gpui::WeakEntity<Shell>,
     observation: Option<Subscription>,
@@ -601,9 +605,11 @@ impl Shell {
         Some(motion::fade_quick("bot-workspace-sheet-fade", backdrop).into_any_element())
     }
 
-    /// Renders the right-column panel card inside the cached [`BotPanelPane`]
-    /// boundary. If the displayed item no longer resolves, closes the panel
-    /// cleanly and renders an empty card shell so the chat never stays narrowed.
+    /// Renders the right-column panel card (inside the cached [`BotPanelPane`]
+    /// boundary for markdown/detail pages, or directly for live
+    /// [`PanelItem::Session`] cards that manage their own inner caches). If the
+    /// displayed item no longer resolves, closes the panel cleanly and renders
+    /// an empty card shell so the chat never stays narrowed.
     pub(super) fn render_panel_pane_content(
         &mut self,
         window: &mut Window,
@@ -660,11 +666,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        // Right-column cards render inside the cached `BotPanelPane` boundary
-        // (and enter via `panel_tween`), so inner `with_animation` fades are
-        // reserved for uncached centered global sheets (`!framed`) — an
-        // `AnimationElement` starting at opacity 0 inside a cached view would
-        // capture invisible frame 0 until an unrelated notify arrived.
+        // Right-column cards enter via `panel_tween` (and, except for live
+        // `PanelItem::Session` cards, render inside the cached `BotPanelPane`
+        // boundary), so inner `with_animation` fades are reserved for uncached
+        // centered global sheets (`!framed`) — an `AnimationElement` starting
+        // at opacity 0 inside a cached view would capture invisible frame 0
+        // until an unrelated notify arrived.
         let animate_inner = !framed;
         let theme = Theme::of(cx).clone();
         let bot = {

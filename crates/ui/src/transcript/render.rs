@@ -2222,6 +2222,10 @@ pub(super) fn entry_fingerprint(entry: &SessionMessageEntry, pending: bool) -> u
 
 impl Render for Transcript {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         match self.live.clone() {
             Some(live) => live.scope(|| self.render_content(window, cx)),
             None => self.render_content(window, cx),

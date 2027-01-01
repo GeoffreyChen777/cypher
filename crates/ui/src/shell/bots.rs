@@ -92,14 +92,14 @@ pub(super) struct BoardUi {
     /// global Workspace sheet (restored cleanly when the sheet closes).
     pub(super) panel_under_sheet: Option<PanelItem>,
     /// What it showed as it slides shut (rendered until the tween ends).
-    panel_last: Option<PanelItem>,
+    pub(super) panel_last: Option<PanelItem>,
     /// What it showed when it was last shut: what the header's button
     /// opens it on again.
     panel_recent: Option<PanelItem>,
     /// The panel's width tween (0 ↔ its width and gap).
     pub(super) panel_tween: Option<WidthTween>,
     /// Live loaders & hover-fade layer painted over the cached [`BotPanelPane`].
-    panel_live: crate::kit::live_layer::LiveLayer,
+    pub(super) panel_live: crate::kit::live_layer::LiveLayer,
     /// What the right side showed last, the detail panel or the chat's
     /// dock: what the chat's side panel button opens again.
     pub(super) side: BoardSide,
