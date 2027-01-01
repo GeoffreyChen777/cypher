@@ -1210,6 +1210,25 @@ struct SessionView: View {
             openSettings: { presentBotSettings(bot.id) })
     }
 
+    private func newTopicCanvas(_ bot: Bot, chat: Chat, store: SessionStore) -> some View {
+        let records = model.botRecords
+        let info = NewTopicCanvasInfo.make(
+            botId: bot.id,
+            chatId: chat.id,
+            segments: records.segments,
+            decisions: records.decisions,
+            entries: store.entries)
+        return NewTopicCanvasView(
+            bot: bot,
+            chatId: chat.id,
+            info: info,
+            loadDigest: { targetChatId in
+                try await model.workspaceData().topicDigest(bot: bot, chatId: targetChatId)
+            },
+            openHistory: { openBoard(.history, botId: bot.id) },
+            openPreviousTopic: { segment in openBoard(.topic(segment.id), botId: bot.id) })
+    }
+
     private func deleteBot(_ bot: Bot) {
         Task { @MainActor in
             do {
@@ -1871,25 +1890,34 @@ struct SessionView: View {
             // The fade is scoped to the overlay: on the transcript it also
             // animated the scroll view's jump to the arriving rows (see
             // TranscriptView's reveal).
+            let emptyKind = WorkspaceEmptyCanvasKind.resolve(
+                entries: store.entries,
+                pendingSendsEmpty: store.pendingSends.isEmpty,
+                lastMessageAt: chat.lastMessageAt,
+                isLocked: encryption == .locked,
+                botId: workspaceBot?.id,
+                chatId: chat.id,
+                segments: model.botRecords.segments)
             ZStack {
-                // An encrypted chat with no key here shows its notice,
-                // not a skeleton that never fills.
-                if store.entries.isEmpty, store.pendingSends.isEmpty,
-                    chat.lastMessageAt != nil, encryption != .locked
-                {
+                switch emptyKind {
+                case .hydrating:
                     TranscriptSkeleton()
                         .background(Theme.bg)
-                } else if store.entries.isEmpty, store.pendingSends.isEmpty, let bot = workspaceBot,
-                    // A new topic of a workspace with history: its
-                    // earlier topics lead it, not the start screen.
-                    !model.botRecords.segments.contains(where: { $0.botId == bot.id && $0.chatId != chat.id })
-                {
-                    // A new workspace opens on its start screen.
-                    workspaceStart(bot, chat: chat, store: store)
-                        .background(Theme.bg)
+                case .workspaceStart:
+                    if let bot = workspaceBot {
+                        workspaceStart(bot, chat: chat, store: store)
+                            .background(Theme.bg)
+                    }
+                case .newTopic:
+                    if let bot = workspaceBot {
+                        newTopicCanvas(bot, chat: chat, store: store)
+                            .id(chat.id)
+                    }
+                case .none:
+                    EmptyView()
                 }
             }
-            .motionAnimation(Motion.fadeQuick, value: store.entries.isEmpty)
+            .motionAnimation(Motion.fadeQuick, value: emptyKind)
         }
         // The keyboard's own transition bounds the transcript's no-correct
         // window; didShow/didHide land the single measured glide (with timeout

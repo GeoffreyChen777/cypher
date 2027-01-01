@@ -1011,15 +1011,48 @@ extension Topics {
         botId: String, chatId: String, mine: [BotSegment], indexById: [String: Int],
         currentPost: (at: Int64, reason: SegmentReason)?, zone: TimeZone = .current
     ) -> TopicDividerModel {
-        let currentRow = indexById[chatId].map { mine[$0] }
+        let currentIndex = indexById[chatId] ?? mine.firstIndex { $0.chatId == chatId }
+        let currentRow = currentIndex.map { mine[$0] }
         let prev: BotSegment? =
-            if let index = indexById[chatId] {
+            if let prevId = currentRow?.prev, let prevIndex = indexById[prevId] {
+                mine[prevIndex]
+            } else if let index = currentIndex {
                 index > 0 ? mine[index - 1] : nil
             } else {
-                mine.last { $0.id != chatId }
+                mine.last { $0.id != chatId && $0.chatId != chatId }
             }
         return makeDivider(
-            id: chatId, botId: botId, row: currentRow, previous: prev,
+            id: currentRow?.id ?? chatId, botId: botId, row: currentRow, previous: prev,
+            currentPost: currentPost, zone: zone)
+    }
+
+    /// Single divider for the live transcript of `chatId` when `botId` has at
+    /// least one other topic (archived or sibling open topic). Returns `nil`
+    /// for a workspace's first/only topic. Never emits historical topic cards.
+    static func currentDivider(
+        botId: String, chatId: String, mine: [BotSegment], indexById: [String: Int],
+        currentPost: (at: Int64, reason: SegmentReason)? = nil, zone: TimeZone = .current
+    ) -> TopicDividerModel? {
+        guard mine.contains(where: { $0.chatId != chatId && $0.id != chatId }) else {
+            return nil
+        }
+        return trailingDivider(
+            botId: botId, chatId: chatId, mine: mine, indexById: indexById,
+            currentPost: currentPost, zone: zone)
+    }
+
+    /// Convenience overload indexing `segments` on demand.
+    static func currentDivider(
+        botId: String, chatId: String, segments all: [BotSegment],
+        currentPost: (at: Int64, reason: SegmentReason)? = nil, zone: TimeZone = .current
+    ) -> TopicDividerModel? {
+        let mine = segments(all, of: botId)
+        var indexById: [String: Int] = Dictionary(minimumCapacity: mine.count)
+        for (index, segment) in mine.enumerated() where indexById[segment.id] == nil {
+            indexById[segment.id] = index
+        }
+        return currentDivider(
+            botId: botId, chatId: chatId, mine: mine, indexById: indexById,
             currentPost: currentPost, zone: zone)
     }
 
@@ -1047,14 +1080,34 @@ extension Topics {
 
     /// The current doc's opening post: its time and reason.
     static func openingPost(_ entries: [MessageEntry], chatId: String) -> (at: Int64, reason: SegmentReason)? {
+        openingPostDetail(entries, chatId: chatId).map { ($0.at, $0.reason) }
+    }
+
+    /// The current doc's opening post: its time, why it started, and its
+    /// optional previous segment id.
+    static func openingPostDetail(
+        _ entries: [MessageEntry], chatId: String
+    ) -> (at: Int64, reason: SegmentReason, prevSegmentId: String?)? {
         for entry in entries.prefix(4) {
             for part in entry.parts {
-                if case .post(_, _, .topic(let segmentId, _, let reason)) = part, segmentId == chatId {
-                    return (entry.createdAt, reason)
+                if case .post(_, _, .topic(let segmentId, let prevSegmentId, let reason)) = part,
+                    segmentId == chatId
+                {
+                    return (entry.createdAt, reason, prevSegmentId)
                 }
             }
         }
         return nil
+    }
+
+    /// Whether `entry` contains only hidden topic-opening post(s)
+    /// (`BotPost.topic`), which render no visible rows in the transcript.
+    static func isTopicOpeningOnlyEntry(_ entry: MessageEntry) -> Bool {
+        guard !entry.parts.isEmpty else { return false }
+        return entry.parts.allSatisfy { part in
+            if case .post(_, _, .topic) = part { return true }
+            return false
+        }
     }
 
     /// `entries` from `from` to `to` (ids, inclusive): a legacy range. A

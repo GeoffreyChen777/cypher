@@ -77,7 +77,7 @@ mod comments;
 mod progress;
 mod recovery;
 mod topic_card;
-pub use topic_card::{TopicDigest, topic_card};
+pub use topic_card::{TopicDigest, is_topic_opening_only_entry, opening_post_detail, topic_card};
 mod translation_cue;
 mod turn_changes;
 

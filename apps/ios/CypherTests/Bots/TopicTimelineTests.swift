@@ -151,4 +151,114 @@ final class TopicTimelineTests: XCTestCase {
             ]),
             "Recorded a decision · looked over your work")
     }
+
+    func testLiveTopicLeadReturnsOnlyCurrentDividerWithoutCards() {
+        var first = segment("c1", 1, .closed, reason: .first, opened: 1_764_230_400_000)
+        first.lastAt = 1_764_230_400_000 + 3_600_000
+        let second = segment("c2", 2, .open, reason: .idle, opened: 1_764_230_400_000 + 8 * 3_600_000)
+        let parallel = segment("c3", 3, .open, reason: .owner, opened: 1_764_230_400_000 + 9 * 3_600_000)
+
+        let memo = TopicLeadMemo()
+        let lead2 = memo.resolve(
+            botId: "b", chatId: "c2", segments: [first, second, parallel], decisions: [], zone: utc)
+        XCTAssertEqual(lead2.items.count, 1)
+        guard case .divider(let div2) = lead2.items[0] else { return XCTFail("expected single divider") }
+        XCTAssertEqual(div2.segmentId, "c2")
+        XCTAssertEqual(div2.reason, "after 7 h quiet")
+        XCTAssertEqual(div2.digestChatId, "c2")
+
+        let lead3 = memo.resolve(
+            botId: "b", chatId: "c3", segments: [first, second, parallel], decisions: [], zone: utc)
+        XCTAssertEqual(lead3.items.count, 1)
+        guard case .divider(let div3) = lead3.items[0] else { return XCTFail("expected single divider") }
+        XCTAssertEqual(div3.segmentId, "c3")
+        XCTAssertEqual(div3.reason, "you started it")
+
+        // First/only topic has no divider.
+        let single = memo.resolve(botId: "b", chatId: "c2", segments: [second], decisions: [], zone: utc)
+        XCTAssertTrue(single.items.isEmpty)
+    }
+
+    func testNewTopicEmptyCanvasClassificationAndMetadata() throws {
+        var first = segment("c1", 1, .closed, reason: .first, opened: 1_000)
+        first.title = "Earlier topic"
+        first.lastAt = 2_000
+        var second = segment("c2", 2, .open, reason: .idle, opened: 2_000 + 3 * 3_600_000)
+        second.prev = "c1"
+
+        // First workspace (no other topics) -> workspaceStart.
+        XCTAssertEqual(
+            WorkspaceEmptyCanvasKind.resolve(
+                entries: [], pendingSendsEmpty: true, lastMessageAt: nil, isLocked: false,
+                botId: "b", chatId: "c2", segments: [second]),
+            .workspaceStart)
+
+        // Existing workspace empty new topic -> newTopic.
+        XCTAssertEqual(
+            WorkspaceEmptyCanvasKind.resolve(
+                entries: [], pendingSendsEmpty: true, lastMessageAt: nil, isLocked: false,
+                botId: "b", chatId: "c2", segments: [first, second]),
+            .newTopic)
+
+        // Hidden topic-opening post alone still shows newTopic canvas.
+        let openingEntry = MessageEntry.fixture(
+            "topic-c2",
+            parts: [
+                .post(
+                    id: "p", text: "New topic.",
+                    from: .topic(segmentId: "c2", prevSegmentId: "c1", reason: .idle))
+            ])
+        XCTAssertTrue(Topics.isTopicOpeningOnlyEntry(openingEntry))
+        XCTAssertEqual(
+            WorkspaceEmptyCanvasKind.resolve(
+                entries: [openingEntry], pendingSendsEmpty: true, lastMessageAt: nil, isLocked: false,
+                botId: "b", chatId: "c2", segments: [first, second]),
+            .newTopic)
+
+        // Pending send, locked chat, hydrating chat, or real message exits newTopic canvas.
+        XCTAssertEqual(
+            WorkspaceEmptyCanvasKind.resolve(
+                entries: [openingEntry], pendingSendsEmpty: false, lastMessageAt: nil, isLocked: false,
+                botId: "b", chatId: "c2", segments: [first, second]),
+            .none)
+        XCTAssertEqual(
+            WorkspaceEmptyCanvasKind.resolve(
+                entries: [], pendingSendsEmpty: true, lastMessageAt: 5_000, isLocked: false,
+                botId: "b", chatId: "c2", segments: [first, second]),
+            .hydrating)
+        XCTAssertEqual(
+            WorkspaceEmptyCanvasKind.resolve(
+                entries: [], pendingSendsEmpty: true, lastMessageAt: nil, isLocked: true,
+                botId: "b", chatId: "c2", segments: [first, second]),
+            .none)
+        let userEntry = MessageEntry.fixture("m1", parts: [.text(id: "t1", text: "hi")])
+        XCTAssertFalse(Topics.isTopicOpeningOnlyEntry(userEntry))
+        XCTAssertEqual(
+            WorkspaceEmptyCanvasKind.resolve(
+                entries: [openingEntry, userEntry], pendingSendsEmpty: true, lastMessageAt: nil, isLocked: false,
+                botId: "b", chatId: "c2", segments: [first, second]),
+            .none)
+
+        // Auto-split metadata exposes splitReason + previousArchived + archivedCount + activeDecisionCount.
+        let decision = try JSONDecoder().decode(
+            TopicDecision.self,
+            from: Data(
+                #"{"id":"d1","botId":"b","at":10,"recordedAt":10,"text":"Keep neutral","words":"keep neutral","segmentId":"c1","chatId":"c1"}"#
+                    .utf8))
+        let autoInfo = NewTopicCanvasInfo.make(
+            botId: "b", chatId: "c2", segments: [first, second], decisions: [decision], entries: [openingEntry])
+        XCTAssertEqual(autoInfo.splitReason, "after 3 h quiet")
+        XCTAssertEqual(autoInfo.previousArchived?.id, "c1")
+        XCTAssertEqual(autoInfo.archivedCount, 1)
+        XCTAssertEqual(autoInfo.activeDecisionCount, 1)
+
+        // Manual new topic omits splitReason and previousArchived.
+        var manual = second
+        manual.reason = .owner
+        let manualInfo = NewTopicCanvasInfo.make(
+            botId: "b", chatId: "c2", segments: [first, manual], decisions: [decision], entries: [])
+        XCTAssertNil(manualInfo.splitReason)
+        XCTAssertNil(manualInfo.previousArchived)
+        XCTAssertEqual(manualInfo.archivedCount, 1)
+    }
 }

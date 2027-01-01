@@ -38,6 +38,7 @@ mod shortcuts;
 mod topics;
 mod work;
 
+pub(super) use chat::BotEmptyKind;
 pub(super) use column::BoardSide;
 pub(super) use dialog::BotDialog;
 #[cfg(test)]
@@ -144,6 +145,11 @@ pub(super) struct BoardUi {
     /// The permission cards of the Needs you page whose fold is open, by
     /// request id.
     permission_folds: std::collections::HashSet<String>,
+    /// Per-chat "What I was handed" disclosure state for empty New Topic
+    /// canvases, keyed by `chat_id` so switching between empty topics never
+    /// leaks expanded state or digest text across chats.
+    pub(super) new_topic_digest_open: std::collections::HashSet<String>,
+    pub(super) new_topic_digests: std::collections::HashMap<String, crate::transcript::TopicDigest>,
     /// What the cards answered, for tests (no engine takes it there).
     #[cfg(test)]
     sent_answers: Vec<(String, String, Vec<cypher_proto::UserInputAnswer>)>,

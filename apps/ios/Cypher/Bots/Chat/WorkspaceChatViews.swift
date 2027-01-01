@@ -314,6 +314,293 @@ struct WorkspaceStartView: View {
     }
 }
 
+/// Which empty/loading surface `SessionView` overlays on a transcript.
+enum WorkspaceEmptyCanvasKind: Equatable, Sendable {
+    case hydrating
+    case workspaceStart
+    case newTopic
+    case none
+
+    static func resolve(
+        entries: [MessageEntry],
+        pendingSendsEmpty: Bool,
+        lastMessageAt: Int64?,
+        isLocked: Bool,
+        botId: String?,
+        chatId: String,
+        segments: [BotSegment]
+    ) -> WorkspaceEmptyCanvasKind {
+        guard !isLocked, pendingSendsEmpty else { return .none }
+        if entries.isEmpty, lastMessageAt != nil {
+            return .hydrating
+        }
+        guard lastMessageAt == nil,
+            entries.allSatisfy(Topics.isTopicOpeningOnlyEntry),
+            let botId
+        else { return .none }
+        let hasOtherTopic = segments.contains {
+            $0.botId == botId && $0.chatId != chatId && $0.id != chatId
+        }
+        return hasOtherTopic ? .newTopic : .workspaceStart
+    }
+}
+
+/// Derived metadata for an empty New Topic canvas.
+struct NewTopicCanvasInfo: Equatable, Sendable {
+    var splitReason: String?
+    var previousArchived: BotSegment?
+    var archivedCount: Int
+    var activeDecisionCount: Int
+
+    static func make(
+        botId: String,
+        chatId: String,
+        segments all: [BotSegment],
+        decisions: [TopicDecision],
+        entries: [MessageEntry]
+    ) -> NewTopicCanvasInfo {
+        let mine = Topics.segments(all, of: botId)
+        let currentIndex = mine.firstIndex { $0.id == chatId || $0.chatId == chatId }
+        let current = currentIndex.map { mine[$0] }
+        let opening = Topics.openingPostDetail(entries, chatId: chatId)
+
+        let reasonKind = current?.reason ?? opening?.reason ?? .owner
+        let prevId = current?.prev ?? opening?.prevSegmentId
+        let prevSegment: BotSegment? =
+            if let prevId {
+                mine.first { $0.id == prevId }
+            } else if let currentIndex, currentIndex > 0 {
+                mine[currentIndex - 1]
+            } else {
+                nil
+            }
+
+        let isAutoSplit: Bool =
+            switch reasonKind {
+            case .idle, .size, .hostTransfer, .migration: true
+            case .owner, .first, .unknown: false
+            }
+        let splitReason: String? =
+            if isAutoSplit {
+                if let current {
+                    topicDividerReason(current, previous: prevSegment)
+                } else if let opening {
+                    topicDividerReason(
+                        BotSegment(
+                            id: chatId, botId: botId, chatId: chatId, seq: 0,
+                            reason: opening.reason, openedAt: opening.at),
+                        previous: prevSegment)
+                } else {
+                    nil
+                }
+            } else {
+                nil
+            }
+
+        let previousArchived: BotSegment? =
+            if splitReason != nil, let prevSegment, prevSegment.state != .open {
+                prevSegment
+            } else {
+                nil
+            }
+        let archivedCount = mine.filter { $0.state != .open }.count
+        let activeDecisionCount = Topics.activeDecisions(decisions, of: botId).count
+
+        return NewTopicCanvasInfo(
+            splitReason: splitReason,
+            previousArchived: previousArchived,
+            archivedCount: archivedCount,
+            activeDecisionCount: activeDecisionCount)
+    }
+}
+
+/// Minimal empty canvas for a new topic in an existing workspace:
+/// small avatar, "New topic", quiet subtitle (with optional auto-split origin
+/// link), and two neutral pills ("What I was handed" inline disclosure +
+/// "History").
+struct NewTopicCanvasView: View {
+    let bot: Bot
+    let chatId: String
+    let info: NewTopicCanvasInfo
+    let loadDigest: (String) async throws -> String?
+    let openHistory: () -> Void
+    let openPreviousTopic: (BotSegment) -> Void
+
+    @State private var digestExpanded = false
+    @State private var digest: Result<String?, Error>?
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                BotAvatar(bot: bot, size: 44)
+                Text("New topic")
+                    .font(Theme.sans(20, weight: .semibold, relativeTo: .title3))
+                    .foregroundStyle(Theme.text)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 12)
+                Text(subtitle)
+                    .font(Theme.sans(13, relativeTo: .footnote))
+                    .foregroundStyle(Theme.textMuted)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 4)
+
+                if let previous = info.previousArchived {
+                    Button {
+                        openPreviousTopic(previous)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("From \(previous.cardTitle)")
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .accessibilityHidden(true)
+                        }
+                        .font(Theme.sans(12, relativeTo: .caption))
+                        .foregroundStyle(Theme.textFaint)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("new-topic-prev")
+                }
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        digestPill
+                        historyPill
+                    }
+                    VStack(spacing: 8) {
+                        digestPill
+                        historyPill
+                    }
+                }
+                .padding(.top, 18)
+
+                if digestExpanded {
+                    Text(digestText)
+                        .font(Theme.sans(12, relativeTo: .caption))
+                        .foregroundStyle(Theme.textMuted)
+                        .frame(maxWidth: 520, alignment: .leading)
+                        .padding(12)
+                        .background(
+                            Theme.text.opacity(0.03),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Theme.border, lineWidth: 0.5)
+                        )
+                        .textSelection(.enabled)
+                        .padding(.top, 12)
+                        .accessibilityIdentifier("new-topic-digest-body")
+                }
+            }
+            .frame(maxWidth: 520)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 32)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .defaultScrollAnchor(.center, for: .alignment)
+        .defaultScrollAnchor(.top, for: .initialOffset)
+        .background(Theme.bg)
+        .accessibilityIdentifier("new-topic-canvas")
+        .task(id: digestExpanded) {
+            guard digestExpanded else { return }
+            if case .success = digest { return }
+            let targetChatId = chatId
+            do {
+                let text = try await loadDigest(targetChatId)
+                guard !Task.isCancelled, targetChatId == chatId else { return }
+                digest = .success(text)
+            } catch {
+                guard !Task.isCancelled, targetChatId == chatId else { return }
+                digest = .failure(error)
+            }
+        }
+    }
+
+    private var subtitle: String {
+        if let reason = info.splitReason {
+            return "\(bot.name) · \(reason)"
+        }
+        return bot.name
+    }
+
+    private var digestLabel: String {
+        if info.activeDecisionCount > 0 {
+            return "What I was handed · \(topicDecisionsLabel(info.activeDecisionCount))"
+        }
+        return "What I was handed"
+    }
+
+    private var historyLabel: String {
+        info.archivedCount > 0 ? "History · \(info.archivedCount)" : "History"
+    }
+
+    private var digestPill: some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) { digestExpanded.toggle() }
+        } label: {
+            HStack(spacing: 5) {
+                Text(digestLabel)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.textFaint)
+                    .rotationEffect(.degrees(digestExpanded ? 0 : -90))
+                    .accessibilityHidden(true)
+            }
+            .font(Theme.sans(12.5, weight: .medium, relativeTo: .footnote))
+            .foregroundStyle(Theme.textMuted)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(
+                Theme.text.opacity(digestExpanded ? 0.055 : 0.03),
+                in: Capsule()
+            )
+            .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressWashButtonStyle(cornerRadius: 999))
+        .accessibilityIdentifier("new-topic-digest-toggle")
+    }
+
+    private var historyPill: some View {
+        Button(action: openHistory) {
+            HStack(spacing: 5) {
+                Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.textFaint)
+                    .accessibilityHidden(true)
+                Text(historyLabel)
+                    .lineLimit(1)
+            }
+            .font(Theme.sans(12.5, weight: .medium, relativeTo: .footnote))
+            .foregroundStyle(Theme.textMuted)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Theme.text.opacity(0.03), in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressWashButtonStyle(cornerRadius: 999))
+        .accessibilityIdentifier("new-topic-history")
+    }
+
+    private var digestText: String {
+        switch digest {
+        case .none: "Loading…"
+        case .success(let text?): text
+        case .success(nil): "Nothing: this topic started without a digest."
+        case .failure(let error): "Couldn't load it: \(error.localizedDescription)"
+        }
+    }
+}
+
 /// The banner over a hidden thread: what it belongs to, opening that
 /// item's page. The thread itself is read-only.
 struct ThreadBanner: View {
