@@ -20,7 +20,17 @@ pub mod frame_type {
     pub(crate) const PROBE: u8 = 0x09;
     pub(crate) const PROBE_OK: u8 = 0x0a;
     pub(crate) const ERROR: u8 = 0x0b;
+    /// Ephemeral live streaming delta (W3-4, bidirectional, 0 SQLite writes on DO).
+    pub const STREAM: u8 = 0x0c;
+    /// Peer count & ephemeral capability summary (W3-4, server -> client).
+    pub const PEERS: u8 = 0x0d;
 }
+
+/// Hello capability: ephemeral live streaming deltas & peer visibility (W3-4).
+pub const CAP_EPHEMERAL: &str = "ephemeral";
+
+/// Every capability this chat2 client declares in `FRAME.hello`.
+pub const CHAT_CAPS: &[&str] = &[CAP_EPHEMERAL];
 
 /// Headers are ids + a few integers; anything bigger is a peer bug.
 pub(crate) const MAX_HEADER_BYTES: usize = 4096;
@@ -71,6 +81,8 @@ pub fn decode(bytes: &[u8]) -> Option<WireFrame> {
 pub(crate) struct HelloHeader<'a> {
     pub cursor: u64,
     pub device: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caps: Option<&'a [&'a str]>,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,7 +98,7 @@ pub(crate) struct PushHeader<'a> {
     pub batch_id: &'a str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StateHeader {
     pub head_seq: u64,
@@ -97,6 +109,32 @@ pub(crate) struct StateHeader {
     pub row_count: u64,
     #[serde(default)]
     pub row_bytes: u64,
+    /// True when the server negotiated `caps: ["ephemeral"]` (W3-4).
+    /// Omitted by older Edge deployments (defaults to `false`).
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// Number of other distinct ready devices currently in the room (W3-4).
+    #[serde(default)]
+    pub peers: u64,
+    /// True iff every other ready device also negotiated `ephemeral` (W3-4).
+    /// Vacuously `true` when `peers == 0` on a Wave 3 room; defaults to `false`
+    /// on older Edge deployments.
+    #[serde(default)]
+    pub all_ephemeral: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PeersHeader {
+    pub all_ephemeral: bool,
+    pub peers: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StreamHeader {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,6 +202,8 @@ mod tests {
             ("probe", frame_type::PROBE),
             ("probeOk", frame_type::PROBE_OK),
             ("error", frame_type::ERROR),
+            ("stream", frame_type::STREAM),
+            ("peers", frame_type::PEERS),
         ];
         assert_eq!(v["types"].as_object().unwrap().len(), types.len());
         for (name, byte) in types {
@@ -223,6 +263,57 @@ mod tests {
         .unwrap();
         assert_eq!(state.head_seq, 10);
         assert_eq!(state.checkpoint_seq, 3);
+        assert!(!state.ephemeral);
+        assert_eq!(state.peers, 0);
+        assert!(!state.all_ephemeral);
+
+        let w3_state: StateHeader = serde_json::from_value(serde_json::json!({
+            "headSeq": 10, "seqFloor": 3, "checkpointSeq": 3,
+            "checkpointSize": 160_000, "rowCount": 7, "rowBytes": 14_000,
+            "ephemeral": true, "peers": 2, "allEphemeral": true
+        }))
+        .unwrap();
+        assert!(w3_state.ephemeral);
+        assert_eq!(w3_state.peers, 2);
+        assert!(w3_state.all_ephemeral);
+
+        let hello = serde_json::to_value(HelloHeader {
+            cursor: 5,
+            device: "dev-a",
+            caps: Some(CHAT_CAPS),
+        })
+        .unwrap();
+        assert_eq!(
+            hello,
+            serde_json::json!({"cursor": 5, "device": "dev-a", "caps": ["ephemeral"]})
+        );
+        let legacy_hello = serde_json::to_value(HelloHeader {
+            cursor: 5,
+            device: "dev-a",
+            caps: None,
+        })
+        .unwrap();
+        assert_eq!(
+            legacy_hello,
+            serde_json::json!({"cursor": 5, "device": "dev-a"})
+        );
+
+        let peers: PeersHeader =
+            serde_json::from_value(serde_json::json!({"allEphemeral": false, "peers": 3})).unwrap();
+        assert_eq!(
+            peers,
+            PeersHeader {
+                all_ephemeral: false,
+                peers: 3,
+            }
+        );
+
+        let stream_in: StreamHeader =
+            serde_json::from_value(serde_json::json!({"device": "dev-a"})).unwrap();
+        assert_eq!(stream_in.device.as_deref(), Some("dev-a"));
+        let stream_out = serde_json::to_value(StreamHeader::default()).unwrap();
+        assert_eq!(stream_out, serde_json::json!({}));
+
         let ack: AckHeader =
             serde_json::from_value(serde_json::json!({"batchId": "b", "seq": 4})).unwrap();
         assert_eq!((ack.batch_id.as_str(), ack.seq), ("b", 4));

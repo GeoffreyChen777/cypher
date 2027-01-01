@@ -49,7 +49,17 @@ export const FRAME = {
   /** `{headSeq}` — probe answer. */
   probeOk: 0x0a,
   /** `{code, message}` — recoverable rejection (socket stays open). */
-  error: 0x0b
+  error: 0x0b,
+
+  // bidirectional / server → client (W3-4, negotiated via `hello.caps: ["ephemeral"]`)
+  /** Bidirectional: `{device}` (server→client) / `{}` (client→server) + opaque
+   * delta payload — pure in-memory WebSocket relay with 0 SQLite writes,
+   * never sent to sockets without the `ephemeral` capability. */
+  stream: 0x0c,
+  /** Server → client: `{allEphemeral, peers}` — peer count and capability
+   * summary from the recipient's perspective, sent on peer join/leave only to
+   * sockets with the `ephemeral` capability. */
+  peers: 0x0d
 } as const;
 
 export type FrameType = (typeof FRAME)[keyof typeof FRAME];

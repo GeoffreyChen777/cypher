@@ -180,10 +180,12 @@ extension RoomLedger {
 /// room lacks, each under the push cap, in causal order.
 enum RoomHeal {
     static func batches(
-        doc: LoroDoc, ledger: RoomLedger, queued: [Data], maxBytes: Int = ChatRoomClient.maxPushBytes
+        doc: LoroDoc, ledger: RoomLedger, queued: [Data], excluded: [[UInt64: CounterSpan]] = [],
+        maxBytes: Int = ChatRoomClient.maxPushBytes
     ) -> [Data] {
         let spans = ledger.missing(
-            doc: doc.oplogVv().toHashmap(), queued: queued.compactMap { RoomLedger.spans(of: $0) })
+            doc: doc.oplogVv().toHashmap(),
+            queued: queued.compactMap { RoomLedger.spans(of: $0) } + excluded)
         guard !spans.isEmpty else { return [] }
         return export(spans, from: doc, maxBytes: maxBytes)
     }

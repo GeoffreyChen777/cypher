@@ -47,9 +47,13 @@ const HELLO_DEADLINE: Duration = Duration::from_secs(15);
 /// A probe's `probe-ok` (or any other protocol frame) must arrive within this
 /// deadline, or the session is torn down for a fresh socket.
 const PROBE_DEADLINE: Duration = Duration::from_secs(10);
-/// Presence entries older than this are treated as expired (mirrors the
-/// EphemeralStore's 30s TTL the old workspace room used).
+/// Presence entries older than this are treated as expired in legacy mode
+/// (mirrors the EphemeralStore's 30s TTL the old workspace room used).
 const PRESENCE_TTL: Duration = Duration::from_secs(30);
+/// Safety TTL for peer presence when `conn_presence` is active and no legacy
+/// peers are connected (W3-5: 120s safety beats, immediate `presence_gone` on
+/// disconnect, 180s fallback ceiling).
+const CONN_PRESENCE_TTL: Duration = Duration::from_secs(180);
 const BACKOFF_BASE: Duration = Duration::from_millis(250);
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
 /// A joined session must stay up this long before its end resets the dial
@@ -91,8 +95,38 @@ impl Default for RegistryTuning {
     }
 }
 
-/// Connection/sync lifecycle notifications (best-effort broadcast).
+/// Connection-derived presence mode negotiated on the live registry session
+/// (`hello.caps: ["conn_presence"]`, W3-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresenceMode {
+    /// True while connected to a Wave 3 room that answered `connPresence: true`.
+    /// False while disconnected or against an older Edge.
+    pub conn_presence: bool,
+    /// True while any other connected peer lacks `conn_presence`, or while
+    /// disconnected / talking to an older Edge.
+    pub legacy_peers: bool,
+}
+
+impl Default for PresenceMode {
+    fn default() -> Self {
+        Self {
+            conn_presence: false,
+            legacy_peers: true,
+        }
+    }
+}
+
+impl PresenceMode {
+    /// True iff connection-derived presence is actively relaxing beat/freshness
+    /// timers (120s beat / 180s safety TTL): requires a Wave 3 room AND no
+    /// legacy peers connected.
+    pub fn is_relaxed(self) -> bool {
+        self.conn_presence && !self.legacy_peers
+    }
+}
+
+/// Connection/sync lifecycle notifications (best-effort broadcast).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryEvent {
     /// Joined (or re-joined); the hello state has been applied.
     Connected,
@@ -102,6 +136,10 @@ pub enum RegistryEvent {
     Applied,
     /// A remote device's presence beat arrived.
     Presence,
+    /// A remote device's last ready socket closed (`conn_presence`, W3-5).
+    PresenceGone { device: String, at: i64 },
+    /// The session's `conn_presence` / `legacyPeers` mode changed (W3-5).
+    PresenceMode(PresenceMode),
     /// The room reported the user's trust chain length (and, on T2-capable
     /// rooms with `e2e1`, the E2E head): in the join's `state` (right after
     /// [`Self::Connected`]) or in a `trust` frame after a chain or key-record
@@ -255,6 +293,15 @@ pub(super) struct NotifyRequest {
     pub(super) reply: oneshot::Sender<NotifyReply>,
 }
 
+#[derive(Default)]
+pub(super) struct PresenceState {
+    /// `device -> (peer-reported epoch ms, local monotonic instant observed)`
+    pub(super) live: HashMap<String, (i64, tokio::time::Instant)>,
+    /// Devices explicitly reported offline via `presence_gone` (`device -> at`),
+    /// cleared as soon as a subsequent `presence` or `state` reports them live.
+    pub(super) gone: HashMap<String, i64>,
+}
+
 /// A live registry-room membership for one [`RegistryDoc`].
 ///
 /// Owns a background actor that keeps the doc converged with the room. The
@@ -263,6 +310,7 @@ pub(super) struct NotifyRequest {
 pub struct RegistryClient {
     doc: Arc<Mutex<RegistryDoc>>,
     events: broadcast::Sender<RegistryEvent>,
+    presence_mode: watch::Receiver<PresenceMode>,
     shutdown: watch::Sender<bool>,
     nudge: mpsc::Sender<()>,
     probe: mpsc::Sender<()>,
@@ -270,7 +318,7 @@ pub struct RegistryClient {
     presence_out: mpsc::Sender<(i64, Option<serde_json::Value>)>,
     notify_out: mpsc::Sender<NotifyRequest>,
     notify_seq: std::sync::atomic::AtomicU64,
-    presence: Arc<Mutex<HashMap<String, (i64, tokio::time::Instant)>>>,
+    presence: Arc<Mutex<PresenceState>>,
     stats: Arc<Stats>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -366,6 +414,7 @@ impl RegistryClient {
         wake: Option<broadcast::Receiver<()>>,
     ) -> Result<Self, SyncError> {
         let (events, _) = broadcast::channel(256);
+        let (presence_mode_tx, presence_mode_rx) = watch::channel(PresenceMode::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
         let (nudge_tx, nudge_rx) = mpsc::channel(1);
@@ -374,7 +423,7 @@ impl RegistryClient {
         let (sync_tx, sync_rx) = mpsc::channel(1);
         let (presence_tx, presence_rx) = mpsc::channel(4);
         let (notify_tx, notify_rx) = mpsc::channel(64);
-        let presence = Arc::new(Mutex::new(HashMap::new()));
+        let presence = Arc::new(Mutex::new(PresenceState::default()));
         let stats = Arc::new(Stats {
             trust_head: std::sync::atomic::AtomicU64::new(NO_TRUST_HEAD),
             trust_e2e_head: Mutex::new(None),
@@ -388,6 +437,7 @@ impl RegistryClient {
             connector,
             tuning,
             events: events.clone(),
+            presence_mode_tx,
             shutdown: shutdown_rx,
             nudge_rx,
             probe_rx,
@@ -412,6 +462,7 @@ impl RegistryClient {
             Ok(Ok(())) => Ok(Self {
                 doc,
                 events,
+                presence_mode: presence_mode_rx,
                 shutdown: shutdown_tx,
                 nudge: nudge_tx,
                 probe: probe_tx,
@@ -508,15 +559,47 @@ impl RegistryClient {
         }
     }
 
-    /// Remote devices' live presence beats (entries within the 30s TTL),
+    /// Current connection-derived presence mode negotiated on the live session
+    /// (`conn_presence` / `legacyPeers`, W3-5).
+    pub fn presence_mode(&self) -> PresenceMode {
+        *self.presence_mode.borrow()
+    }
+
+    /// Watch transitions of the negotiated [`PresenceMode`] (W3-5).
+    pub fn watch_presence_mode(&self) -> watch::Receiver<PresenceMode> {
+        let mut rx = self.presence_mode.clone();
+        let _ = rx.borrow_and_update();
+        rx
+    }
+
+    /// Remote devices' live presence beats within the active TTL (`180s` when
+    /// `conn_presence` is active without legacy peers, `30s` otherwise),
     /// device → beat epoch ms.
     pub fn presence(&self) -> HashMap<String, i64> {
+        let ttl = if self.presence_mode().is_relaxed() {
+            CONN_PRESENCE_TTL
+        } else {
+            PRESENCE_TTL
+        };
         let now = tokio::time::Instant::now();
         lock(&self.presence)
+            .live
             .iter()
-            .filter(|(_, (_, seen))| now.duration_since(*seen) < PRESENCE_TTL)
+            .filter(|(_, (_, seen))| now.duration_since(*seen) < ttl)
             .map(|(device, (at, _))| (device.clone(), *at))
             .collect()
+    }
+
+    /// True iff `device` was explicitly reported disconnected via
+    /// `presence_gone` and has not since reported live again.
+    pub fn is_peer_gone(&self, device: &str) -> bool {
+        lock(&self.presence).gone.contains_key(device)
+    }
+
+    /// Snapshot of peers explicitly marked offline via `presence_gone`
+    /// (`device -> at` epoch ms).
+    pub fn gone_peers(&self) -> HashMap<String, i64> {
+        lock(&self.presence).gone.clone()
     }
 
     /// Liveness hint: probe the room if it has been frame-quiet for at least

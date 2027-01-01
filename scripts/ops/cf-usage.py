@@ -33,6 +33,8 @@ import urllib.request
 ACCOUNT = "1489e726fc5baa8ecc7a6e1a8c8ed3f8"
 API = "https://api.cloudflare.com/client/v4"
 WS_MESSAGES_PER_REQUEST = 20
+MIN_ELAPSED_DAYS = 1.0 / 1440.0
+DEFAULT_MIN_PROJECTION_DAYS = 3.0
 
 # Known cypher-edge Durable Object namespaces (docs/design/do-cost.md).
 # Unknown namespace IDs fall back to their raw ID.
@@ -84,10 +86,95 @@ def namespace_label(namespace_id, namespaces=None):
     return mapping.get(namespace_id, namespace_id)
 
 
+def utc_now():
+    """Return the current timezone-aware UTC datetime."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def compute_elapsed_days(start, end, now_utc=None):
+    """Return (elapsed_days, total_days) in fractional UTC days, clamped to [MIN_ELAPSED_DAYS, total_days]."""
+    if now_utc is None:
+        now_utc = utc_now()
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=datetime.timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(datetime.timezone.utc)
+    total_days = max((end - start).days, 1)
+    cycle_start_utc = datetime.datetime(
+        start.year, start.month, start.day, tzinfo=datetime.timezone.utc
+    )
+    raw_days = (now_utc - cycle_start_utc).total_seconds() / 86400.0
+    elapsed_days = min(max(raw_days, MIN_ELAPSED_DAYS), float(total_days))
+    return elapsed_days, total_days
+
+
+def evaluate_monthly_budget(
+    usage,
+    start,
+    end,
+    now_utc=None,
+    fail_at=80.0,
+    min_projection_days=DEFAULT_MIN_PROJECTION_DAYS,
+):
+    """Evaluate billing-cycle usage against monthly allowances with an early-cycle guard.
+
+    When elapsed UTC days < min_projection_days, linear extrapolation is reported as
+    informational only and cannot trigger a failure; actual usage (including storage
+    levels) at or above fail_at% of cap still fails.
+    """
+    elapsed_days, total_days = compute_elapsed_days(start, end, now_utc=now_utc)
+    min_days = max(float(min_projection_days), 0.0)
+    projection_guarded = elapsed_days < min_days
+
+    meters = []
+    worst_projected = 0.0
+    worst_used = 0.0
+    breaches = []
+    for label, key, included, unit in ALLOWANCES:
+        used = usage[key]
+        percent_used = 100.0 * used / included
+        # Storage is a level, not an accumulation: it does not scale with time.
+        projected = used if "storage" in key else used * total_days / elapsed_days
+        percent_projected = 100.0 * projected / included
+        worst_projected = max(worst_projected, percent_projected)
+        worst_used = max(worst_used, percent_used)
+        effective_percent = percent_used if projection_guarded else percent_projected
+        breached = effective_percent >= fail_at
+        if breached:
+            breaches.append(key)
+        meters.append({
+            "meter": label,
+            "key": key,
+            "used": used,
+            "included": included,
+            "projected": projected,
+            "percent_used": percent_used,
+            "percent_projected": percent_projected,
+            "breached": breached,
+            "unit": unit,
+        })
+
+    monthly_failed = bool(breaches)
+    status = "fail" if monthly_failed else ("guarded" if projection_guarded else "ok")
+    return {
+        "elapsed_days": elapsed_days,
+        "total_days": total_days,
+        "min_projection_days": min_days,
+        "projection_guarded": projection_guarded,
+        "fail_at": fail_at,
+        "worst_percent": worst_projected,
+        "worst_used_percent": worst_used,
+        "breaches": breaches,
+        "failed": monthly_failed,
+        "status": status,
+        "meters": meters,
+    }
+
+
 def daily_window(utc_today=None):
     """Return (window_start, yesterday, prior_7_days) for the last 8 completed UTC days."""
     if utc_today is None:
-        utc_today = datetime.datetime.now(datetime.timezone.utc).date()
+        utc_today = utc_now().date()
     yesterday = utc_today - datetime.timedelta(days=1)
     prior_days = [yesterday - datetime.timedelta(days=offset) for offset in range(7, 0, -1)]
     return prior_days[0], yesterday, prior_days
@@ -149,6 +236,7 @@ def evaluate_daily_anomalies(
 
     classes.sort(key=lambda item: (-item["yesterday_billed"], item["class"]))
     anomalies = [item["class"] for item in classes if item["spike"]]
+    daily_failed = bool(anomalies)
     return {
         "yesterday": yesterday_str,
         "baseline_start": prior_strs[0],
@@ -156,6 +244,8 @@ def evaluate_daily_anomalies(
         "spike_factor": spike_factor,
         "spike_floor": spike_floor,
         "anomalies": anomalies,
+        "failed": daily_failed,
+        "status": "fail" if daily_failed else "ok",
         "classes": classes,
     }
 
@@ -227,15 +317,15 @@ def graphql(token, query, variables):
     return accounts[0] if accounts else None
 
 
-def cycle(token):
-    """The Workers Paid period, or a calendar month when Billing Read is absent."""
+def cycle(token, utc_today=None):
+    """The Workers Paid period, or a UTC calendar month when Billing Read is absent."""
     body = call(token, f"{API}/accounts/{ACCOUNT}/subscriptions")
     for sub in body.get("result") or []:
         if str(sub.get("rate_plan", {}).get("id", "")).startswith("workers"):
             start, end = sub.get("current_period_start"), sub.get("current_period_end")
             if start and end:
                 return datetime.date.fromisoformat(start[:10]), datetime.date.fromisoformat(end[:10]), True
-    today = datetime.date.today()
+    today = utc_today if utc_today is not None else utc_now().date()
     start = today.replace(day=1)
     end = (start + datetime.timedelta(days=32)).replace(day=1)
     return start, end, False
@@ -314,7 +404,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--fail-at", type=float, default=80.0,
-                        help="exit non-zero when a meter is projected at or above this percent")
+                        help="exit non-zero when a meter is projected (or actual usage early in cycle) at or above this percent")
+    parser.add_argument("--min-projection-days", type=float, default=DEFAULT_MIN_PROJECTION_DAYS,
+                        help=f"minimum fractional UTC days elapsed before linear projection can fail (default: {DEFAULT_MIN_PROJECTION_DAYS})")
     parser.add_argument("--daily-check", action="store_true",
                         help="also check yesterday's per-class DO billed requests against the prior 7-day median")
     parser.add_argument("--spike-factor", type=float, default=2.0,
@@ -331,11 +423,10 @@ def main():
         )
         return 2
 
+    now_utc = utc_now()
+    utc_today = now_utc.date()
     start, end, exact = cycle(token)
-    today = datetime.date.today()
-    elapsed = max((today - start).days, 1)
-    total = max((end - start).days, 1)
-    usage, detail = collect(token, start, today)
+    usage, detail = collect(token, start, utc_today)
     if usage is None:
         print("Analytics query failed; is the token missing Account Analytics Read?", file=sys.stderr)
         return 2
@@ -343,7 +434,6 @@ def main():
     daily_report = None
     if args.daily_check:
         time.sleep(3)
-        utc_today = datetime.datetime.now(datetime.timezone.utc).date()
         daily_groups = collect_daily_do(token, utc_today=utc_today)
         if daily_groups is None:
             print("Daily DO analytics query failed; is the token missing Account Analytics Read?", file=sys.stderr)
@@ -355,36 +445,95 @@ def main():
             spike_floor=args.spike_floor,
         )
 
-    report, worst = [], 0.0
-    for label, key, included, unit in ALLOWANCES:
-        used = usage[key]
-        # Storage is a level, not an accumulation: it does not scale with time.
-        projected = used if "storage" in key else used * total / elapsed
-        percent = 100 * projected / included
-        worst = max(worst, percent)
-        report.append({"meter": label, "key": key, "used": used, "included": included,
-                       "projected": projected, "percent_projected": percent, "unit": unit})
+    monthly = evaluate_monthly_budget(
+        usage,
+        start,
+        end,
+        now_utc=now_utc,
+        fail_at=args.fail_at,
+        min_projection_days=args.min_projection_days,
+    )
+    elapsed = monthly["elapsed_days"]
+    total = monthly["total_days"]
+    report = monthly["meters"]
+    worst = monthly["worst_percent"]
+    monthly_failed = monthly["failed"]
+    daily_failed = bool(daily_report and daily_report["failed"])
+    failed = monthly_failed or daily_failed
 
     if args.json:
         payload = {
-            "cycle_start": str(start), "cycle_end": str(end),
-            "cycle_from_subscription": exact, "day": elapsed, "days": total,
-            "meters": report, "detail": detail,
+            "cycle_start": str(start),
+            "cycle_end": str(end),
+            "cycle_from_subscription": exact,
+            "as_of_utc": now_utc.isoformat(),
+            "day": round(elapsed, 2),
+            "elapsed_days": round(elapsed, 4),
+            "days": total,
+            "min_projection_days": monthly["min_projection_days"],
+            "projection_guarded": monthly["projection_guarded"],
+            "meters": report,
+            "detail": detail,
             "worst_percent": worst,
+            "worst_used_percent": monthly["worst_used_percent"],
+            "monthly_failed": monthly_failed,
+            "daily_failed": daily_failed,
+            "failed": failed,
+            "monthly_budget": {
+                "status": monthly["status"],
+                "failed": monthly_failed,
+                "fail_at": monthly["fail_at"],
+                "elapsed_days": round(elapsed, 4),
+                "total_days": total,
+                "min_projection_days": monthly["min_projection_days"],
+                "projection_guarded": monthly["projection_guarded"],
+                "worst_projected_percent": worst,
+                "worst_used_percent": monthly["worst_used_percent"],
+                "breaches": monthly["breaches"],
+            },
         }
         if daily_report is not None:
             payload["daily_check"] = daily_report
         print(json.dumps(payload, indent=2))
     else:
         source = "subscription" if exact else "calendar month (no Billing Read)"
-        print(f"\nCycle {start} -> {end} ({source}), day {elapsed} of {total}\n")
+        print("\n=== Monthly Budget ===")
+        print(
+            f"Cycle {start} -> {end} ({source}), "
+            f"day {elapsed:.2f} of {total} (UTC {now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')})"
+        )
+        if monthly["projection_guarded"]:
+            print(
+                f"Note: early cycle ({elapsed:.2f}d < {monthly['min_projection_days']:.1f}d projection guard); "
+                f"linear projections are deferred/informational, failing only if actual usage >= {args.fail_at:.1f}% of cap."
+            )
+        print()
         print(f"{'meter':24}{'used':>16}{'included':>16}{'projected':>16}{'% of cap':>10}  risk")
         for row in report:
-            risk = "OVER" if row["percent_projected"] >= 100 else (
-                "HIGH" if row["percent_projected"] >= args.fail_at else (
-                    "watch" if row["percent_projected"] >= 50 else "ok"))
+            if monthly["projection_guarded"]:
+                if row["percent_used"] >= 100:
+                    risk = "OVER (actual)"
+                elif row["percent_used"] >= args.fail_at:
+                    risk = "HIGH (actual)"
+                elif row["percent_projected"] >= args.fail_at:
+                    risk = "guarded"
+                else:
+                    risk = "ok"
+            else:
+                risk = "OVER" if row["percent_projected"] >= 100 else (
+                    "HIGH" if row["percent_projected"] >= args.fail_at else (
+                        "watch" if row["percent_projected"] >= 50 else "ok"))
             print(f"{row['meter']:24}{row['used']:>16,.0f}{row['included']:>16,}"
                   f"{row['projected']:>16,.0f}{row['percent_projected']:>9.1f}%  {risk}")
+        if monthly_failed:
+            print(f"\nMonthly budget status: FAIL (breaches: {', '.join(monthly['breaches'])})")
+        elif monthly["projection_guarded"]:
+            print(
+                f"\nMonthly budget status: GUARDED "
+                f"(early cycle {elapsed:.2f}d < {monthly['min_projection_days']:.1f}d; actual usage within cap)"
+            )
+        else:
+            print("\nMonthly budget status: OK")
         raw = detail.get("do_invocations_raw", {})
         if raw:
             print(f"\nDO invocations as the dashboard shows them: "
@@ -396,9 +545,13 @@ def main():
             for name, size in sorted(detail["r2_by_bucket"].items(), key=lambda kv: -kv[1]):
                 print(f"  {name:32}{size:>9.3f}")
         if daily_report is not None:
-            print(f"\n{format_daily_table(daily_report)}")
+            print("\n=== Daily Spike Check ===")
+            print(format_daily_table(daily_report))
+            if daily_failed:
+                print(f"Daily spike status: FAIL (anomalies: {', '.join(daily_report['anomalies'])})")
+            else:
+                print("Daily spike status: OK (0 anomalies)")
         print()
-    failed = worst >= args.fail_at or bool(daily_report and daily_report["anomalies"])
     return 1 if failed else 0
 
 

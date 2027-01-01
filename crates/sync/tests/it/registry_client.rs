@@ -485,6 +485,7 @@ async fn trust_head_arrives_in_state_and_in_trust_frames() {
             "trust".to_string(),
             "e2e1".to_string(),
             "notify".to_string(),
+            "conn_presence".to_string(),
         ]]
     );
 
@@ -696,4 +697,150 @@ async fn notify_over_ws_happy_path_legacy_and_disconnect_cancellation() {
     assert!(matches!(err, cypher_sync::SyncError::Closed), "{err:?}");
     assert!(legacy.notifies().is_empty());
     legacy_client.shutdown().await;
+}
+
+/// W3-5: `conn_presence` negotiation, immediate `presence_gone`, dynamic
+/// `presence_mode` switching (`false <-> true`), strict legacy socket
+/// isolation, and backwards compatibility with an older Edge omitting
+/// `connPresence` / `legacyPeers`.
+#[tokio::test]
+async fn conn_presence_negotiates_marks_gone_switches_mode_and_falls_back_on_legacy_edge() {
+    use cypher_sync::PresenceMode;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let server = MockRegistryServer::start().await;
+    let client_a = RegistryClient::connect(&server.url(), new_doc("dev-a"), "dev-a")
+        .await
+        .expect("a connects");
+    let mut events_a = client_a.events();
+    wait_until(|| client_a.presence_mode().is_relaxed()).await;
+    assert_eq!(
+        client_a.presence_mode(),
+        PresenceMode {
+            conn_presence: true,
+            legacy_peers: false,
+        }
+    );
+
+    let client_b = RegistryClient::connect(&server.url(), new_doc("dev-b"), "dev-b")
+        .await
+        .expect("b connects");
+    wait_until(|| client_a.presence().contains_key("dev-b")).await;
+    assert!(client_a.presence_mode().is_relaxed());
+    assert!(client_b.presence_mode().is_relaxed());
+
+    // A raw legacy client (no `conn_presence` cap) joins: must receive legacy
+    // `state` without `connPresence`/`legacyPeers`, while A and B switch
+    // `legacyPeers -> true` cleanly without redialing.
+    let (mut legacy_ws, _) = tokio_tungstenite::connect_async(&server.url())
+        .await
+        .expect("legacy ws connects");
+    legacy_ws
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "t": "hello",
+                "cursor": null,
+                "device": "dev-legacy",
+                "caps": ["trust"]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let legacy_state: serde_json::Value = loop {
+        let msg = legacy_ws.next().await.unwrap().unwrap();
+        if let WsMessage::Text(text) = msg {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if v["t"] == "state" {
+                break v;
+            }
+        }
+    };
+    assert!(legacy_state.get("connPresence").is_none());
+    assert!(legacy_state.get("legacyPeers").is_none());
+
+    wait_until(|| {
+        client_a.presence_mode()
+            == PresenceMode {
+                conn_presence: true,
+                legacy_peers: true,
+            }
+    })
+    .await;
+    wait_until(|| {
+        client_b.presence_mode()
+            == PresenceMode {
+                conn_presence: true,
+                legacy_peers: true,
+            }
+    })
+    .await;
+    assert_eq!(client_a.stats().disconnects, 0);
+
+    // B disconnects -> A receives `presence_gone` and removes dev-b immediately.
+    client_b.shutdown().await;
+    let gone_dev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(RegistryEvent::PresenceGone { device, .. }) = events_a.recv().await
+                && device == "dev-b"
+            {
+                return device;
+            }
+        }
+    })
+    .await
+    .expect("presence_gone for dev-b");
+    assert_eq!(gone_dev, "dev-b");
+    assert!(client_a.is_peer_gone("dev-b"));
+    assert!(!client_a.presence().contains_key("dev-b"));
+    assert_eq!(client_a.stats().disconnects, 0);
+
+    // Verify legacy socket never received `presence_gone` or `presence_mode`.
+    legacy_ws
+        .send(WsMessage::Text(r#"{"t":"probe"}"#.into()))
+        .await
+        .unwrap();
+    loop {
+        let msg = legacy_ws.next().await.unwrap().unwrap();
+        if let WsMessage::Text(text) = msg {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_ne!(v["t"], "presence_gone", "legacy socket must be isolated");
+            assert_ne!(v["t"], "presence_mode", "legacy socket must be isolated");
+            if v["t"] == "probe-ok" {
+                break;
+            }
+        }
+    }
+
+    // Legacy client leaves -> A sees presence_gone + legacyPeers flips back false.
+    let _ = legacy_ws.close(None).await;
+    drop(legacy_ws);
+    wait_until(|| {
+        client_a.is_peer_gone("dev-legacy")
+            && client_a.presence_mode()
+                == PresenceMode {
+                    conn_presence: true,
+                    legacy_peers: false,
+                }
+    })
+    .await;
+    assert_eq!(client_a.stats().disconnects, 0);
+    client_a.shutdown().await;
+
+    // Older Edge omitting `connPresence` / `legacyPeers` stays non-relaxed.
+    let older = MockRegistryServer::start().await;
+    older.set_conn_presence_supported(false);
+    let client_old = RegistryClient::connect(&older.url(), new_doc("dev-old"), "dev-old")
+        .await
+        .expect("connects to older edge");
+    assert_eq!(
+        client_old.presence_mode(),
+        PresenceMode {
+            conn_presence: false,
+            legacy_peers: true,
+        }
+    );
+    assert!(!client_old.presence_mode().is_relaxed());
+    client_old.shutdown().await;
 }

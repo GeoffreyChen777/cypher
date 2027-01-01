@@ -12,6 +12,7 @@ use crate::chat_frames::{decode, encode, frame_type};
 use tokio::sync::Notify;
 
 mod ack_wedge;
+mod ephemeral;
 mod recovery;
 mod sealed;
 
@@ -21,7 +22,7 @@ fn queued(id: &str, persisted: bool) -> PendingPush {
         bytes: id.as_bytes().to_vec(),
         persisted,
         sent: false,
-        deferred: false,
+        defer: DeferKind::None,
     }
 }
 
@@ -687,6 +688,7 @@ struct RecordingSink {
     ack_fails: std::sync::atomic::AtomicBool,
     load_fails: std::sync::atomic::AtomicBool,
     rows: Mutex<Vec<(Vec<u8>, u64)>>,
+    ephemeral: Mutex<Vec<Vec<u8>>>,
     checkpoints: Mutex<Vec<(Vec<u8>, u64)>>,
     cursor_advances: Mutex<Vec<u64>>,
     frontier_contained: std::sync::atomic::AtomicBool,
@@ -755,6 +757,9 @@ impl ChatDocSink for RecordingSink {
     }
     fn apply_row(&self, bytes: &[u8], cursor: u64) {
         lock(&self.rows).push((bytes.to_vec(), cursor));
+    }
+    fn apply_ephemeral(&self, bytes: &[u8]) {
+        lock(&self.ephemeral).push(bytes.to_vec());
     }
     fn apply_checkpoint(&self, bytes: &[u8], cursor: u64) -> Result<(), String> {
         lock(&self.checkpoints).push((bytes.to_vec(), cursor));
@@ -1032,8 +1037,7 @@ fn catch_up_plan_covers_the_decision_table() {
         seq_floor: ckpt,
         checkpoint_seq: ckpt,
         checkpoint_size: if ckpt > 0 { 1000 } else { 0 },
-        row_count: 0,
-        row_bytes: 0,
+        ..wire::StateHeader::default()
     };
     // Seeded-at-zero room (M1): checkpointSeq 0 but a real blob — the
     // presence test is SIZE; a fresh reader must fetch the seed.
@@ -1042,8 +1046,7 @@ fn catch_up_plan_covers_the_decision_table() {
         seq_floor: 0,
         checkpoint_seq: 0,
         checkpoint_size: 276_000,
-        row_count: 0,
-        row_bytes: 0,
+        ..wire::StateHeader::default()
     };
     assert_eq!(
         plan_catch_up(0, &seeded, false),

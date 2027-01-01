@@ -252,5 +252,232 @@ class CfUsageDailyCheckTests(unittest.TestCase):
         self.assertIn("Daily DO analytics query failed", err)
 
 
+class CfUsageMonthlyAndUtcTests(unittest.TestCase):
+    def _zero_usage(self, **overrides):
+        usage = {k: 0.0 for _, k, _, _ in cf_usage.ALLOWANCES}
+        usage.update(overrides)
+        return usage
+
+    def test_cycle_fallback_uses_utc_calendar_month(self):
+        # 2026-03-01 01:00 UTC is still Feb 28 in America/Los_Angeles,
+        # so cycle() fallback must use UTC date (March), not local date.
+        now_utc = datetime.datetime(2026, 3, 1, 1, 0, tzinfo=datetime.timezone.utc)
+        with (
+            mock.patch.object(cf_usage, "call", return_value={"errors": [{"code": 403}]}),
+            mock.patch.object(cf_usage, "utc_now", return_value=now_utc),
+        ):
+            start, end, exact = cf_usage.cycle("tok")
+        self.assertEqual(start, datetime.date(2026, 3, 1))
+        self.assertEqual(end, datetime.date(2026, 4, 1))
+        self.assertFalse(exact)
+
+    def test_compute_elapsed_days_fractional_utc_and_clamping(self):
+        start = datetime.date(2026, 12, 1)
+        end = datetime.date(2027, 1, 1)
+
+        # 07:00 UTC on day 1 -> exact 7/24 fractional day (not truncated 0 or clamped to 1).
+        elapsed, total = cf_usage.compute_elapsed_days(
+            start, end, datetime.datetime(2026, 12, 1, 7, 0, tzinfo=datetime.timezone.utc)
+        )
+        self.assertEqual(total, 31)
+        self.assertAlmostEqual(elapsed, 7.0 / 24.0, places=6)
+
+        # Mid-cycle fractional day: Dec 16 12:00 UTC -> 15.5 days.
+        elapsed, _ = cf_usage.compute_elapsed_days(
+            start, end, datetime.datetime(2026, 12, 16, 12, 0, tzinfo=datetime.timezone.utc)
+        )
+        self.assertAlmostEqual(elapsed, 15.5, places=6)
+
+        # Non-UTC timezone input is converted to UTC (Dec 15 20:00 UTC-5 == Dec 16 01:00 UTC -> 15 + 1/24).
+        est = datetime.timezone(datetime.timedelta(hours=-5))
+        elapsed, _ = cf_usage.compute_elapsed_days(
+            start, end, datetime.datetime(2026, 12, 15, 20, 0, tzinfo=est)
+        )
+        self.assertAlmostEqual(elapsed, 15.0 + 1.0 / 24.0, places=6)
+
+        # Exact cycle start (or clock slightly before start) clamps to MIN_ELAPSED_DAYS.
+        elapsed, _ = cf_usage.compute_elapsed_days(
+            start, end, datetime.datetime(2026, 12, 1, 0, 0, tzinfo=datetime.timezone.utc)
+        )
+        self.assertEqual(elapsed, cf_usage.MIN_ELAPSED_DAYS)
+
+        # Past cycle end clamps to total_days.
+        elapsed, _ = cf_usage.compute_elapsed_days(
+            start, end, datetime.datetime(2027, 1, 5, 0, 0, tzinfo=datetime.timezone.utc)
+        )
+        self.assertEqual(elapsed, 31.0)
+
+    def test_early_cycle_projection_guard_prevents_false_positive_but_fails_on_actual_cap(self):
+        start = datetime.date(2026, 12, 1)
+        end = datetime.date(2027, 1, 1)
+        # 7 hours into a 31-day cycle: 0.2917 days < 3.0 min_projection_days.
+        early_utc = datetime.datetime(2026, 12, 1, 7, 0, tzinfo=datetime.timezone.utc)
+
+        # 50k DO requests used (5% of 1M cap) projects to ~531% linearly,
+        # but early-cycle guard defers projection failure.
+        guarded = cf_usage.evaluate_monthly_budget(
+            self._zero_usage(do_requests=50_000.0),
+            start,
+            end,
+            now_utc=early_utc,
+            fail_at=80.0,
+            min_projection_days=3.0,
+        )
+        self.assertTrue(guarded["projection_guarded"])
+        self.assertFalse(guarded["failed"])
+        self.assertEqual(guarded["status"], "guarded")
+        self.assertGreater(guarded["worst_percent"], 500.0)
+        self.assertAlmostEqual(guarded["worst_used_percent"], 5.0)
+        self.assertEqual(guarded["breaches"], [])
+
+        # Actual usage already >= 80% of cap early in cycle MUST still fail.
+        actual_over = cf_usage.evaluate_monthly_budget(
+            self._zero_usage(do_requests=820_000.0),
+            start,
+            end,
+            now_utc=early_utc,
+            fail_at=80.0,
+            min_projection_days=3.0,
+        )
+        self.assertTrue(actual_over["projection_guarded"])
+        self.assertTrue(actual_over["failed"])
+        self.assertEqual(actual_over["status"], "fail")
+        self.assertEqual(actual_over["breaches"], ["do_requests"])
+
+        # Storage level >= 80% early in cycle MUST still fail.
+        storage_over = cf_usage.evaluate_monthly_budget(
+            self._zero_usage(r2_storage_gb=8.5),
+            start,
+            end,
+            now_utc=early_utc,
+            fail_at=80.0,
+            min_projection_days=3.0,
+        )
+        self.assertTrue(storage_over["failed"])
+        self.assertEqual(storage_over["breaches"], ["r2_storage_gb"])
+
+        # Once elapsed >= min_projection_days (day 3.0), linear projection enforces fail_at.
+        day3_utc = datetime.datetime(2026, 12, 4, 0, 0, tzinfo=datetime.timezone.utc)
+        enforced = cf_usage.evaluate_monthly_budget(
+            self._zero_usage(do_requests=100_000.0),  # 100k * 31 / 3 = 1.033M -> 103.3%
+            start,
+            end,
+            now_utc=day3_utc,
+            fail_at=80.0,
+            min_projection_days=3.0,
+        )
+        self.assertFalse(enforced["projection_guarded"])
+        self.assertTrue(enforced["failed"])
+        self.assertEqual(enforced["status"], "fail")
+        self.assertEqual(enforced["breaches"], ["do_requests"])
+
+    def test_main_separates_monthly_budget_and_daily_spike_statuses_in_text_and_json(self):
+        start = datetime.date(2026, 12, 1)
+        end = datetime.date(2027, 1, 1)
+        prior_7 = [f"2026-12-{d:02d}" for d in range(8, 15)]
+        ok_groups = [
+            *(make_group(day, NS_TRUST, "http", 1000) for day in prior_7),
+            make_group("2026-12-15", NS_TRUST, "http", 1200),
+        ]
+        spike_groups = [
+            *(make_group(day, NS_TRUST, "http", 1000) for day in prior_7),
+            make_group("2026-12-15", NS_TRUST, "http", 2500),
+        ]
+
+        def run_case(argv, usage, now_utc, daily_groups):
+            out, err = io.StringIO(), io.StringIO()
+            collect_calls = []
+
+            def fake_collect(tok, s, e):
+                collect_calls.append((s, e))
+                return usage, {"do_invocations_raw": {"http": int(usage["do_requests"]), "alarm": 0, "hibernation": 0}}
+
+            with (
+                mock.patch.object(sys, "argv", ["cf-usage.py", *argv]),
+                mock.patch.dict(cf_usage.os.environ, {"CLOUDFLARE_API_TOKEN": "tok"}, clear=True),
+                mock.patch.object(cf_usage, "utc_now", return_value=now_utc),
+                mock.patch.object(cf_usage, "cycle", return_value=(start, end, True)),
+                mock.patch.object(cf_usage, "collect", side_effect=fake_collect),
+                mock.patch.object(cf_usage, "collect_daily_do", return_value=daily_groups),
+                mock.patch.object(
+                    cf_usage,
+                    "daily_window",
+                    return_value=(
+                        datetime.date(2026, 12, 8),
+                        datetime.date(2026, 12, 15),
+                        [datetime.date.fromisoformat(d) for d in prior_7],
+                    ),
+                ),
+                mock.patch.object(cf_usage.time, "sleep"),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                code = cf_usage.main()
+            return code, out.getvalue(), err.getvalue(), collect_calls
+
+        # 1. Early cycle guarded + healthy daily check -> exit 0, JSON & text clearly mark guarded.
+        early_utc = datetime.datetime(2026, 12, 1, 7, 0, tzinfo=datetime.timezone.utc)
+        code, out, _, calls = run_case(
+            ["--json", "--daily-check"],
+            self._zero_usage(do_requests=50_000.0),
+            early_utc,
+            ok_groups,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [(start, datetime.date(2026, 12, 1))])
+        data = json.loads(out)
+        self.assertTrue(data["projection_guarded"])
+        self.assertFalse(data["monthly_failed"])
+        self.assertFalse(data["daily_failed"])
+        self.assertFalse(data["failed"])
+        self.assertEqual(data["monthly_budget"]["status"], "guarded")
+        self.assertEqual(data["daily_check"]["status"], "ok")
+        self.assertAlmostEqual(data["elapsed_days"], round(7.0 / 24.0, 4))
+
+        # 2. Early cycle guarded + daily spike -> exit 1 because of daily_failed ONLY (monthly stays guarded).
+        code, out, _, _ = run_case(
+            ["--daily-check"],
+            self._zero_usage(do_requests=50_000.0),
+            early_utc,
+            spike_groups,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("=== Monthly Budget ===", out)
+        self.assertIn("Monthly budget status: GUARDED", out)
+        self.assertIn("guarded", out)
+        self.assertIn("=== Daily Spike Check ===", out)
+        self.assertIn("Daily spike status: FAIL (anomalies: TrustRoom)", out)
+
+        # 3. Mid-cycle monthly breach + healthy daily check -> exit 1 with monthly_failed=True, daily_failed=False.
+        mid_utc = datetime.datetime(2026, 12, 16, 12, 0, tzinfo=datetime.timezone.utc)
+        code, out, _, _ = run_case(
+            ["--json", "--daily-check", "--fail-at", "80"],
+            self._zero_usage(do_requests=450_000.0),  # 450k * 31 / 15.5 = 900k (90%)
+            mid_utc,
+            ok_groups,
+        )
+        self.assertEqual(code, 1)
+        data = json.loads(out)
+        self.assertFalse(data["projection_guarded"])
+        self.assertTrue(data["monthly_failed"])
+        self.assertFalse(data["daily_failed"])
+        self.assertTrue(data["failed"])
+        self.assertEqual(data["monthly_budget"]["status"], "fail")
+        self.assertEqual(data["monthly_budget"]["breaches"], ["do_requests"])
+        self.assertEqual(data["daily_check"]["status"], "ok")
+        self.assertFalse(data["daily_check"]["failed"])
+
+        # 4. Text output for monthly fail + daily ok clearly separates both sections.
+        code, out, _, _ = run_case(
+            ["--daily-check", "--fail-at", "80"],
+            self._zero_usage(do_requests=450_000.0),
+            mid_utc,
+            ok_groups,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Monthly budget status: FAIL (breaches: do_requests)", out)
+        self.assertIn("Daily spike status: OK (0 anomalies)", out)
+
+
 if __name__ == "__main__":
     unittest.main()

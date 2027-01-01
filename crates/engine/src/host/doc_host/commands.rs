@@ -847,6 +847,9 @@ impl DocHost {
                 _ => {}
             }
         }
+        // User send / steer / interrupt / respond-input is an explicit state
+        // boundary: flush any deferred streaming deltas alongside the command.
+        handle.flush_chat2_sync();
         // §7 durable delivery: when another device hosts this chat, nudge its device
         // room so a cold host opens the doc and drains the queue. Fire-and-forget —
         // the command is durable in the doc either way (a host that opens the chat
@@ -965,6 +968,7 @@ impl DocHost {
             }
             return Err(err);
         }
+        handle.flush_chat2_sync();
         self.nudge_remote_host(chat_id);
         Ok(retry_id)
     }

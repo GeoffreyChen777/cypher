@@ -5,8 +5,11 @@ import {
   appendRow,
   CHECKPOINT_BLOB,
   commitCheckpoint,
+  createChatLogCache,
   ensureChatLog,
   FRONTIER_BLOB,
+  getMeta,
+  hasLegacyRowsIndex,
   headSeq,
   logStats,
   MAX_ROW_BYTES,
@@ -143,6 +146,52 @@ describe("chat2 log on real DO SQLite", () => {
       }
       expect(headSeq(sql)).toBe(200);
       expect(seqFloor(sql)).toBe(200);
+    });
+  });
+
+  it("W3-2: creates rows without UNIQUE(batch_id), skips meta:headSeq writes, and lazily migrates legacy tables", async () => {
+    await inRoom("w32-no-unique", (sql) => {
+      const blobs = createBlobStore(sql);
+      const cache = createChatLogCache();
+      expect(hasLegacyRowsIndex(sql)).toBe(false);
+      expect(appendRow(sql, "dev-a", "b1", bytesOf(16, 1), 10, cache)).toEqual({ ok: true, seq: 1, dup: false });
+      expect(appendRow(sql, "dev-a", "b2", bytesOf(16, 2), 11, cache)).toEqual({ ok: true, seq: 2, dup: false });
+      expect(getMeta(sql, "headSeq")).toBeUndefined();
+      // Fresh cache simulates DO hibernation: headSeq and batchId dedupe both recover losslessly.
+      const afterHibernation = createChatLogCache();
+      expect(headSeq(sql, afterHibernation)).toBe(2);
+      expect(appendRow(sql, "dev-a", "b1", bytesOf(16, 1), 99, afterHibernation)).toEqual({ ok: true, seq: 1, dup: true });
+      // After full checkpoint prunes rows to empty, headSeq still recovers from seqFloor across hibernation.
+      expect(commitCheckpoint(sql, blobs, 2, bytesOf(4, 1), bytesOf(32, 1), 100, afterHibernation).ok).toBe(true);
+      expect(headSeq(sql, createChatLogCache())).toBe(2);
+    });
+
+    // Legacy table with UNIQUE(batch_id) autoindex migrates lazily once checkpoint empties rows.
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("chat-w32-legacy-migrate"));
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      const blobs = createBlobStore(sql);
+      sql.exec(
+        "CREATE TABLE rows (seq INTEGER PRIMARY KEY, device TEXT NOT NULL, batch_id TEXT NOT NULL UNIQUE, bytes BLOB NOT NULL, received_at INTEGER NOT NULL)"
+      );
+      sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      expect(hasLegacyRowsIndex(sql)).toBe(true);
+      const cache = createChatLogCache();
+      appendRow(sql, "dev-a", "b1", bytesOf(16, 1), 10, cache);
+      appendRow(sql, "dev-a", "b2", bytesOf(16, 2), 11, cache);
+      // Partial prune leaves rows non-empty -> table not dropped yet, remaining batchId still dedupes.
+      expect(commitCheckpoint(sql, blobs, 1, bytesOf(4, 1), bytesOf(32, 1), 100, cache)).toEqual({
+        ok: true, seqFloor: 1, pruned: 1
+      });
+      expect(hasLegacyRowsIndex(sql)).toBe(true);
+      expect(appendRow(sql, "dev-a", "b2", bytesOf(16, 2), 12, cache)).toEqual({ ok: true, seq: 2, dup: true });
+      // Full prune empties rows -> lazily recreates rows without UNIQUE(batch_id).
+      expect(commitCheckpoint(sql, blobs, 2, bytesOf(4, 2), bytesOf(32, 2), 200, cache)).toEqual({
+        ok: true, seqFloor: 2, pruned: 1
+      });
+      expect(hasLegacyRowsIndex(sql)).toBe(false);
+      expect(appendRow(sql, "dev-a", "b3", bytesOf(16, 3), 201, cache)).toEqual({ ok: true, seq: 3, dup: false });
+      expect(headSeq(sql, createChatLogCache())).toBe(3);
     });
   });
 });

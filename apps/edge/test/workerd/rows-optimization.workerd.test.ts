@@ -10,10 +10,13 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
 import { ChatRoom } from "../../src/chat/chat-room";
+import { hasLegacyRowsIndex } from "../../src/chat/chat-log";
 import { RegistryRoom } from "../../src/registry/registry-room";
+import { PushDevice } from "../../src/notifications/push-device";
 import { encodeFrame, FRAME } from "../../src/chat/chat-frames";
+import type { PushMessage } from "../../src/notifications/apns";
 import { AUTH_USER_HEADER, type Env } from "../../src/env";
-import { peer } from "./support";
+import { APNS_TEST_ENV, peer } from "./support";
 
 /** Counts billed writes: SQL rows plus alarm API calls, which never reach
  * `storage.sql` and so are invisible to a SQL-only proxy. */
@@ -290,5 +293,362 @@ it("T1.3: alarm() re-reads the stored alarm instead of assuming it was cleared",
     } finally {
       await state.storage.deleteAlarm();
     }
+  });
+});
+
+// ── W3-1 activity lease out of SQLite ──────────────────────────────────────
+
+it("W3-1: periodic activity refreshes over WS presence, WS notify, and HTTP incur 0 SQLite writes", async () => {
+  await runInDurableObject(env.TEST_LOG.get(env.TEST_LOG.idFromName("w31-zero-writes")), async (_, state) => {
+    const p = peer("mac-1");
+    const m = writes(state, [p.ws]);
+    const room = new RegistryRoom(m.context, { ...APNS_TEST_ENV, PUSH_DEVICES: {} } as unknown as Env);
+    await room.webSocketMessage(p.ws, JSON.stringify({
+      t: "hello", cursor: null, device: "mac-1", caps: ["notify"]
+    }));
+    await m.settle();
+    m.take();
+
+    // 1. WS presence piggyback refresh -> 0 SQLite writes.
+    await room.webSocketMessage(p.ws, JSON.stringify({
+      t: "presence", at: Date.now(),
+      activity: { clientId: "mac-1", platform: "desktop", foreground: true, sequence: 1, interactionAgeMs: 0, chatId: "chat-a" }
+    }));
+    // 2. WS notify path: "activity" -> 0 SQLite writes.
+    await room.webSocketMessage(p.ws, JSON.stringify({
+      t: "notify", id: "act-2", path: "activity",
+      body: { clientId: "mac-1", platform: "desktop", foreground: true, sequence: 2, interactionAgeMs: 0, chatId: "chat-a" }
+    }));
+    await m.settle();
+    expect(m.take()).toEqual({});
+
+    // 3. HTTP POST /notifications/activity -> 0 notify_kv writes on first call
+    //    (ignoring the one-time room `chatWipeBackfill` marker) and strictly 0
+    //    SQLite writes on every subsequent HTTP activity refresh.
+    const firstHttp = await room.fetch(req("/notifications/activity", "POST", JSON.stringify({
+      clientId: "http-desk", platform: "desktop", foreground: true, sequence: 1, interactionAgeMs: 0, chatId: "chat-b"
+    })));
+    expect(firstHttp.status).toBe(200);
+    await m.settle();
+    const firstHttpCounts = m.take();
+    expect(firstHttpCounts["INSERT:notify_kv"]).toBeUndefined();
+
+    const secondHttp = await room.fetch(req("/notifications/activity", "POST", JSON.stringify({
+      clientId: "http-desk", platform: "desktop", foreground: true, sequence: 2, interactionAgeMs: 0, chatId: "chat-b"
+    })));
+    expect(secondHttp.status).toBe(200);
+    await m.settle();
+    expect(m.take()).toEqual({});
+  });
+});
+
+// ── W3-2 per-push meta & index write amplification ─────────────────────────
+
+it("W3-2: RegistryRoom skips meta:seq on pushes, recovers seq across hibernation, and persists seq on tombstone GC and /reset", async () => {
+  await runInDurableObject(env.TEST_LOG.get(env.TEST_LOG.idFromName("w32-registry-seq")), async (_, state) => {
+    const t0 = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(t0);
+    const m = writes(state);
+    const room = new RegistryRoom(m.context, {
+      BLOBS: { put: async () => {} },
+      NOTIFICATIONS_ENABLED: "false"
+    } as unknown as Env);
+    m.take();
+    try {
+      for (let i = 0; i < 4; i++) expect((await registryPush(room, i)).status).toBe(200);
+      await m.settle();
+      const counts = m.take();
+      expect(counts["INSERT:meta:seq"]).toBeUndefined();
+      expect(counts["INSERT:rows"]).toBeGreaterThan(0);
+
+      // Hibernation: fresh instance recovers seq = 4 from MAX(rows.seq) without meta:seq.
+      const afterHibernation = new RegistryRoom(m.context, {
+        BLOBS: { put: async () => {} },
+        NOTIFICATIONS_ENABLED: "false"
+      } as unknown as Env);
+      const stats1 = await (await afterHibernation.fetch(req("/stats"))).json() as { seq: number };
+      expect(stats1.seq).toBe(4);
+
+      // Push a tombstone as the highest-seq row (seq = 5).
+      const delRes = await afterHibernation.fetch(req("/push?device=host", "POST", JSON.stringify({
+        batch: "del-1",
+        ops: [{
+          kind: "sessions", id: "tomb", op: "delete",
+          hlc: `${String(t0).padStart(13, "0")}-000001-host`
+        }]
+      })));
+      expect(delRes.status).toBe(200);
+      expect(((await delRes.json()) as { seq: number }).seq).toBe(5);
+      await m.settle();
+      m.take();
+
+      // Advance past 30-day tombstone retention and trigger alarm -> GC purges seq=5 tombstone
+      // and persists meta:seq = "5" so seq never regresses back to 4 across hibernation.
+      clock.mockReturnValue(t0 + 31 * 24 * 60 * 60 * 1000);
+      await afterHibernation.alarm();
+      await m.settle();
+      const gcCounts = m.take();
+      expect(gcCounts["INSERT:meta:seq"]).toBeGreaterThan(0);
+
+      const postGc = new RegistryRoom(m.context, { NOTIFICATIONS_ENABLED: "false" } as Env);
+      const stats2 = await (await postGc.fetch(req("/stats"))).json() as { seq: number; gcFloor: number; tombstones: number };
+      expect(stats2.tombstones).toBe(0);
+      expect(stats2.gcFloor).toBe(5);
+      expect(stats2.seq).toBe(5);
+
+      // Next push advances monotonically to 6.
+      expect(((await (await registryPush(postGc, 99)).json()) as { seq: number }).seq).toBe(6);
+
+      // /reset resets seq to 0 and persists meta:seq = "0".
+      m.take();
+      expect((await postGc.fetch(req("/reset", "POST"))).status).toBe(200);
+      await m.settle();
+      expect(m.take()["INSERT:meta:seq"]).toBeGreaterThan(0);
+      const postReset = new RegistryRoom(m.context, { NOTIFICATIONS_ENABLED: "false" } as Env);
+      expect(((await (await postReset.fetch(req("/stats"))).json()) as { seq: number }).seq).toBe(0);
+    } finally {
+      clock.mockRestore();
+      await state.storage.deleteAlarm();
+    }
+  });
+});
+
+it("W3-2: ChatRoom drops per-push rowsWritten to 1 (no meta:headSeq, no UNIQUE index) and lazily migrates legacy tables", async () => {
+  // 1. Fresh room: 0 meta:headSeq writes and exactly 1 rowsWritten per push.
+  await runInDurableObject(env.TEST_LOG.get(env.TEST_LOG.idFromName("w32-chat-fresh")), async (_, state) => {
+    const host = peer("host"), m = writes(state, [host.ws]);
+    const room = new ChatRoom(m.context, {} as Env);
+    state.storage.sql.exec("INSERT INTO meta(key,value) VALUES('owner','u')");
+    try {
+      expect(hasLegacyRowsIndex(state.storage.sql)).toBe(false);
+      // Warm up backupDirty on push 0.
+      await push(room, host.ws, "b0");
+      await m.settle();
+      m.take();
+
+      for (let i = 1; i <= 5; i++) await push(room, host.ws, `b${i}`);
+      await m.settle();
+      const counts = m.take();
+      expect(counts["INSERT:meta:headSeq"]).toBeUndefined();
+      expect(counts["INSERT:rows"]).toBe(5); // 1 row written per push (no UNIQUE autoindex)
+
+      // Duplicate replay hits in-memory batchId map -> 0 SQLite writes.
+      await push(room, host.ws, "b3");
+      await m.settle();
+      expect(m.take()).toEqual({});
+
+      // Hibernation: fresh instance recovers headSeq = 6 and exact dedupe from SQLite.
+      const second = new ChatRoom(m.context, {} as Env);
+      await push(second, host.ws, "b3");
+      await m.settle();
+      expect(m.take()).toEqual({});
+      await push(second, host.ws, "b6");
+      await m.settle();
+      const stats = await (await second.fetch(req("/stats"))).json() as { headSeq: number; rowCount: number };
+      expect(stats.headSeq).toBe(7);
+      expect(stats.rowCount).toBe(7);
+
+      // /reset invalidates cached headSeq & batchId map so b0 can be pushed fresh at seq 1.
+      expect((await second.fetch(req("/reset", "POST"))).status).toBe(200);
+      state.storage.sql.exec("INSERT INTO meta(key,value) VALUES('owner','u')");
+      await push(second, host.ws, "b0");
+      await m.settle();
+      const afterReset = await (await second.fetch(req("/stats"))).json() as { headSeq: number; rowCount: number };
+      expect(afterReset).toMatchObject({ headSeq: 1, rowCount: 1 });
+
+      // /internal/wipe + reopen invalidates caches cleanly too.
+      expect((await second.fetch(new Request("https://test/internal/wipe", { method: "POST" }))).status).toBe(200);
+      expect((await second.fetch(new Request("https://test/rows?device=host&batchId=b0", {
+        method: "POST",
+        headers: { [AUTH_USER_HEADER]: "u" },
+        body: new Uint8Array([42])
+      }))).status).toBe(200);
+      const afterWipe = await (await second.fetch(req("/stats"))).json() as { headSeq: number; rowCount: number };
+      expect(afterWipe).toMatchObject({ headSeq: 1, rowCount: 1 });
+    } finally {
+      await m.settle();
+      await state.storage.deleteAlarm();
+    }
+  });
+
+  // 2. Legacy table with UNIQUE(batch_id): pays 2 rowsWritten before checkpoint, 1 after lazy migration.
+  await runInDurableObject(env.TEST_LOG.get(env.TEST_LOG.idFromName("w32-chat-legacy")), async (_, state) => {
+    const host = peer("host"), m = writes(state, [host.ws]);
+    state.storage.sql.exec(
+      "CREATE TABLE rows (seq INTEGER PRIMARY KEY, device TEXT NOT NULL, batch_id TEXT NOT NULL UNIQUE, bytes BLOB NOT NULL, received_at INTEGER NOT NULL)"
+    );
+    state.storage.sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    state.storage.sql.exec("INSERT INTO meta(key,value) VALUES('owner','u')");
+    const room = new ChatRoom(m.context, {} as Env);
+    try {
+      expect(hasLegacyRowsIndex(state.storage.sql)).toBe(true);
+
+      // Push b0 (warms backupDirty) + b1 -> verify legacy table writes 2 rows per INSERT (row + UNIQUE index).
+      await push(room, host.ws, "b0");
+      await m.settle();
+      m.take();
+      await push(room, host.ws, "b1");
+      await m.settle();
+      expect(m.take()["INSERT:rows"]).toBe(2);
+
+      // Checkpoint covering all rows prunes rows to empty and lazily drops the UNIQUE index.
+      const ckRes = await room.fetch(new Request("https://test/checkpoint?seqCovered=2", {
+        method: "POST",
+        headers: { [AUTH_USER_HEADER]: "u", "x-chat2-frontier": "" },
+        body: new Uint8Array([9, 8, 7])
+      }));
+      expect(ckRes.status).toBe(200);
+      expect(hasLegacyRowsIndex(state.storage.sql)).toBe(false);
+      await m.settle();
+      m.take();
+
+      // Subsequent push after migration pays only 1 rowsWritten!
+      await push(room, host.ws, "b2");
+      await m.settle();
+      const afterCounts = m.take();
+      expect(afterCounts["INSERT:meta:headSeq"]).toBeUndefined();
+      expect(afterCounts["INSERT:rows"]).toBe(1);
+      const stats = await (await room.fetch(req("/stats"))).json() as { headSeq: number; seqFloor: number; rowCount: number };
+      expect(stats).toMatchObject({ headSeq: 3, seqFloor: 2, rowCount: 1 });
+    } finally {
+      await m.settle();
+      await state.storage.deleteAlarm();
+    }
+  });
+});
+
+// ── W3-3 PushDevice write cut ──────────────────────────────────────────────
+
+it("W3-3: PushDevice deduplicates deliveries in memory with 0 delivery storage ops and preserves badge monotonicity across hibernation", async () => {
+  await runInDurableObject(env.TEST_LOG.get(env.TEST_LOG.idFromName("w33-push-device")), async (_, state) => {
+    let puts = 0;
+    let deletes = 0;
+    let lists = 0;
+    const wrapTx = (tx: DurableObjectTransaction): DurableObjectTransaction =>
+      new Proxy(tx, {
+        get(target, key) {
+          if (key === "put") {
+            return (...args: unknown[]) => {
+              puts += 1;
+              return (target.put as (...a: unknown[]) => Promise<void>)(...args);
+            };
+          }
+          if (key === "delete") {
+            return (...args: unknown[]) => {
+              deletes += 1;
+              return (target.delete as (...a: unknown[]) => Promise<boolean>)(...args);
+            };
+          }
+          const value = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+      });
+    const storage = new Proxy(state.storage, {
+      get(target, key) {
+        if (key === "put") {
+          return (...args: unknown[]) => {
+            puts += 1;
+            return (target.put as (...a: unknown[]) => Promise<void>)(...args);
+          };
+        }
+        if (key === "delete") {
+          return (...args: unknown[]) => {
+            deletes += 1;
+            return (target.delete as (...a: unknown[]) => Promise<boolean>)(...args);
+          };
+        }
+        if (key === "list") {
+          return (...args: unknown[]) => {
+            lists += 1;
+            return (target.list as (...a: unknown[]) => Promise<Map<string, unknown>>)(...args);
+          };
+        }
+        if (key === "transaction") {
+          return (closure: (tx: DurableObjectTransaction) => Promise<unknown>) =>
+            target.transaction((tx) => closure(wrapTx(tx)));
+        }
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    });
+    const ctx = new Proxy(state, {
+      get(target, key) {
+        if (key === "storage") return storage;
+        const value = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    }) as DurableObjectState;
+
+    const sent: PushMessage[] = [];
+    const apnsEnv = {
+      APNS_SENDER: {
+        fetch: async (r: Request) => {
+          sent.push((await r.json() as { message: PushMessage }).message);
+          return Response.json({ result: "sent" });
+        }
+      }
+    } as unknown as Env;
+
+    const device = new PushDevice(ctx, apnsEnv);
+    const scope = "a".repeat(64);
+    const post = (d: PushDevice, path: string, body: unknown) =>
+      d.fetch(new Request(`https://push${path}`, { method: "POST", body: JSON.stringify(body) }));
+    const reg = await (await post(device, "/register", {
+      scope, installationId: "phone", epoch: 1, token: "0".repeat(64), environment: "production"
+    })).json() as { lease: string };
+
+    puts = 0; deletes = 0; lists = 0;
+    const baseMsg = {
+      scope, chatId: "c1", projectId: "p1", kind: "completed" as const, expires: Date.now() + 60_000
+    };
+
+    // 1. Alert without badge: 0 storage puts, 0 deletes, 0 lists!
+    const id1 = crypto.randomUUID();
+    expect(await (await post(device, "/send", { scope, lease: reg.lease, message: { ...baseMsg, id: id1 } })).json())
+      .toEqual({ sent: true });
+    expect({ puts, deletes, lists }).toEqual({ puts: 0, deletes: 0, lists: 0 });
+    expect(sent).toHaveLength(1);
+
+    // 2. Duplicate message id deduped in memory: 0 APNs calls, 0 storage ops.
+    expect(await (await post(device, "/send", { scope, lease: reg.lease, message: { ...baseMsg, id: id1 } })).json())
+      .toEqual({ sent: true });
+    expect(sent).toHaveLength(1);
+    expect({ puts, deletes, lists }).toEqual({ puts: 0, deletes: 0, lists: 0 });
+
+    // 3. Advancing badge (rev 2, count 0): exactly 1 storage put (badge), 0 delivery writes/lists/deletes.
+    expect(await (await post(device, "/send", {
+      scope, lease: reg.lease,
+      message: { ...baseMsg, id: crypto.randomUUID(), badgeCount: 0, badgeRevision: 2 }
+    })).json()).toEqual({ sent: true });
+    expect({ puts, deletes, lists }).toEqual({ puts: 1, deletes: 0, lists: 0 });
+
+    // 4. Same badgeRevision (rev 2, count 0) on another message: 0 storage puts!
+    puts = 0;
+    expect(await (await post(device, "/send", {
+      scope, lease: reg.lease,
+      message: { ...baseMsg, id: crypto.randomUUID(), badgeCount: 0, badgeRevision: 2 }
+    })).json()).toEqual({ sent: true });
+    expect({ puts, deletes, lists }).toEqual({ puts: 0, deletes: 0, lists: 0 });
+
+    // 5. Higher revision with SAME count (rev 4, count 0): MUST persist rev 4 so a
+    //    delayed rev 3 (count 1) arriving after DO hibernation cannot overwrite count 0!
+    puts = 0;
+    expect(await (await post(device, "/send", {
+      scope, lease: reg.lease,
+      message: { ...baseMsg, id: crypto.randomUUID(), badgeCount: 0, badgeRevision: 4 }
+    })).json()).toEqual({ sent: true });
+    expect(puts).toBe(1);
+
+    // Simulate DO hibernation (fresh PushDevice instance over same storage).
+    const afterHibernation = new PushDevice(ctx, apnsEnv);
+    puts = 0;
+    expect(await (await post(afterHibernation, "/send", {
+      scope, lease: reg.lease,
+      message: { ...baseMsg, id: crypto.randomUUID(), badgeCount: 1, badgeRevision: 3 }
+    })).json()).toEqual({ sent: true });
+    expect({ puts, deletes, lists }).toEqual({ puts: 0, deletes: 0, lists: 0 });
+    expect(sent.at(-1)).toMatchObject({ badgeCount: 0, badgeRevision: 4 });
+    // Verify no `delivery:*` keys were ever written to durable storage.
+    expect((await state.storage.list({ prefix: "delivery:" })).size).toBe(0);
   });
 });

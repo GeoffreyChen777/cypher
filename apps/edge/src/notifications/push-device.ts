@@ -34,8 +34,44 @@ interface Registration {
   scope: string; installationId: string; epoch: number; lease: string; active: boolean;
   token: string; environment: "development" | "production"; retired: string[];
 }
+
+const DELIVERY_TTL_MS = 86_400_000;
+const DELIVERY_INFLIGHT_MS = 20_000;
+const MAX_DELIVERIES = 512;
+
 export class PushDevice implements DurableObject {
+  /** Bounded in-memory delivery dedupe (`message.id -> { state, at }`, cap 512,
+   * 24h TTL). Moving `delivery:*` out of DO storage cuts 2 writes + 1 list +
+   * 1 delete per `/send` while APNs collapse-id + iOS seen-event cache cover
+   * rare cross-hibernation retries (W3-3). */
+  private readonly deliveries = new Map<string, { state: string; at: number }>();
+
   constructor(private ctx: DurableObjectState, private env: Env) {}
+
+  private getDelivery(id: string, now: number): { state: string; at: number } | undefined {
+    const entry = this.deliveries.get(id);
+    if (!entry) return undefined;
+    if (now - entry.at >= DELIVERY_TTL_MS) {
+      this.deliveries.delete(id);
+      return undefined;
+    }
+    return entry;
+  }
+
+  private setDelivery(id: string, state: string, now: number): void {
+    // Refresh insertion order so cap eviction always drops the oldest entries.
+    this.deliveries.delete(id);
+    this.deliveries.set(id, { state, at: now });
+    const cutoff = now - DELIVERY_TTL_MS;
+    for (const [key, entry] of this.deliveries) {
+      if (entry.at < cutoff) this.deliveries.delete(key);
+    }
+    while (this.deliveries.size > MAX_DELIVERIES) {
+      const oldest = this.deliveries.keys().next().value;
+      if (oldest === undefined) break;
+      this.deliveries.delete(oldest);
+    }
+  }
   fetch(request: Request): Promise<Response> {
     // Do not hold blockConcurrencyWhile across Apple's external fetch:
     // Cloudflare can suspend outbound I/O while a DO input gate is held,
@@ -97,15 +133,22 @@ export class PushDevice implements DurableObject {
         !["completed", "failed", "input", "badge"].includes(message.kind) ||
         ((message.kind === "badge" || message.badgeCount !== undefined || message.badgeRevision !== undefined) &&
           !validBadge(message)) || !validAlertFields(message)) return json({ error: "invalid" }, 400);
-    const key = `delivery:${message.id}`;
-    const previous = await this.ctx.storage.get<{ state: string; at: number }>(key);
+    const now = Date.now();
+    const previous = this.getDelivery(message.id, now);
     if (previous?.state === "sent") return json({ sent: true });
-    if (previous?.state === "sending" && Date.now() - previous.at < 20_000) return json({ retry: true });
-    if (message.expires <= Date.now()) return json({ permanent: true });
+    if (previous?.state === "sending" && now - previous.at < DELIVERY_INFLIGHT_MS) return json({ retry: true });
+    if (message.expires <= now) return json({ permanent: true });
     if (message.badgeCount !== undefined) {
       const incoming = message;
-      // Normalize reordered requests against this token's latest account
-      // snapshot. A read (count=0) must not be overwritten by an older retry.
+      // Strict cross-hibernation badge monotonicity invariant (W3-3):
+      // - When `(scope, lease)` matches and `latest.badgeRevision >= incoming.badgeRevision`,
+      //   skip `tx.put("badge", ...)` (0 SQLite writes) and normalize `message`
+      //   to `latest` so reordered older retries cannot overwrite a newer badge.
+      // - Whenever `badgeRevision` strictly advances (or `badge` is absent /
+      //   bound to a prior scope or lease), persist `next` even if `badgeCount`
+      //   matches `latest.badgeCount`: otherwise a delayed intermediate revision
+      //   (e.g., rev 3 count=1 arriving after rev 4 count=0 and a DO hibernation)
+      //   would see the stale stored rev 2 and overwrite count=0 with count=1.
       const snapshot = await this.ctx.storage.transaction(async tx => {
         const registration = await tx.get<Registration>("registration");
         if (!registration?.active || registration.lease !== current.lease || registration.scope !== current.scope) return null;
@@ -121,7 +164,7 @@ export class PushDevice implements DurableObject {
       if (!snapshot) return json({ permanent: true });
       message = { ...message, ...snapshot };
     }
-    await this.ctx.storage.put(key, { state: "sending", at: Date.now() });
+    this.setDelivery(message.id, "sending", Date.now());
     // The actual Apple connection runs in a normal Worker entrypoint through
     // a same-script service binding, not in Durable Object execution context.
     const response = await this.env.APNS_SENDER?.fetch(new Request("https://apns.internal/send", {
@@ -132,16 +175,12 @@ export class PushDevice implements DurableObject {
     const result = response && await response.json().catch(() => ({ result: "retry" })) as { result?: string } | undefined;
     const outcome = result?.result === "sent" || result?.result === "invalid"
       ? result.result : "retry";
-    await this.ctx.storage.put(key, { state: outcome, at: Date.now() });
+    this.setDelivery(message.id, outcome, Date.now());
     if (outcome === "invalid") {
       // A re-registration may have happened while APNs was responding.
       const latest = await this.ctx.storage.get<Registration>("registration");
       if (latest?.lease === current.lease) await this.ctx.storage.put("registration", { ...latest, token: "", active: false });
     }
-    const deliveries = await this.ctx.storage.list<{ at: number }>({ prefix: "delivery:" });
-    const expired = [...deliveries].filter(([, v]) => v.at < Date.now() - 86_400_000).map(([k]) => k);
-    if (deliveries.size > 512) expired.push(...[...deliveries].slice(0, deliveries.size - 512).map(([k]) => k));
-    if (expired.length) await this.ctx.storage.delete([...new Set(expired)]);
     return json(outcome === "sent" ? { sent: true } : outcome === "invalid" ? { permanent: true } : { retry: true });
   }
 }

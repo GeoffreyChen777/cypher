@@ -873,3 +873,301 @@ async fn expedite_relay_probes_respects_focus_vs_wake_scopes() {
         "focus probe must not wake sweep when only >= 1h offline peers exist"
     );
 }
+
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !cond() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::task::yield_now().await;
+    }
+}
+
+/// W3-5 + W3-1: in relaxed `conn_presence` mode (`!legacy_peers`), idle /
+/// background periodic presence beats relax to 120s, while an active desktop
+/// foreground chat lease refresh (`foreground: true, chatId: Some(...)`) is
+/// still sent on the 15s tick so Edge's 45s `ACTIVITY_LEASE_MS` stays renewed.
+#[tokio::test]
+async fn conn_presence_relaxes_idle_beats_to_120s_while_renewing_foreground_activity() {
+    use std::time::Duration;
+
+    let server = cypher_sync::registry::mock_server::MockRegistryServer::start().await;
+    let activity = crate::host::viewport_activity::ViewportActivity::default();
+    let dir = tempfile::tempdir().unwrap();
+    let edge_http = server.url().replacen("ws://", "http://", 1);
+    let host = WorkspaceHost::open(
+        Arc::new(DocsStore::open(dir.path()).unwrap()),
+        WorkspaceHostConfig {
+            device_id: "mac-a".into(),
+            device_name: "Mac A".into(),
+            platform: "macos".into(),
+            org_id: "org".into(),
+            user_id: "user".into(),
+            edge: Some(
+                crate::host::doc_host::EdgeConfig::with_static_token(edge_http, "tok")
+                    .with_viewport_activity(activity.clone()),
+            ),
+            allow_device_rejoin: false,
+        },
+    )
+    .unwrap();
+    wait_for("relaxed conn_presence negotiated", || {
+        host.connected() && host.presence_mode().is_relaxed()
+    })
+    .await;
+    wait_for("initial connect presence beat received", || {
+        !server.presence_frames().is_empty()
+    })
+    .await;
+
+    let base_instant = super::lock(&host.inner.last_presence_beat)
+        .expect("initial beat stamped last_presence_beat");
+    let before = server.presence_frames().len();
+
+    // Idle ticks at +15s..+105s emit 0 beats under relaxed conn_presence.
+    for secs in [15, 30, 45, 60, 75, 90, 105] {
+        assert!(
+            !host
+                .inner
+                .periodic_presence_tick(base_instant + Duration::from_secs(secs)),
+            "idle relaxed beat must not fire at +{secs}s"
+        );
+    }
+
+    // At +120s, the safety beat fires.
+    assert!(
+        host.inner
+            .periodic_presence_tick(base_instant + Duration::from_secs(120)),
+        "relaxed safety beat must fire at +120s"
+    );
+    wait_for("120s safety beat reached server", || {
+        server.presence_frames().len() == before + 1
+    })
+    .await;
+
+    // Desktop foreground chat activity: transition beats immediately, then
+    // periodic 15s refresh (new sequence) beats within 15s to renew the 45s lease.
+    assert!(activity.record(serde_json::json!({
+        "clientId": "ui-1", "sequence": 1, "platform": "desktop",
+        "foreground": true, "interactionAgeMs": 0, "chatId": "chat-fg"
+    })));
+    assert!(activity.beat_now());
+    wait_for("foreground transition beat reached server", || {
+        server.presence_frames().len() == before + 2
+    })
+    .await;
+    let after_fg_transition = super::lock(&host.inner.last_presence_beat).unwrap();
+
+    // Periodic foreground refresh (seq=2) is NOT a transition, so periodic tick
+    // carries it on the 15s cadence instead of waiting 120s.
+    assert!(!activity.record(serde_json::json!({
+        "clientId": "ui-1", "sequence": 2, "platform": "desktop",
+        "foreground": true, "interactionAgeMs": 0, "chatId": "chat-fg"
+    })));
+    assert!(
+        host.inner
+            .periodic_presence_tick(after_fg_transition + Duration::from_secs(15)),
+        "unsent foreground chat refresh must fire within 15s (< 45s ACTIVITY_LEASE_MS)"
+    );
+    wait_for("foreground lease refresh reached server", || {
+        server.presence_frames().len() == before + 3
+    })
+    .await;
+    assert_eq!(
+        server.presence_frames().last().unwrap().2.as_ref().unwrap()["sequence"],
+        2
+    );
+
+    // Without a newer sequence (or once backgrounded), ticks relax back to 120s.
+    let after_refresh = super::lock(&host.inner.last_presence_beat).unwrap();
+    assert!(
+        !host
+            .inner
+            .periodic_presence_tick(after_refresh + Duration::from_secs(15)),
+        "already-sent sequence must not re-beat at +15s"
+    );
+    assert!(activity.record(serde_json::json!({
+        "clientId": "ui-1", "sequence": 3, "platform": "desktop",
+        "foreground": false, "interactionAgeMs": 0, "chatId": "chat-fg"
+    })));
+    assert!(activity.beat_now());
+    wait_for("background transition beat reached server", || {
+        server.presence_frames().len() == before + 4
+    })
+    .await;
+    let after_bg = super::lock(&host.inner.last_presence_beat).unwrap();
+    assert!(
+        !host
+            .inner
+            .periodic_presence_tick(after_bg + Duration::from_secs(60)),
+        "backgrounded desktop relaxes back to 120s"
+    );
+
+    host.disconnect_edge();
+}
+
+/// W3-5: 180s freshness window (and relay-probe suppression), immediate
+/// offline on `presence_gone`, immediate beat + 15s/45s fallback when a legacy
+/// peer joins, and backwards compatibility with an older Edge omitting
+/// `connPresence` / `legacyPeers`.
+#[tokio::test]
+async fn conn_presence_handles_180s_freshness_immediate_gone_legacy_peer_flip_and_old_edge() {
+    use futures::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let server = cypher_sync::registry::mock_server::MockRegistryServer::start().await;
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let host_a = open_host(dir_a.path(), "mac-a", false);
+    let host_b = open_host(dir_b.path(), "mac-b", false);
+
+    host_a.connect_registry_url(&server.url());
+    host_b.connect_registry_url(&server.url());
+    wait_for("both hosts relaxed and seeing each other", || {
+        host_a.connected()
+            && host_b.connected()
+            && host_a.presence_mode().is_relaxed()
+            && host_a.device_online("mac-b")
+    })
+    .await;
+
+    // Seed mac-b device row with a brand-new boot timestamp so we also test
+    // that `presence_gone` clamps recent boot rows offline for UI consumers.
+    host_a
+        .mutate(|doc| {
+            doc.upsert_device(&Device {
+                id: "mac-b".into(),
+                name: "Mac B".into(),
+                platform: "macos".into(),
+                last_seen_at: Some(Utc::now()),
+                created_at: None,
+                version: None,
+            })
+        })
+        .unwrap();
+
+    // 100s-old cached presence (> 45s legacy window, < 180s relaxed safety TTL):
+    // mac-b remains online, overlay keeps UI last_seen_at fresh, and relay
+    // probe does NOT issue spurious /device/status requests.
+    let aged = crate::util::now_ms() - 100_000;
+    super::lock(&host_a.inner.presence_seen).insert("mac-b".into(), aged);
+    assert!(host_a.device_online("mac-b"));
+    assert!(
+        host_a
+            .inner
+            .relay_probe_candidates(tokio::time::Instant::now())
+            .is_empty(),
+        "100s-old relaxed peer must not trigger relay HTTP probes"
+    );
+    let mut devices = host_a.read_devices().unwrap();
+    host_a.inner.overlay_presence(&mut devices);
+    let mac_b = devices.iter().find(|d| d.id == "mac-b").unwrap();
+    assert!(
+        Utc::now()
+            .signed_duration_since(mac_b.last_seen_at.unwrap())
+            .num_seconds()
+            <= 5,
+        "relaxed live peer keeps fresh overlay timestamp for 70s UI gate"
+    );
+
+    // Host B disconnects -> `presence_gone` marks mac-b offline IMMEDIATELY.
+    host_b.disconnect_edge();
+    wait_for("mac-b marked offline immediately on presence_gone", || {
+        !host_a.device_online("mac-b")
+    })
+    .await;
+    let mut devices = host_a.read_devices().unwrap();
+    host_a.inner.overlay_presence(&mut devices);
+    let mac_b = devices.iter().find(|d| d.id == "mac-b").unwrap();
+    assert!(
+        Utc::now()
+            .signed_duration_since(mac_b.last_seen_at.unwrap())
+            .num_seconds()
+            > 70,
+        "presence_gone must clamp recent boot timestamp past the 70s UI gate"
+    );
+
+    // A legacy peer (no conn_presence cap) joins -> host_a flips legacyPeers -> true,
+    // immediately sends a presence beat, and reverts periodic ticks to 15s + 45s TTL.
+    let beats_before_legacy = server
+        .presence_frames()
+        .iter()
+        .filter(|(d, _, _)| d == "mac-a")
+        .count();
+    let (mut legacy_ws, _) = tokio_tungstenite::connect_async(&server.url())
+        .await
+        .unwrap();
+    legacy_ws
+        .send(WsMessage::Text(
+            serde_json::json!({
+                "t": "hello", "cursor": null, "device": "old-mac", "caps": ["trust"]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        let msg = legacy_ws.next().await.unwrap().unwrap();
+        if let WsMessage::Text(text) = msg {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if v["t"] == "state" {
+                break;
+            }
+        }
+    }
+    wait_for(
+        "host_a flips legacyPeers=true and beats immediately",
+        || {
+            host_a.presence_mode().legacy_peers
+                && server
+                    .presence_frames()
+                    .iter()
+                    .filter(|(d, _, _)| d == "mac-a")
+                    .count()
+                    > beats_before_legacy
+        },
+    )
+    .await;
+    // Under legacy_peers=true, 100s-old peer is offline (> 45s) and periodic tick runs at 15s.
+    super::lock(&host_a.inner.presence_seen).insert("stale-peer".into(), aged);
+    assert!(!host_a.device_online("stale-peer"));
+    let now = tokio::time::Instant::now();
+    assert!(
+        host_a
+            .inner
+            .periodic_presence_tick(now + Duration::from_secs(15)),
+        "legacyPeers=true reverts periodic presence beats to 15s"
+    );
+
+    let _ = legacy_ws.close(None).await;
+    drop(legacy_ws);
+    wait_for(
+        "host_a returns to relaxed mode after legacy peer leaves",
+        || host_a.presence_mode().is_relaxed(),
+    )
+    .await;
+    host_a.disconnect_edge();
+
+    // Older Edge omitting connPresence/legacyPeers stays on exact legacy 15s/45s behavior.
+    let older = cypher_sync::registry::mock_server::MockRegistryServer::start().await;
+    older.set_conn_presence_supported(false);
+    let dir_old = tempfile::tempdir().unwrap();
+    let host_old = open_host(dir_old.path(), "mac-old", false);
+    host_old.connect_registry_url(&older.url());
+    wait_for("host_old connected", || host_old.connected()).await;
+    assert_eq!(
+        host_old.presence_mode(),
+        cypher_sync::PresenceMode {
+            conn_presence: false,
+            legacy_peers: true,
+        }
+    );
+    super::lock(&host_old.inner.presence_seen).insert("peer-x".into(), aged);
+    assert!(!host_old.device_online("peer-x"));
+    assert!(
+        host_old
+            .inner
+            .periodic_presence_tick(tokio::time::Instant::now() + Duration::from_secs(15))
+    );
+    host_old.disconnect_edge();
+}

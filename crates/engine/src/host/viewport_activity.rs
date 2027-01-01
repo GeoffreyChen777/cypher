@@ -29,6 +29,11 @@ use futures::future::BoxFuture;
 #[derive(Clone, Default)]
 pub struct ViewportActivity {
     pending: Arc<Mutex<Option<serde_json::Value>>>,
+    /// Sequence number of the last activity report actually handed to a live
+    /// presence beat. Lets `WorkspaceHost` detect whether desktop has an active
+    /// foreground chat lease refresh waiting for delivery while idle/background
+    /// clients relax to 120s `conn_presence` beats (W3-1 + W3-5).
+    last_sent_sequence: Arc<Mutex<Option<u64>>>,
     /// Set by the workspace host: send the pending report on the registry
     /// socket now, returning whether a live socket carried it.
     immediate: Arc<Mutex<Option<ImmediateBeat>>>,
@@ -134,6 +139,68 @@ impl ViewportActivity {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// True iff a foreground chat activity report (`foreground: true` with a
+    /// non-empty `chatId`) has been recorded whose `sequence` has not yet been
+    /// carried on a live presence beat. While true, `WorkspaceHost` keeps the
+    /// 15s beat cadence so Edge's 45s `ACTIVITY_LEASE_MS` stays renewed; once
+    /// backgrounded/idle/headless, periodic beats relax to 120s (W3-1 + W3-5).
+    pub fn has_unsent_foreground_activity(&self) -> bool {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(activity) = pending.as_ref() else {
+            return false;
+        };
+        let is_fg = activity
+            .get("foreground")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let has_chat = activity
+            .get("chatId")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+        if !is_fg || !has_chat {
+            return false;
+        }
+        let seq = activity.get("sequence").and_then(serde_json::Value::as_u64);
+        let last_sent = *self
+            .last_sent_sequence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match (seq, last_sent) {
+            (Some(seq), Some(last)) => seq != last,
+            _ => true,
+        }
+    }
+
+    /// Return the pending activity only when its `sequence` has not yet been
+    /// sent (or when `force` is true, e.g. on a fresh WebSocket connect whose
+    /// Edge attachment starts empty).
+    pub fn pending_for_beat(&self, force: bool) -> Option<serde_json::Value> {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let activity = pending.as_ref()?;
+        if force {
+            return Some(activity.clone());
+        }
+        let seq = activity.get("sequence").and_then(serde_json::Value::as_u64);
+        let last_sent = *self
+            .last_sent_sequence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match (seq, last_sent) {
+            (Some(seq), Some(last)) if seq == last => None,
+            _ => Some(activity.clone()),
+        }
+    }
+
+    /// Record that `activity` was handed to a live presence beat.
+    pub fn mark_sent(&self, activity: &serde_json::Value) {
+        if let Some(seq) = activity.get("sequence").and_then(serde_json::Value::as_u64) {
+            *self
+                .last_sent_sequence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(seq);
+        }
     }
 }
 
@@ -260,5 +327,37 @@ mod tests {
         assert_eq!(captured.0, "u1");
         assert_eq!(captured.1, "org1");
         assert_eq!(captured.2["chatId"], "chat-b");
+    }
+
+    #[test]
+    fn unsent_foreground_activity_tracks_sequence_and_background_transitions() {
+        let slot = ViewportActivity::default();
+        assert!(!slot.has_unsent_foreground_activity());
+        assert!(slot.pending_for_beat(false).is_none());
+
+        let fg1 = report(1, true, Some("chat-a"));
+        slot.record(fg1.clone());
+        assert!(slot.has_unsent_foreground_activity());
+        assert_eq!(slot.pending_for_beat(false).unwrap()["sequence"], 1);
+
+        slot.mark_sent(&fg1);
+        assert!(!slot.has_unsent_foreground_activity());
+        assert!(slot.pending_for_beat(false).is_none());
+        assert_eq!(
+            slot.pending_for_beat(true).unwrap()["sequence"],
+            1,
+            "forced reconnect beat still carries current activity"
+        );
+
+        let fg2 = report(2, true, Some("chat-a"));
+        assert!(!slot.record(fg2.clone()));
+        assert!(slot.has_unsent_foreground_activity());
+        slot.mark_sent(&fg2);
+        assert!(!slot.has_unsent_foreground_activity());
+
+        slot.record(report(3, false, Some("chat-a")));
+        assert!(!slot.has_unsent_foreground_activity());
+        slot.record(report(4, true, None));
+        assert!(!slot.has_unsent_foreground_activity());
     }
 }

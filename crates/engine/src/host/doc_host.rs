@@ -290,6 +290,16 @@ impl WeakDocHost {
     }
 }
 
+/// Messages delivered in strict FIFO order from the Loro local-update hook and
+/// boundary flush callers to the per-handle chat2 feed pump task.
+pub(super) enum Chat2FeedMsg {
+    Update {
+        bytes: Vec<u8>,
+        kind: cypher_doc::LocalCommitKind,
+    },
+    Flush,
+}
+
 /// One open chat doc: the `SessionDoc`, its change plumbing, and the room client.
 pub struct ChatDocHandle {
     preview: OnceLock<Arc<cypher_sync::preview_link::PreviewLink>>,
@@ -334,6 +344,9 @@ pub struct ChatDocHandle {
     /// Local commits emitted by the Loro hook that have not yet finished
     /// routing into `chat2` or `chat2_pending_local` on the feed pump task.
     chat2_feed_queued: Arc<AtomicUsize>,
+    /// Ordered channel feeding the chat2 pump task so boundary flushes strictly
+    /// follow every local commit emitted before them.
+    chat2_feed_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Chat2FeedMsg>>>,
     /// Local-update feed into the chat2 client (drop = unsubscribe).
     chat2_local_sub: Mutex<Option<loro::Subscription>>,
     /// The sealing hook of the encrypted chat's `e2e1` room while the client
@@ -441,15 +454,28 @@ impl ChatDocHandle {
     /// same lock, so a commit is either drained there or enqueued directly
     /// here — never dropped between. Called only from the feed
     /// pump task, never from inside a Loro hook (see
-    /// [`DocHost::install_chat2_local_feed`]). A `deferred` commit (it only
-    /// grew the model's thinking) rides the next push instead of opening one;
-    /// before the join everything is sent on join anyway.
-    fn route_local_update(&self, bytes: Vec<u8>, deferred: bool) {
+    /// [`DocHost::install_chat2_local_feed`]).
+    fn route_local_update(&self, bytes: Vec<u8>, kind: cypher_doc::LocalCommitKind) {
         let client_guard = lock(&self.chat2);
         match &*client_guard {
-            Some(client) if deferred => client.enqueue_deferred_update(bytes),
-            Some(client) => client.enqueue_update(bytes),
+            Some(client) => match kind {
+                cypher_doc::LocalCommitKind::Eager => client.enqueue_update(bytes),
+                cypher_doc::LocalCommitKind::Streaming => client.enqueue_streaming_update(bytes),
+                cypher_doc::LocalCommitKind::Deferrable => client.enqueue_deferred_update(bytes),
+            },
             None => lock(&self.chat2_pending_local).push(bytes),
+        }
+    }
+
+    /// Force any accumulated durable/streaming batch on this handle's chat2
+    /// client, ordered behind every local commit already emitted on the feed
+    /// channel.
+    pub(super) fn flush_chat2_sync(&self) {
+        let sent = lock(&self.chat2_feed_tx)
+            .as_ref()
+            .is_some_and(|tx| tx.send(Chat2FeedMsg::Flush).is_ok());
+        if !sent && let Some(client) = lock(&self.chat2).as_ref() {
+            client.flush_pending();
         }
     }
 
@@ -689,6 +715,14 @@ impl DocHost {
     pub async fn shutdown_workers(&self) {
         if let Some(converter) = lock(&self.inner.converter).take() {
             converter.shutdown();
+        }
+        // Release any deferred streaming batches while sockets and feed pumps
+        // are still live, then cancel and await workers before final snapshots.
+        {
+            let handles: Vec<_> = lock(&self.inner.handles).values().cloned().collect();
+            for handle in handles {
+                handle.flush_chat2_sync();
+            }
         }
         self.inner.shutdown.cancel();
         self.inner.tasks.close();
@@ -1021,6 +1055,7 @@ impl DocHost {
             lock(&handle.room_slot).take();
             // The chat is gone; its client must not hold the outbox for a
             // racing writer's orphaned doc.
+            lock(&handle.chat2_feed_tx).take();
             lock(&handle.chat2).take();
         }
         drop(removed);
@@ -1097,16 +1132,32 @@ impl DocHost {
         self.workspace().is_none_or(|ws| ws.is_host(chat_id))
     }
 
-    /// Force the accumulated durable batch at a business boundary. This only
-    /// releases the ChatClient's two-second coalescing gate; the outbox and
-    /// ACK rules remain unchanged.
+    /// Force the accumulated durable batch at a business boundary. Releases
+    /// both the 2s coalescing gate and any W3-4 deferred streaming batches.
     pub(crate) fn flush_chat_sync(&self, chat: &str) {
         let handle = lock(&self.inner.handles).get(chat).cloned();
-        if let Some(handle) = handle
-            && let Some(client) = lock(&handle.chat2).as_ref()
-        {
-            client.flush_pending();
+        if let Some(handle) = handle {
+            handle.flush_chat2_sync();
         }
+    }
+
+    /// Test seam: install a local-update feed and a scripted `ChatClient` on an
+    /// already-open handle without dialing a real Edge URL.
+    #[cfg(test)]
+    pub(crate) fn attach_chat2_client_for_tests(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        client: cypher_sync::ChatClient,
+    ) {
+        if lock(&handle.chat2_local_sub).is_none() {
+            self.install_chat2_local_feed(handle);
+        }
+        let mut slot = lock(&handle.chat2);
+        let pending: Vec<Vec<u8>> = std::mem::take(&mut *lock(&handle.chat2_pending_local));
+        for update in pending {
+            client.enqueue_update(update);
+        }
+        *slot = Some(client);
     }
 
     /// Chat-config harness when the workspace row carries one, else the default.
@@ -1453,6 +1504,7 @@ impl DocHost {
     pub fn flush_all(&self) {
         let handles: Vec<_> = lock(&self.inner.handles).values().cloned().collect();
         for handle in handles {
+            handle.flush_chat2_sync();
             self.save_snapshot(&handle);
         }
     }
@@ -1462,6 +1514,7 @@ impl DocHost {
     pub fn disconnect_edge(&self) {
         let handles: Vec<_> = lock(&self.inner.handles).values().cloned().collect();
         for handle in handles {
+            lock(&handle.chat2_feed_tx).take();
             lock(&handle.chat2).take();
             lock(&handle.chat2_local_sub).take();
         }

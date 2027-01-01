@@ -82,12 +82,22 @@ final class E2ERoomCipher: @unchecked Sendable {
         .row(chatId: chatId, room: E2EEnvelope.room, batchId: batchId, device: device)
     }
 
+    /// Fixed AAD `batchId` binding for `e2e1` `FRAME.stream` (0x0c) payloads
+    /// (W3-4), matching Rust `EPHEMERAL_STREAM_BATCH_ID = "stream"`.
+    static let ephemeralStreamBatchId = "stream"
+
     /// Seal a pushed row; nil while this device holds no write key (the
     /// batch stays queued). `device` is this device's id as the room records
     /// it (the hello's `device`, the HTTP push's `?device=`).
     func sealRow(batchId: String, device: String, update: Data) -> Data? {
         guard let key = keys.write else { return nil }
         return try? E2EEnvelope.seal(update, key: key, binding: binding(row: batchId, device: device))
+    }
+
+    /// Seal an ephemeral streaming delta (`FRAME.stream`, 0x0c) as a `"row"`
+    /// envelope bound to `ephemeralStreamBatchId` and `device`.
+    func sealStream(device: String, update: Data) -> Data? {
+        sealRow(batchId: Self.ephemeralStreamBatchId, device: device, update: update)
     }
 
     /// Open with the keys held, refreshing them once on an unknown key id.
@@ -113,6 +123,23 @@ final class E2ERoomCipher: @unchecked Sendable {
             let reason = (error as? E2ERefusal)?.reason ?? "malformed"
             roomLog.warning(
                 "e2e: row failed authentication; skipping row (chat \(self.chatId, privacy: .public), batch \(batchId ?? "?", privacy: .public), device \(device ?? "?", privacy: .public): \(reason, privacy: .public))"
+            )
+            return nil
+        }
+    }
+
+    /// An ephemeral streaming delta (`FRAME.stream`, 0x0c), opened with fixed
+    /// `batchId = "stream"` and the frame's `device`. Unlike `openRow`, refusal
+    /// drops the ephemeral delta WITHOUT incrementing `unreadableRows`.
+    func openStream(device: String?, payload: Data) async -> Data? {
+        do {
+            guard let device, !device.isEmpty else { throw E2ERefusal.malformed }
+            return try await open(
+                payload, binding: binding(row: Self.ephemeralStreamBatchId, device: device))
+        } catch {
+            let reason = (error as? E2ERefusal)?.reason ?? "malformed"
+            roomLog.warning(
+                "e2e: ephemeral stream frame failed authentication; dropping (chat \(self.chatId, privacy: .public), device \(device ?? "?", privacy: .public): \(reason, privacy: .public))"
             )
             return nil
         }

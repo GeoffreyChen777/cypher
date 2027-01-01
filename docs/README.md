@@ -24,7 +24,8 @@ how it works. Everything else is grouped here by who reads it.
 - [chat2 sync](design/chat2-sync.md) — session docs over the append-only chat2 row protocol.
 - [Registry sync](design/registry-sync.md) — the workspace index as LWW rows instead of a CRDT.
 - [Deleting a chat's cloud data](design/cloud-delete.md) — every per-chat object on the Edge, and the registry's deferred wipe of a deleted chat's room and R2 objects.
-- [Durable Object cost](design/do-cost.md) — Durable Object request attribution, Wave 1 and Wave 2 cost cuts, storm guards, and local billing measurements.
+- [Durable Object cost](design/do-cost.md) — Durable Object request and write-amplification attribution, Wave 1–3 cost cuts, storm guards, and local billing measurements.
+- [Durable Object cost Wave 3 migration](design/do-cost-wave3-migration.md) — Wave 3 wire contracts (`FRAME.stream`/`peers`, `conn_presence`), preserved `PushDevice`/`TrustRoom` boundaries, mixed-version compatibility matrix, local measurements, and phased retirement plan.
 - [Unix IPC](design/unix-ipc.md) — the private local engine transport, sockets and data directories.
 - [Workspace layout](design/workspace-layout.md) — the desktop's sidebar plus tiled session workspace.
 - [Syntax highlighting](design/syntax-highlighting.md) — the tree-sitter highlighter in `cypher-syntax`.

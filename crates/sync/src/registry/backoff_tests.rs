@@ -553,3 +553,122 @@ async fn registry_system_wake_reconnects_hedged_on_fresh_backoff_and_drains_stal
     );
     client.shutdown().await;
 }
+
+/// W3-5: `RegistryClient::presence()` uses the 180s safety TTL when
+/// `conn_presence` is active and `!legacy_peers`, expires immediately on
+/// `presence_gone`, and drops back to the 30s TTL when `presence_mode` flips
+/// `legacyPeers -> true`.
+#[tokio::test(start_paused = true)]
+async fn conn_presence_uses_180s_ttl_when_relaxed_immediate_gone_and_30s_with_legacy_peers() {
+    struct HandDriven(Mutex<Option<TextPipe>>);
+    impl TextConnector for HandDriven {
+        fn connect(&self) -> BoxFuture<'static, Result<TextPipe, SyncError>> {
+            let pipe = lock(&self.0).take();
+            Box::pin(async move { pipe.ok_or(SyncError::Closed) })
+        }
+    }
+
+    let (c_out_tx, mut s_in_rx) = mpsc::channel::<String>(16);
+    let (s_out_tx, c_in_rx) = mpsc::channel::<String>(16);
+    let connector = Arc::new(HandDriven(Mutex::new(Some(TextPipe {
+        tx: c_out_tx,
+        rx: c_in_rx,
+    }))));
+
+    let server = tokio::spawn(async move {
+        let hello = s_in_rx.recv().await.expect("hello");
+        let parsed: serde_json::Value = serde_json::from_str(&hello).unwrap();
+        assert!(
+            parsed["caps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "conn_presence")
+        );
+        s_out_tx
+            .send(
+                r#"{"t":"state","seq":1,"full":true,"gcFloor":0,"rows":[],"presence":{"peer-b":1000},"connPresence":true,"legacyPeers":false}"#
+                    .into(),
+            )
+            .await
+            .unwrap();
+        (s_out_tx, s_in_rx)
+    });
+
+    let doc = Arc::new(Mutex::new(RegistryDoc::new("dev-a")));
+    let client =
+        RegistryClient::connect_with_tuned(connector, doc, "dev-a", RegistryTuning::default())
+            .await
+            .expect("connects");
+    let (s_out_tx, _s_in_rx) = server.await.unwrap();
+
+    assert_eq!(
+        client.presence_mode(),
+        PresenceMode {
+            conn_presence: true,
+            legacy_peers: false,
+        }
+    );
+    assert_eq!(client.presence().get("peer-b").copied(), Some(1000));
+
+    // At +100s (> 30s legacy TTL, < 180s conn_presence safety TTL), peer-b is still live.
+    advance_stepped(Duration::from_secs(100), Duration::from_secs(20)).await;
+    assert_eq!(
+        client.presence().get("peer-b").copied(),
+        Some(1000),
+        "relaxed conn_presence must keep peer live past 30s up to 180s"
+    );
+
+    // Past 180s safety TTL, peer-b expires.
+    advance_stepped(Duration::from_secs(81), Duration::from_secs(20)).await;
+    assert!(
+        !client.presence().contains_key("peer-b"),
+        "peer must expire after 180s safety TTL"
+    );
+
+    // Fresh presence beat then immediate `presence_gone`: removed at once with 0 disconnects.
+    s_out_tx
+        .send(r#"{"t":"presence","device":"peer-b","at":2000}"#.into())
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(client.presence().get("peer-b").copied(), Some(2000));
+    assert!(!client.is_peer_gone("peer-b"));
+
+    s_out_tx
+        .send(r#"{"t":"presence_gone","device":"peer-b","at":2500}"#.into())
+        .await
+        .unwrap();
+    settle().await;
+    assert!(!client.presence().contains_key("peer-b"));
+    assert!(client.is_peer_gone("peer-b"));
+    assert_eq!(client.stats().disconnects, 0);
+
+    // Flip legacyPeers -> true: TTL tightens back to 30s.
+    s_out_tx
+        .send(r#"{"t":"presence","device":"peer-c","at":3000}"#.into())
+        .await
+        .unwrap();
+    s_out_tx
+        .send(r#"{"t":"presence_mode","legacyPeers":true}"#.into())
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        client.presence_mode(),
+        PresenceMode {
+            conn_presence: true,
+            legacy_peers: true,
+        }
+    );
+    assert_eq!(client.presence().get("peer-c").copied(), Some(3000));
+
+    advance_stepped(Duration::from_secs(31), Duration::from_secs(10)).await;
+    assert!(
+        !client.presence().contains_key("peer-c"),
+        "legacyPeers=true must enforce 30s legacy presence TTL"
+    );
+    assert_eq!(client.stats().disconnects, 0);
+
+    client.shutdown().await;
+}

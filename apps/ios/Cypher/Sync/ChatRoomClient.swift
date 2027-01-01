@@ -66,6 +66,10 @@ actor ChatRoomClient {
         var containsFrontier: @MainActor @Sendable (Data) -> Bool
         var applyCheckpoint: @MainActor @Sendable (Data, UInt64) async -> Bool
         var applyRow: @MainActor @Sendable (Data, UInt64) -> Void
+        /// Import one ephemeral streaming delta (`FRAME.stream`, 0x0c)
+        /// idempotently into the live in-memory doc WITHOUT advancing durable
+        /// `cursor`, persisting cursor, or triggering gap repair (W3-4).
+        var applyEphemeral: @MainActor @Sendable (Data) -> Void = { _ in }
         var advanceCursor: @MainActor @Sendable (UInt64) -> Void
         var clampCursor: @MainActor @Sendable (UInt64) -> Void
         var setCursor: @MainActor @Sendable (UInt64) -> Void
@@ -143,6 +147,9 @@ actor ChatRoomClient {
     private var checkpointPartial: (seq: String, bytes: Data)?
     private let checkpointProgress = FetchProgress()
     private var checkpointBytesSeen = 0
+    /// Live peer visibility & ephemeral capability reported by the active
+    /// Wave 3 room (`FRAME.state` and `FRAME.peers`, W3-4). Reset on disconnect.
+    private(set) var peerState = ChatPeerState()
 
     /// Total checkpoint bytes buffered by `ChunkedFetch` across attempts.
     nonisolated var checkpointBytesReceived: Int { checkpointProgress.bytes }
@@ -359,6 +366,7 @@ actor ChatRoomClient {
 
     func stop() {
         life.stop()
+        peerState = ChatPeerState()
         checkpointLoad?.task.cancel()
         checkpointLoad = nil
         checkpointPartial = nil
@@ -446,6 +454,7 @@ actor ChatRoomClient {
 
     private func connect(afterSuspension: Bool = false) {
         guard let gen = life.beginDial(preserveConnectedGrace: afterSuspension, owner: self) else { return }
+        peerState = ChatPeerState()
         backfillProgressAt = nil
         gapRepair = false
         gapRepairs = 0
@@ -480,12 +489,13 @@ actor ChatRoomClient {
         await send(
             ChatWire.encode(
                 ChatFrameType.hello,
-                header: ["cursor": cursor, "device": device]))
+                header: ["cursor": cursor, "device": device, "caps": ChatCaps.hello]))
     }
 
     private func onSocketError(gen: Int) async {
         if previewEnabled, gen == life.generation { _ = await delegate.preview(nil) }
         if gen == life.generation {
+            peerState = ChatPeerState()
             backfillProgressAt = nil
             await reportCatchUp()
         }
@@ -620,6 +630,28 @@ actor ChatRoomClient {
         case ChatFrameType.presence:
             break  // no consumer on mobile today
 
+        case ChatFrameType.stream:
+            guard !frame.payload.isEmpty else { return }
+            guard let stream = ChatStreamHeader(frame.header) else {
+                roomLog.warning("chat2 \(self.chatId, privacy: .public): malformed stream header; dropping")
+                return
+            }
+            let update: Data?
+            if let cipher {
+                update = await cipher.openStream(device: stream.device, payload: frame.payload)
+            } else {
+                update = frame.payload
+            }
+            guard gen == life.generation, let update else { return }
+            await delegate.applyEphemeral(update)
+
+        case ChatFrameType.peers:
+            guard let peers = ChatPeersHeader(frame.header) else {
+                roomLog.warning("chat2 \(self.chatId, privacy: .public): malformed peers header; ignoring")
+                return
+            }
+            peerState = ChatPeerState(ephemeral: true, peers: peers.peers, allEphemeral: peers.allEphemeral)
+
         case ChatFrameType.error:
             await handleErrorFrame(frame.header, gen: gen)
 
@@ -639,6 +671,10 @@ actor ChatRoomClient {
         guard life.helloSentAt != nil else { return }  // late duplicate — ignore
         life.helloAnswered()
         if isStub(state) { return await leaveStub() }
+        peerState =
+            state.ephemeral
+            ? ChatPeerState(ephemeral: true, peers: state.peers, allEphemeral: state.allEphemeral)
+            : ChatPeerState()
         backfillProgressAt = life.clock.now()
         await reportCatchUp()
         let frontier = await openFrontier(state, frame.payload)
@@ -727,6 +763,14 @@ actor ChatRoomClient {
         let code = header["code"] as? String ?? "?"
         let message = header["message"] as? String ?? ""
         let batchId = header["batchId"] as? String ?? ""
+        if code == "bad_stream" || (code == "too_large" && batchId.isEmpty) {
+            // Ephemeral stream rejection: log without closing the socket or
+            // disturbing durable outbox batches.
+            roomLog.warning(
+                "chat2 \(self.chatId, privacy: .public): ephemeral stream frame rejected: \(code, privacy: .public): \(message, privacy: .public)"
+            )
+            return
+        }
         roomLog.error(
             "chat2 \(self.chatId, privacy: .public): server rejected a frame: \(code, privacy: .public): \(message, privacy: .public)"
         )

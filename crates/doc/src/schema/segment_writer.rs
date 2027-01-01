@@ -54,7 +54,7 @@ impl<'a> SegmentWriter<'a> {
             },
         )?;
         map.insert_container("parts", LoroList::new())?;
-        doc.doc.commit();
+        commit_with_kind(&doc.doc, LocalCommitKind::Streaming);
         Ok(Self {
             doc,
             entry_index,
@@ -97,15 +97,33 @@ impl<'a> SegmentWriter<'a> {
         Ok(())
     }
 
-    /// Diff `folded` (the full folded segment so far) into the doc.
-    pub fn sync(&mut self, folded: &[MessagePart]) -> Result<(), DocError> {
+    /// Diff `folded` (the full folded segment so far) into the doc without
+    /// committing yet. Returns `(dirty, kind)` describing what changed:
+    /// - any added/updated `Input` part -> [`LocalCommitKind::Eager`]
+    ///   (permission cards and questions are interactive boundaries);
+    /// - any non-reasoning streaming delta -> [`LocalCommitKind::Streaming`];
+    /// - reasoning/models growth alone -> [`LocalCommitKind::Deferrable`].
+    fn write_parts(
+        &mut self,
+        folded: &[MessagePart],
+        complete: bool,
+    ) -> Result<(bool, LocalCommitKind), DocError> {
         let parts = self.parts_list()?;
         // A models change alone may wait for the next eager commit, like
         // thinking growth: it labels the turn, which settles with `finish`.
         let mut dirty = std::mem::take(&mut self.models_dirty);
-        // Any change other than thinking growth: the commit must reach other
-        // devices on the normal cadence (see `local_commit_is_deferrable`).
-        let mut eager = false;
+        let mut kind = LocalCommitKind::Deferrable;
+        let escalate = |current: &mut LocalCommitKind, next: LocalCommitKind| {
+            if matches!(
+                (*current, next),
+                (
+                    LocalCommitKind::Deferrable,
+                    LocalCommitKind::Streaming | LocalCommitKind::Eager
+                ) | (LocalCommitKind::Streaming, LocalCommitKind::Eager)
+            ) {
+                *current = next;
+            }
+        };
 
         for (i, part) in folded.iter().enumerate() {
             match self.written.get(i) {
@@ -113,7 +131,11 @@ impl<'a> SegmentWriter<'a> {
                     push_part(&parts, part)?;
                     self.written.push(part.clone());
                     dirty = true;
-                    eager |= !matches!(part, MessagePart::Reasoning { .. });
+                    match part {
+                        MessagePart::Reasoning { .. } => {}
+                        MessagePart::Input { .. } => escalate(&mut kind, LocalCommitKind::Eager),
+                        _ => escalate(&mut kind, LocalCommitKind::Streaming),
+                    }
                 }
                 Some(prev) if prev == part => {}
                 Some(prev) => {
@@ -137,14 +159,14 @@ impl<'a> SegmentWriter<'a> {
                                 let part_map = part_map_at(&parts, i)?;
                                 write_agent_text(&part_map, new_agent.as_deref())?;
                                 dirty = true;
-                                eager = true;
+                                escalate(&mut kind, LocalCommitKind::Streaming);
                             }
                             // Trailing-text growth: append the suffix into the LoroText.
                             let delta = &new[old.len()..];
                             if !delta.is_empty() {
                                 append_text(&part_map_at(&parts, i)?, "text", delta)?;
                                 dirty = true;
-                                eager = true;
+                                escalate(&mut kind, LocalCommitKind::Streaming);
                             }
                         }
                         (
@@ -164,7 +186,11 @@ impl<'a> SegmentWriter<'a> {
                             let part_map = part_map_at(&parts, i)?;
                             update_part_fields(&part_map, part)?;
                             dirty = true;
-                            eager = true;
+                            if matches!(part, MessagePart::Input { .. }) {
+                                escalate(&mut kind, LocalCommitKind::Eager);
+                            } else {
+                                escalate(&mut kind, LocalCommitKind::Streaming);
+                            }
                         }
                     }
                     self.written[i] = part.clone();
@@ -172,34 +198,61 @@ impl<'a> SegmentWriter<'a> {
             }
         }
 
-        if self.doc.preview_commit(&self.entry_id, folded, false)? {
+        if self.doc.preview_commit(&self.entry_id, folded, complete)? {
             dirty = true;
-            eager = true;
+            escalate(&mut kind, LocalCommitKind::Streaming);
         }
-        if dirty && eager {
-            self.doc.doc.commit();
-        } else if dirty {
-            commit_deferrable(&self.doc.doc);
+        Ok((dirty, kind))
+    }
+
+    /// Diff `folded` (the full folded segment so far) into the doc.
+    pub fn sync(&mut self, folded: &[MessagePart]) -> Result<(), DocError> {
+        let (dirty, kind) = self.write_parts(folded, false)?;
+        if dirty {
+            commit_with_kind(&self.doc.doc, kind);
         }
         Ok(())
     }
 
     /// Finish the stream: sync final parts and stamp a terminal status plus
     /// the completion instant (the settled turn's elapsed base — `createdAt`
-    /// is the segment's start).
+    /// is the segment's start), all in one eager commit.
     pub fn finish(mut self, folded: &[MessagePart], status: MessageStatus) -> Result<(), DocError> {
-        self.sync(folded)?;
+        let _ = self.write_parts(folded, true)?;
         let map = self.entry_map()?;
         map.insert("status", status_str(status))?;
         map.insert("completedAt", chrono::Utc::now().timestamp_millis())?;
-        self.doc.preview_commit(&self.entry_id, folded, true)?;
         self.doc.doc.commit();
         Ok(())
     }
 }
 
+/// Sync priority class of the local Loro commit currently executing on this
+/// thread. Meaningful only inside a `subscribe_local_update` hook, which Loro
+/// runs synchronously on the committing thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalCommitKind {
+    /// Durable state boundary (user send, command, `InputRequested`/
+    /// `InputResolved`, `SegmentWriter::finish`, etc.): pushes on the normal
+    /// durable path and releases any deferred updates.
+    Eager,
+    /// Active streaming delta (`SegmentWriter::begin`, text/tool streaming
+    /// updates): eligible for viewer-aware ephemeral streaming (`FRAME.stream`)
+    /// with deferred durable coalescing + 30s safety flush cap (W3-4).
+    Streaming,
+    /// Thinking-only / model-label growth: rides along with the next push or
+    /// boundary flush without opening a durable push of its own.
+    Deferrable,
+}
+
 thread_local! {
-    static DEFERRABLE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCAL_COMMIT_KIND: std::cell::Cell<LocalCommitKind> =
+        const { std::cell::Cell::new(LocalCommitKind::Eager) };
+}
+
+/// Sync priority class of the local commit currently running on this thread.
+pub fn local_commit_kind() -> LocalCommitKind {
+    LOCAL_COMMIT_KIND.with(std::cell::Cell::get)
 }
 
 /// Whether the local commit running on this thread only grew reasoning. A
@@ -210,18 +263,18 @@ thread_local! {
 /// the commit, on the committing thread — another writer's commit can never
 /// read this one's mark.
 pub fn local_commit_is_deferrable() -> bool {
-    DEFERRABLE_COMMIT.with(std::cell::Cell::get)
+    local_commit_kind() == LocalCommitKind::Deferrable
 }
 
-fn commit_deferrable(doc: &LoroDoc) {
-    struct Reset;
+fn commit_with_kind(doc: &LoroDoc, kind: LocalCommitKind) {
+    struct Reset(LocalCommitKind);
     impl Drop for Reset {
         fn drop(&mut self) {
-            DEFERRABLE_COMMIT.with(|mark| mark.set(false));
+            LOCAL_COMMIT_KIND.with(|mark| mark.set(self.0));
         }
     }
-    DEFERRABLE_COMMIT.with(|mark| mark.set(true));
-    let _reset = Reset;
+    let prev = LOCAL_COMMIT_KIND.with(|mark| mark.replace(kind));
+    let _reset = Reset(prev);
     doc.commit();
 }
 

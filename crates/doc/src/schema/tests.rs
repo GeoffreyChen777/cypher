@@ -401,6 +401,84 @@ fn only_a_commit_that_grew_reasoning_alone_is_deferrable() {
     );
 }
 
+#[test]
+fn segment_writer_classifies_streaming_reasoning_input_and_finish_commits() {
+    let doc = SessionDoc::init("chat-1").unwrap();
+    let kinds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _sub = doc.doc().subscribe_local_update(Box::new({
+        let kinds = kinds.clone();
+        move |_| {
+            kinds.lock().unwrap().push(local_commit_kind());
+            true
+        }
+    }));
+    let mut writer = SegmentWriter::begin(&doc, "a1", "dev-a", 5).unwrap();
+    let mut folded = Vec::new();
+    for event in [
+        AgentEvent::ReasoningDelta {
+            text: "plan".into(),
+        },
+        AgentEvent::TextDelta {
+            text: "hello".into(),
+        },
+        AgentEvent::TextDelta {
+            text: " world".into(),
+        },
+        AgentEvent::InputRequested {
+            request_id: "req-1".into(),
+            questions: vec![cypher_proto::UserInputQuestion {
+                id: "q1".into(),
+                header: "Confirm".into(),
+                question: "Run it?".into(),
+                options: vec![],
+                multi_select: false,
+                permission: None,
+                asked_by: None,
+            }],
+        },
+        AgentEvent::InputResolved {
+            request_id: "req-1".into(),
+            answers: None,
+        },
+    ] {
+        fold_event_into_parts(&mut folded, &event);
+        writer.sync(&folded).unwrap();
+    }
+    // Add one final delta right before finish to verify finish bundles it into
+    // a single Eager commit without emitting an intermediate Streaming commit.
+    fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: "!".into() });
+    writer.finish(&folded, MessageStatus::Complete).unwrap();
+    assert_eq!(
+        *kinds.lock().unwrap(),
+        [
+            LocalCommitKind::Streaming,  // begin
+            LocalCommitKind::Deferrable, // reasoning
+            LocalCommitKind::Streaming,  // text
+            LocalCommitKind::Streaming,  // text growth
+            LocalCommitKind::Eager,      // InputRequested
+            LocalCommitKind::Eager,      // InputResolved
+            LocalCommitKind::Eager,      // finish (trailing text + status/completedAt)
+        ]
+    );
+    assert_eq!(
+        local_commit_kind(),
+        LocalCommitKind::Eager,
+        "thread-local commit kind never leaks after commit"
+    );
+    let entries = doc.read_entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].status, Some(MessageStatus::Complete));
+    let texts: Vec<&str> = entries[0]
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            MessagePart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["hello world", "!"]);
+}
+
 fn agent_text_of(doc: &SessionDoc) -> (String, Option<String>) {
     match &doc.read_entries().unwrap()[0].parts[0] {
         MessagePart::Text {

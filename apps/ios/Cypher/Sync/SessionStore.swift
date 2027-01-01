@@ -127,7 +127,7 @@ final class SessionStore {
     /// The chat2 room cursor — the last server row seq folded into `doc`.
     /// Persisted WITH the snapshot in one atomic file (DocDisk.saveChat2, the
     /// C2 rule), so content and cursor can never diverge.
-    @ObservationIgnored private var cursor: UInt64 = 0
+    @ObservationIgnored private(set) var cursor: UInt64 = 0
     /// `cursor` covers no row whose operations the doc parked (DocDisk's
     /// `.honest` sidecar): the room's cursor amnesty can skip refetching
     /// every row since the checkpoint. A fresh doc's cursor 0 claims nothing.
@@ -135,6 +135,11 @@ final class SessionStore {
     /// What the room provably holds (RoomLedger), saved beside the snapshot:
     /// after each catch-up, what the doc holds beyond it goes up again.
     @ObservationIgnored private var ledger = RoomLedger()
+    /// Counter ranges imported only via ephemeral `FRAME.stream` (0x0c) deltas
+    /// (W3-4), keyed by Loro peer. Excluded from `RoomHeal` while in memory so
+    /// a transient reconnect during an active host stream never turns deferred
+    /// ephemeral deltas into a durable `FRAME.push` from this viewer.
+    @ObservationIgnored private var ephemeralSpans: [UInt64: [CounterSpan]] = [:]
     /// The room `cursor` and `ledger` belong to: `chat2`, or `e2e1` for an
     /// encrypted chat.
     @ObservationIgnored private(set) var room = "chat2"
@@ -627,7 +632,55 @@ final class SessionStore {
         cursor = 0
         cursorHonest = true
         ledger = RoomLedger(room: next)
+        ephemeralSpans.removeAll()
         saver?.poke()
+    }
+
+    private func noteEphemeralSpans(_ spans: [UInt64: CounterSpan]) {
+        for (peer, incoming) in spans where incoming.end > incoming.start {
+            var list = ephemeralSpans[peer] ?? []
+            list.append(incoming)
+            list.sort { ($0.start, $0.end) < ($1.start, $1.end) }
+            var merged: [CounterSpan] = []
+            for span in list {
+                if let last = merged.last, span.start <= last.end {
+                    merged[merged.count - 1] = CounterSpan(start: last.start, end: max(last.end, span.end))
+                } else {
+                    merged.append(span)
+                }
+            }
+            ephemeralSpans[peer] = merged
+        }
+    }
+
+    private func pruneEphemeralSpans() {
+        guard !ephemeralSpans.isEmpty else { return }
+        let held = ledger.held()
+        for peer in Array(ephemeralSpans.keys) {
+            let covered = held[peer] ?? 0
+            guard covered > 0 else { continue }
+            let remaining = (ephemeralSpans[peer] ?? []).compactMap { span -> CounterSpan? in
+                guard span.end > covered else { return nil }
+                return CounterSpan(start: max(span.start, covered), end: span.end)
+            }
+            if remaining.isEmpty {
+                ephemeralSpans.removeValue(forKey: peer)
+            } else {
+                ephemeralSpans[peer] = remaining
+            }
+        }
+    }
+
+    private func excludedEphemeralSpans() -> [[UInt64: CounterSpan]] {
+        ephemeralSpans.flatMap { peer, spans in
+            spans.map { [peer: $0] }
+        }
+    }
+
+    /// Current peer visibility & ephemeral capability reported by the live room
+    /// client (default when disconnected).
+    func roomPeerState() async -> ChatPeerState {
+        await chatRoom?.peerState ?? ChatPeerState()
     }
 
     /// Demo mode (`-demo-e2e`): show an encryption state without a room.
@@ -705,6 +758,24 @@ final class SessionStore {
                 self.projectRow()
                 self.saver?.poke()
             },
+            applyEphemeral: { [weak self] bytes in
+                guard let self else { return }
+                // Ephemeral live streaming delta (W3-4): import idempotently
+                // into the live in-memory doc for immediate display WITHOUT
+                // advancing durable `cursor`, WITHOUT persisting cursor, and
+                // WITHOUT touching `cursorHonest` or `ledger`.
+                do {
+                    _ = try self.doc.importWith(bytes: bytes, origin: "remote")
+                } catch {
+                    roomLog.warning(
+                        "chat2 \(self.chatId, privacy: .public): ephemeral stream import failed; dropping delta")
+                    return
+                }
+                if let spans = RoomLedger.spans(of: bytes) {
+                    self.noteEphemeralSpans(spans)
+                }
+                self.projectRow()
+            },
             advanceCursor: { [weak self] seq in
                 guard let self else { return }
                 self.cursor = max(self.cursor, seq)
@@ -753,17 +824,20 @@ final class SessionStore {
                     checkpointSeq: state.checkpointSize > 0 ? state.checkpointSeq : 0,
                     frontier: state.checkpointSize > 0 ? RoomLedger.vector(frontier) : [:],
                     headSeq: state.headSeq)
+                self.pruneEphemeralSpans()
                 self.saver?.poke()
                 return self.ledger.through
             },
             ledgerNote: { [weak self] seq, bytes in
                 guard let self else { return }
                 self.ledger.note(seq: seq, spans: RoomLedger.spans(of: bytes) ?? [:])
+                self.pruneEphemeralSpans()
                 self.saver?.poke()
             },
             heal: { [weak self] queued in
                 guard let self else { return [] }
-                return RoomHeal.batches(doc: self.doc, ledger: self.ledger, queued: queued)
+                return RoomHeal.batches(
+                    doc: self.doc, ledger: self.ledger, queued: queued, excluded: self.excludedEphemeralSpans())
             },
             skipRow: { [weak self] seq in
                 guard let self else { return }
@@ -861,6 +935,7 @@ final class SessionStore {
         }
         chatRoom = nil
         cipher = nil
+        ephemeralSpans.removeAll()
         if let relay = hostRelay?.client {
             Task { await relay.close() }
         }
