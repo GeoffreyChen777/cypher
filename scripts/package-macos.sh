@@ -5,7 +5,7 @@
 # containing Cypher.app (unsigned unless CODESIGN_IDENTITY is set).
 #
 # Usage: scripts/package-macos.sh
-#        scripts/package-macos.sh --icon-only /path/to/cypher.icns
+#        scripts/package-macos.sh --icon-only /path/to/resources-dir
 # Env:   CODESIGN_IDENTITY="Developer ID Application: …" to sign the bundle.
 #        NOTARY_KEY_PATH + NOTARY_KEY_ID + NOTARY_ISSUER_ID — App Store Connect
 #        API key (.p8) for notarization; all three set → notarize + staple the
@@ -29,39 +29,91 @@ DMG="$OUT_DIR/cypher-$STEM-macos-$ARCH.dmg"
 APP_TARBALL="$OUT_DIR/cypher-$STEM-macos-$ARCH-app.tar.gz"
 
 cd "$ROOT"
-# Reject stale/copied artwork before building or signing an app. Near-opaque
-# pixels make macOS 26 inset the artwork on a second, gray icon backplate.
-xcrun swift "$ROOT/scripts/macos-icon.swift" check \
-  "$ROOT/packaging/cypher.png" "$ROOT/packaging/macos/icon-1024.png"
 
-# Shared by the release bundle and the fast icon regression/preview path.
-# Use an owned temporary directory, not the existing signed app or iconset.
-package_icon() (
-  output="$1"
-  scratch="$(mktemp -d "${TMPDIR:-/tmp}/cypher-icon.XXXXXX")"
-  trap 'rm -rf "$scratch"' EXIT
-  iconset="$scratch/cypher.iconset"
-  mkdir -p "$iconset"
-  for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" "$ROOT/packaging/macos/icon-1024.png" \
-      --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    retina=$((size * 2))
-    if [[ "$retina" -eq 1024 ]]; then
-      cp "$ROOT/packaging/macos/icon-1024.png" "$iconset/icon_${size}x${size}@2x.png"
-    else
-      sips -z "$retina" "$retina" "$ROOT/packaging/macos/icon-1024.png" \
-        --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+# Resolve Xcode's actool reliably. Respects an explicit DEVELOPER_DIR; if the
+# active developer dir lacks actool (e.g. CommandLineTools), falls back to the
+# newest non-beta /Applications/Xcode*.app that provides actool.
+resolve_actool_developer_dir() {
+  if xcrun --find actool >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -n "${DEVELOPER_DIR:-}" ]]; then
+    echo "error: DEVELOPER_DIR=$DEVELOPER_DIR does not provide actool" >&2
+    return 1
+  fi
+  local best_dir="" best_ver="" app resolved dir ver
+  for app in /Applications/Xcode*.app; do
+    [[ -d "$app" ]] || continue
+    resolved="$(cd -P "$app" 2>/dev/null && pwd)" || continue
+    case "$resolved" in *[Bb]eta*) continue ;; esac
+    dir="$resolved/Contents/Developer"
+    [[ -d "$dir" ]] || continue
+    DEVELOPER_DIR="$dir" xcrun --find actool >/dev/null 2>&1 || continue
+    ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+      "$resolved/Contents/Info.plist" 2>/dev/null || echo "0")"
+    if [[ -z "$best_dir" ]] || python3 -c '
+import sys
+def parse(v):
+    return tuple(int(p) if p.isdigit() else 0 for p in v.split("."))
+sys.exit(0 if parse(sys.argv[1]) > parse(sys.argv[2]) else 1)
+' "$ver" "$best_ver"; then
+      best_ver="$ver"
+      best_dir="$dir"
     fi
   done
-  iconutil -c icns "$iconset" -o "$output"
+  if [[ -z "$best_dir" ]]; then
+    echo "error: could not locate Xcode actool (install Xcode or set DEVELOPER_DIR)" >&2
+    return 1
+  fi
+  export DEVELOPER_DIR="$best_dir"
+}
+
+# Compile packaging/AppIcon.icon into <output-dir> via Xcode's actool,
+# producing Assets.car (macOS 26 Liquid Glass IconImageStack + macOS 12–15
+# Icon Image up to 1024×1024) and AppIcon.icns. Shared by the release bundle
+# and the fast --icon-only verification path.
+package_icon() (
+  output_dir="$1"
+  mkdir -p "$output_dir"
+  resolve_actool_developer_dir
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/cypher-icon.XXXXXX")"
+  trap 'rm -rf "$scratch"' EXIT
+  partial_plist="$scratch/partial.plist"
+  actool_log="$scratch/actool.plist"
+  if ! xcrun actool \
+    --compile "$output_dir" \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 12.0 \
+    --platform macosx \
+    --output-partial-info-plist "$partial_plist" \
+    "$ROOT/packaging/AppIcon.icon" >"$actool_log"; then
+    cat "$actool_log" >&2
+    exit 1
+  fi
+  [[ -f "$output_dir/Assets.car" ]] || { echo "error: actool did not produce Assets.car" >&2; exit 1; }
+  [[ -f "$output_dir/AppIcon.icns" ]] || { echo "error: actool did not produce AppIcon.icns" >&2; exit 1; }
+  [[ -f "$partial_plist" ]] || { echo "error: actool did not produce partial Info.plist" >&2; exit 1; }
+  python3 - "$partial_plist" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+info = plistlib.loads(Path(sys.argv[1]).read_bytes())
+if info.get("CFBundleIconName") != "AppIcon" or info.get("CFBundleIconFile") != "AppIcon":
+    sys.exit(f"unexpected partial.plist icon keys: {info!r}")
+PY
 )
 
 if [[ "${1:-}" == "--icon-only" && $# -eq 2 ]]; then
   package_icon "$2"
-  echo "packaged icon: $2"
+  echo "packaged icon resources: $2"
   exit 0
 elif [[ $# -ne 0 ]]; then
-  echo "Usage: $0 [--icon-only /path/to/cypher.icns]" >&2
+  echo "Usage: $0 [--icon-only /path/to/resources-dir]" >&2
   exit 2
 fi
 
@@ -74,10 +126,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 755 "$ROOT/target/release/cypher" "$APP/Contents/MacOS/cypher"
 sed "s/__VERSION__/$VERSION/" "$ROOT/packaging/macos/Info.plist" >"$APP/Contents/Info.plist"
 
-# Generate every standard/Retina size from the alpha-normalized macOS variant.
-# Do not copy the shared PNG here: preserve its artwork, but normalize its
-# near-opaque face and transparent background with scripts/macos-icon.swift.
-package_icon "$APP/Contents/Resources/cypher.icns"
+# Compile the canonical Icon Composer bundle into Contents/Resources/Assets.car
+# (macOS 26 Liquid Glass + macOS 12–15 Icon Image) and Contents/Resources/AppIcon.icns.
+package_icon "$APP/Contents/Resources"
 
 if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
   # Hardened runtime + secure timestamp are both notarization requirements.
@@ -141,7 +192,7 @@ dmgbuild.build_dmg(
         "format": "UDZO",
         "files": [app],
         "symlinks": {"Applications": "/Applications"},
-        "icon": os.path.join(app, "Contents/Resources/cypher.icns"),
+        "icon": os.path.join(app, "Contents/Resources/AppIcon.icns"),
         "background": os.environ["BG_TIFF"],
         "show_status_bar": False,
         "show_tab_view": False,

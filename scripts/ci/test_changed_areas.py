@@ -41,8 +41,8 @@ class Areas(unittest.TestCase):
 
     def test_macos_only_changes_skip_headless_rust_and_run_macos_alone(self):
         for path in ("crates/ui/src/lib.rs", "crates/ui/assets/sounds/README.md",
-                     "packaging/cypher.png", "packaging/macos/Info.plist",
-                     "scripts/macos-icon.swift", "scripts/package-macos.sh",
+                     "packaging/cypher.png", "packaging/AppIcon.icon/icon.json",
+                     "packaging/macos/Info.plist", "scripts/package-macos.sh",
                      "scripts/tests/test-macos-icon.sh"):
             self.assertEqual(changed_areas.areas([path]), expect("macos"), path)
 
