@@ -318,7 +318,7 @@ impl Bots {
 
         let (primary_chat_id, promoted_routine_ids) = if !remaining.is_empty() {
             let remaining_refs: Vec<&BotSegment> = remaining.iter().collect();
-            self.close_open_topic_without_replacement(&bot, &target, &remaining_refs, now)
+            self.close_open_topic_without_replacement(&bot, &target, &remaining_refs, now, false)
                 .await?
         } else {
             self.archive_last_open_topic(&bot, &target, &rows, now)
@@ -374,12 +374,18 @@ impl Bots {
     /// topic-scoped routines to standing workspace routines, and advance
     /// `Bot.chatId` to one of `remaining` if `bot.chat_id == target.chat_id`.
     /// Does NOT open a replacement empty topic.
+    ///
+    /// When `auto_idle` is true (automatic idle archival from `roll_if_due`),
+    /// re-checks `facts` and `topic_has_protected_children` after holding
+    /// commands to guard against TOCTOU races; manual `ArchiveWorkspaceTopic`
+    /// passes `auto_idle = false`.
     pub(super) async fn close_open_topic_without_replacement(
         &self,
         bot: &Bot,
         target: &BotSegment,
         remaining: &[&BotSegment],
         now: i64,
+        auto_idle: bool,
     ) -> Result<(String, Vec<String>), EngineError> {
         let ws = &self.inner.workspace;
         let doc_host = &self.inner.doc_host;
@@ -393,8 +399,23 @@ impl Bots {
                     .ok_or_else(|| EngineError::Other("no remaining open topic".into()))?
             };
 
-        doc_host.hold_commands(&from);
-        let result: Result<Vec<String>, EngineError> = async {
+        if auto_idle {
+            if !doc_host.hold_commands(&from) {
+                return Ok((bot.chat_id.clone(), Vec::new()));
+            }
+        } else {
+            doc_host.hold_commands(&from);
+        }
+        let result: Result<Option<Vec<String>>, EngineError> = async {
+            let facts = self.facts(&from, None)?;
+            if auto_idle
+                && (facts.running
+                    || facts.asking
+                    || facts.pending
+                    || self.topic_has_protected_children(&bot.id, &from))
+            {
+                return Ok(None);
+            }
             // Flip Open -> Closing first.
             let mut closing = target.clone();
             closing.state = SegmentState::Closing;
@@ -405,7 +426,6 @@ impl Bots {
                 Fields::Only(&["state"]),
             )?;
 
-            let facts = self.facts(&from, None)?;
             let version = doc_host.doc_version(&from)?;
             let mut closed = closing;
             closed.state = SegmentState::Closed;
@@ -449,12 +469,14 @@ impl Bots {
                 ws.put_record(p::KIND_BOT_SEGMENTS, &row.id, &row, Fields::Only(&["seal"]))?;
             }
             self.release_write_leases(&from);
-            Ok(promoted_ids)
+            Ok(Some(promoted_ids))
         }
         .await;
         doc_host.release_commands(&from);
-        let promoted_ids = result?;
-        Ok((next_primary, promoted_ids))
+        match result? {
+            Some(promoted_ids) => Ok((next_primary, promoted_ids)),
+            None => Ok((bot.chat_id.clone(), Vec::new())),
+        }
     }
 
     /// Archive the LAST open topic of `bot`: close `target` cleanly, promote
