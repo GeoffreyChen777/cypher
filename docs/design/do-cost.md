@@ -4,10 +4,14 @@ Where the Edge's Durable Object (DO) requests come from, and how to cut them wit
 changing what the app does. Measurement tools and the earlier cost rules are in
 [Cloudflare billing and measurement](../operations/cloudflare-billing.md).
 
-Status: **Wave 1** (`T1`, `B1`, `C1`, `D1`; PR #91) shipped; **Wave 2** (`T2`, `T1-tune`,
-`N1`–`N3`, `PD1`–`PD2`, `D2`–`D3`, `CH1`–`CH2`, `G1a`–`d`, `G2`) is built on branch
-`cypher/do-cost-wave2` and measured locally against `wrangler dev`, not yet deployed or
-measured live. The original analysis and attribution sections below preserve the
+Status: **Wave 1** (`T1`, `B1`, `C1`, `D1`; PR #91) and **Wave 2** (`T2`, `T1-tune`,
+`N1`–`N3`, `PD1`–`PD2`, `D2`–`D3`, `CH1`–`CH2`, `G1a`–`d`, `G2`; PR #131) shipped;
+**Wave 3** (`W3-1`–`W3-5`, `G2` Ops P0) is built on `cypher/do-cost-wave3` (Step 1 Edge/Ops
+`9fad7814`, Step 2 Rust `9eb97309`, Step 3 iOS `95a7ea02` with 193/193 simulator Sync
+XCTests passing, Step 4 docs and local `wrangler dev` measurements on this branch), not
+yet deployed or measured live. See [Wave 3 migration and deprecation plan](do-cost-wave3-migration.md)
+for the wire contracts, compatibility matrix, namespace boundaries, and phased retirement
+plan. The original analysis and attribution sections below preserve the
 2026-10-24..2026-11-23 baseline snapshot (`53c34485`).
 
 ## Summary
@@ -334,6 +338,74 @@ What was verified by **deterministic unit/integration tests** rather than local 
 - **Unmeasured live**: actual production fleet traffic mix, live Cloudflare sampling after deploy
   and client rollout, iOS on-device/Simulator runs, and any legacy `< 0.4.9` devices still polling
   on old cadences.
+
+### Wave 3 built (`cypher/do-cost-wave3`)
+
+#### Post-Wave-2 baseline (2026-12-24..12-31)
+
+After Wave 1 (PR #91) and Wave 2 (PR #131) cut steady-state fixed HTTP polling, the
+2026-12-24..2026-12-31 Cloudflare DO baseline shifted attention to **SQLite/KV write
+amplification** and **idle/streaming WebSocket volume**: **`RegistryRoom` (56.1%) +
+`ChatRoom` (42.2%) = 98.3% of all DO `rowsWritten`**, driven by per-15 s `notify_kv`
+viewport-activity writes, per-push `meta:seq` / `meta:headSeq` and `UNIQUE(batch_id)`
+index writes, durable 2 s streaming commits during agent turns, and `PushDevice`
+`delivery:*` KV storage churn.
+
+Full wire contracts, mixed-version compatibility matrix, and the phased rollout/retirement
+plan live in [Wave 3 migration and deprecation plan](do-cost-wave3-migration.md).
+
+#### Implemented cuts
+
+| Cut | Change | Where it lives |
+|---|---|---|
+| **W3-1** | Move ephemeral viewport `activity` leases out of `RegistryRoom` SQLite `notify_kv` (`activity`, `target:*`) into per-WebSocket attachments (bounded to 6 recent targets / 1800 B, surviving DO hibernation with 0 SQLite writes) + bounded in-memory fallback maps for HTTP callers; read-only fallback to pre-Wave-3 `target:*` rows. | `apps/edge/src/notifications/notifications.ts`, `apps/edge/src/registry/registry-room.ts`, `apps/edge/test/workerd/{activity-presence,rows-optimization}.workerd.test.ts` |
+| **W3-2** | Eliminate per-push `meta:seq` (`RegistryRoom`, persisted only on tombstone GC and `/reset`) and `meta:headSeq` + `UNIQUE(batch_id)` autoindex (`ChatRoom` `chat-log.ts`, replaced with lazy in-memory `headSeq` and `batch_id -> seq` map; legacy `rows` tables migrate lazily when a checkpoint empties `rows`). | `apps/edge/src/registry/registry-room.ts`, `apps/edge/src/chat/{chat-log,chat-room}.ts`, `apps/edge/test/workerd/{chat-log,rows-optimization}.workerd.test.ts` |
+| **W3-3** | Move `PushDevice` `delivery:*` dedupe from durable KV storage (2 `put` + 1 `get` + 1 `list` up to 512 keys + `delete` per `/send`) into a bounded in-memory map (512 cap, 24 h TTL, 20 s in-flight); keep strict cross-hibernation `badge` monotonicity (`tx.put("badge")` only when `badgeRevision` advances). | `apps/edge/src/notifications/push-device.ts`, `apps/edge/test/workerd/rows-optimization.workerd.test.ts` |
+| **W3-4** | Capability-gated (`hello.caps: ["ephemeral"]`) `FRAME.stream` (`0x0c`, pure in-memory relay, 0 SQLite writes) and `FRAME.peers` (`0x0d`, `{ allEphemeral, peers }`). Hosts defer durable `FRAME.push` during active streaming (0 wire frames at `peers == 0`, live `FRAME.stream` at `peers > 0 && allEphemeral`, 30 s safety flush + immediate boundary/eviction/legacy-join flush); `e2e1` seals `FRAME.stream` as `"row"` envelope with fixed AAD `batch_id = "stream"`; clients apply ephemeral deltas idempotently without advancing durable `cursor` or gap repair (iOS excludes `ephemeralSpans` from `RoomHeal`). | `apps/edge/src/chat/{chat-frames,chat-room}.ts`, `protocol/vectors/chat-frames-v1.json`, `crates/doc/src/schema/segment_writer.rs`, `crates/sync/src/{chat_frames,chat_client}.rs`, `crates/sync/src/chat_client/{actor,cipher}.rs`, `crates/engine/src/host/{doc_host,chat2_host}.rs`, `crates/engine/src/host/doc_host/chat2_sync.rs`, `apps/ios/Cypher/Sync/{ChatFrames,ChatRoomClient,E2ERoom,RoomLedger,SessionStore}.swift` |
+| **W3-5** | Capability-gated (`hello.caps: ["conn_presence"]`) connection-derived presence (`state.connPresence`, `state.legacyPeers`, `presence_gone`, `presence_mode`, hibernation reconstruction from WS attachments). When `connPresence && !legacyPeers`, idle/background/headless beats relax from **15 s → 120 s** and peer freshness TTL widens from **45 s → 180 s** (immediate offline on `presence_gone`), while active foreground chats keep renewing viewport `activity` on the **15 s** tick (0 SQLite writes via W3-1). | `apps/edge/src/registry/registry-room.ts`, `crates/sync/src/registry/{frames,actor}.rs`, `crates/sync/src/registry.rs`, `crates/engine/src/host/viewport_activity.rs`, `crates/engine/src/host/workspace_host/{presence,sync}.rs`, `crates/engine/src/host/workspace_host.rs`, `apps/ios/Cypher/Sync/{RegistryClient,WorkspaceStore}.swift` |
+| **G2 Ops P0** | Separate `monthly_budget` (`ok \| guarded \| fail`) and `daily_check` (`ok \| fail`) verdicts, fractional UTC elapsed-day math with early-cycle projection guard (`--min-projection-days`, default `3.0` d), and `CLOUDFLARE_OBSERVE_API_TOKEN` preference. | `scripts/ops/cf-usage.py`, `scripts/tests/test-cf-usage.py`, `.github/workflows/cf-usage-guard.yml` |
+
+#### Preserved DO namespace boundaries
+
+- **`PushDevice`** remains an independent global per-token DO (`apns/{env}/{token}`) for
+  cross-account APNs token ownership (`retired:${installationId}` watermarks) and
+  unauthenticated `POST /notifications/revoke` (`apps/edge/src/revoke-route.ts`) surviving
+  logout/expired auth; W3-3 cuts its write amplification in place.
+- **`TrustRoom`** remains an independent per-user DO (`t1/{userId}`) because trust chains
+  and E2E keys span all of a user's organizations (unlike org-scoped `reg1/{org}/{user}`),
+  `apps/edge/src/ops/orphan-sweep.ts` relies on its `subscribers` index, and it writes
+  only ~1 SQLite row/week.
+- **`SessionRoom`** stays as a 410 stub until Phase 3 retirement (`deleted_classes`) after
+  confirming zero traffic/alarms and owner sign-off (see
+  [do-cost-wave3-migration.md](do-cost-wave3-migration.md#5-phased-rollout--retirement-plan)).
+
+#### Local before/after billing measurements (`wrangler dev`)
+
+Measured locally (**not** production Cloudflare billing) with
+`node scripts/ops/edge-billing-local.mjs --since <MARK> --port <PORT> --json` against
+isolated local `wrangler dev --local --var AUTH_MODE:dev` instances comparing **before**
+(`origin/main` @ `5480bcdc`, port `27755`) vs **after** (Wave 3 `9fad7814`, port `27756`),
+using a measurement-only local wrapper (not committed) that stubbed `APNsSender` to return
+`{ result: "sent" }` (**0 live Cloudflare API or APNs calls**). Multi-minute cadences in
+`(a2)` and `(b)` were driven deterministically without wall-clock sleeps.
+
+| Scenario | Before (`5480bcdc`) | After (`9fad7814`) | Delta | Notes |
+|---|---:|---:|---:|---|
+| **(a1) 20 foreground `presence` + `activity` refreshes** (`RegistryRoom`, 2 clients) | 20 WS → `1.00` billed; **42 rowsW**, 57 rowsR | 20 WS → `1.00` billed; **0 rowsW**, 0 rowsR | **−100% rowsW/rowsR** | Before: `INSERT:notify_kv` 40 calls / 42 written. After (W3-1): WS attachment, 0 SQLite ops |
+| **(a2) 10-min simulated idle presence** (`RegistryRoom`, 2 clients) | 80 WS (40/client @ 15 s) → **4.00 billed** | 10 WS (5/client @ 120 s) → **0.50 billed** | **−87.5% WS & billed** | `connPresence: true, legacyPeers: false` verified on both clients |
+| **(a3) 10 steady-state `RegistryRoom` row pushes** (warm room) | 10 WS → `0.50` billed; **30 rowsW**, 190 rowsR | 10 WS → `0.50` billed; **20 rowsW**, 170 rowsR | **−33.3% rowsW**, −10.5% rowsR | `INSERT:meta` (`meta:seq`) 10 → **0**; `INSERT:rows` unchanged (20) |
+| **(b1) 60 s turn, 0 viewers** (`ChatRoom`, 30 commits @ 2 s, after 1 init push) | 30 `push` → **1.50 billed**; **90 rowsW**, 90 rowsR | 2 `push` → **0.10 billed**; **2 rowsW**, 2 rowsR | **−93.3% billed**, **−97.8% rowsW** | Deferred streaming + 30 s safety & turn-end durable pushes (W3-2 + W3-4) |
+| **(b2) 60 s turn, 1 `ephemeral` viewer** (`peers == 1, allEphemeral == true`) | 30 `push` → `1.50` billed; **90 rowsW**, 90 rowsR | 28 `stream` + 2 `push` → `1.50` billed; **2 rowsW**, 2 rowsR | **−97.8% rowsW/rowsR** | Viewer verified receiving 28 `stream` (`0x0c`) + 2 `row`; host 2 `ack` |
+| **(b3) 60 s turn, 1 legacy viewer** (`peers == 1, allEphemeral == false`) | 30 `push` → `1.50` billed; **90 rowsW**, 90 rowsR | 30 `push` → `1.50` billed; **30 rowsW**, 30 rowsR | **−66.7% rowsW/rowsR** | Pure W3-2 cut (`INSERT:rows` 60 → 30, `INSERT:meta` 30 → 0); legacy got 30 `row`, 0 `0x0c`/`0x0d` |
+| **(b4) `POST /checkpoint` prune of 31 rows** (from `(b3)`) | 1 DO HTTP → `1.00` billed; **43 rowsW**, 64 rowsR | 1 DO HTTP → `1.00` billed; **43 rowsW**, 70 rowsR | **0% rowsW** in local `workerd` | `DELETE:rows` reported 31 → 31 locally (index drop still cuts `INSERT:rows` 60 → 30); +7 one-time `sqlite_master` reads on first empty checkpoint |
+| **(c) 10 `PushDevice /send`** (5 advancing + 5 unchanged/stale badge revs) | 10 DO HTTP → `10.00` billed; **25 KV rowsW**, **95 KV rowsR** (`10` `list`, 12 `_cf_KV` rows) | 10 DO HTTP → `10.00` billed; **5 KV rowsW**, **30 KV rowsR** (`0` `list`, 2 `_cf_KV` rows) | **−80.0% KV rowsW**, **−68.4% KV rowsR** | `edge-billing-local.mjs` SQL counters report `0` (KV API uses `durable_object_storage_{get,put,list}` spans); 0 `delivery:*` rows persisted after W3-3 |
+| **(d) Mixed old + new compatibility** (`ChatRoom` + `RegistryRoom`) | Old Edge omits Wave 3 `state` fields | `allEphemeral: false` / `legacyPeers: true` fallback; `peers` + `presence_gone` / `presence_mode(false)` on legacy disconnect | **Pass** | Legacy sockets verified receiving **0** `0x0c`, `0x0d`, `presence_gone`, or `presence_mode` frames |
+
+What remains **unmeasured live**: production Cloudflare billing/sampling after Edge deploy
+and client rollout, real APNs delivery, iOS live-Edge on-device runs (Step 3 `95a7ea02`
+passed 193/193 simulator Sync XCTests locally), and long-tail pre-Wave-3 client retirement
+timing (tracked in
+[do-cost-wave3-migration.md](do-cost-wave3-migration.md#5-phased-rollout--retirement-plan)).
 
 ### At 10× devices
 
