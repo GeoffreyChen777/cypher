@@ -153,6 +153,30 @@ test("landing metadata, fallback links, install command, and non-player product 
   }
 });
 
+test("featured Workspace Connections section is complete, accurate, and references new macro assets", () => {
+  assert.ok(html.includes('href="#connections"'), "masthead nav should link to #connections");
+  assert.ok(html.includes('id="connections"'), "landing page must include #connections section");
+  assert.ok(html.includes("01 / CONNECTED WORKSPACES"), "Workspace Connections must lead as Chapter 01");
+  assert.ok(html.includes("/assets/macro-connections.jpg"), "must reference macro-connections.jpg");
+  assert.ok(html.includes("/assets/macro-review.jpg"), "must reference macro-review.jpg");
+
+  const connIdx = html.indexOf('id="connections"');
+  const execIdx = html.indexOf('id="execution"');
+  assert.ok(connIdx > 0 && execIdx > connIdx, "Connected Workspaces chapter must appear before Local Engine");
+
+  const connSection = html.slice(connIdx, execIdx);
+  for (const expected of ["ask_bot", "Auto", "Review", "Off", "read-only", "taint", "redaction"]) {
+    assert.ok(
+      connSection.toLowerCase().includes(expected.toLowerCase()),
+      `#connections section must accurately document "${expected}"`
+    );
+  }
+  assert.ok(
+    !/end-to-end encrypt|e2e encrypt/i.test(connSection),
+    "#connections must not claim cross-workspace BotRoom Q&A is end-to-end encrypted (agent-bots.md §11.6)"
+  );
+});
+
 test("all referenced static assets exist and no unreferenced files linger in assets/", () => {
   const refs = new Set();
   for (const text of [html, css]) {
@@ -160,7 +184,9 @@ test("all referenced static assets exist and no unreferenced files linger in ass
       refs.add(m[1]);
     }
   }
-  assert.ok(refs.size >= 9, "expected video, poster, macro stills, icons, and fonts");
+  assert.ok(refs.size >= 11, "expected video, poster, seven macro stills, icons, and fonts");
+  assert.ok(refs.has("macro-connections.jpg"), "macro-connections.jpg must be referenced");
+  assert.ok(refs.has("macro-review.jpg"), "macro-review.jpg must be referenced");
   for (const name of refs) {
     assert.ok(existsSync(new URL(name, assetsDir)), `referenced asset missing: assets/${name}`);
   }
