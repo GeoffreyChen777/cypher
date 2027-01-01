@@ -230,7 +230,7 @@ async fn update_mac_app(
     );
     let data_dir = super::dirs_data_dir();
     let staged = cypher_update::stage_mac_app(edge_url, manifest, &data_dir).await?;
-    cypher_update::apply_mac_app(&staged, bundle)?;
+    cypher_update::apply_mac_app_for_data_dir(&staged, bundle, &data_dir)?;
     println!("updated {} — relaunch Cypher to finish.", bundle.display());
     Ok(())
 }

@@ -816,17 +816,263 @@ fn headless_symlink_swap() {
     assert!(apply_headless(&app_root, "0.2.0").is_err());
 }
 
+fn write_test_mac_bundle(
+    bundle: &Path,
+    bundle_id: &str,
+    version: &str,
+    icon_name: Option<&str>,
+    icon_file: Option<&str>,
+    resources: &[(&str, &[u8])],
+) {
+    let contents = bundle.join("Contents");
+    let res_dir = contents.join("Resources");
+    std::fs::create_dir_all(&res_dir).unwrap();
+    let mut plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n\
+         <key>CFBundleIdentifier</key>\n<string>{bundle_id}</string>\n\
+         <key>CFBundleShortVersionString</key>\n<string>{version}</string>\n"
+    );
+    if let Some(name) = icon_name {
+        plist.push_str(&format!(
+            "<key>CFBundleIconName</key>\n<string>{name}</string>\n"
+        ));
+    }
+    if let Some(file) = icon_file {
+        plist.push_str(&format!(
+            "<key>CFBundleIconFile</key>\n<string>{file}</string>\n"
+        ));
+    }
+    plist.push_str("</dict></plist>\n");
+    std::fs::write(contents.join("Info.plist"), plist).unwrap();
+    for (name, bytes) in resources {
+        std::fs::write(res_dir.join(name), bytes).unwrap();
+    }
+}
+
+#[test]
+fn plist_string_value_and_production_bundle_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let prod = tmp.path().join("Cypher.app");
+    write_test_mac_bundle(
+        &prod,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.25",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("AppIcon.icns", b"icns")],
+    );
+    let dev = tmp.path().join("Cypher Dev.app");
+    write_test_mac_bundle(
+        &dev,
+        "ai.mvp-lab.cypher.dev",
+        "0.4.25",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("AppIcon.icns", b"icns")],
+    );
+
+    assert!(is_production_mac_bundle(&prod));
+    assert!(!is_production_mac_bundle(&dev));
+    assert_eq!(
+        plist_string_value(
+            "<key>CFBundleDisplayName</key>\n\t<string>Cypher &amp; Co</string>",
+            "CFBundleDisplayName"
+        )
+        .as_deref(),
+        Some("Cypher & Co")
+    );
+}
+
+#[test]
+fn bundle_icon_fingerprint_tracks_icon_changes_and_ignores_version_or_binary_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let v24 = tmp.path().join("v24.app");
+    let v25_same_icon = tmp.path().join("v25.app");
+    let v23_old_icon = tmp.path().join("v23.app");
+    let v26_new_car = tmp.path().join("v26.app");
+    let bare = tmp.path().join("bare.app");
+
+    write_test_mac_bundle(
+        &v24,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.24",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("Assets.car", b"car-v2"), ("AppIcon.icns", b"icns-v2")],
+    );
+    write_test_mac_bundle(
+        &v25_same_icon,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.25",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("Assets.car", b"car-v2"), ("AppIcon.icns", b"icns-v2")],
+    );
+    std::fs::create_dir_all(v25_same_icon.join("Contents/MacOS")).unwrap();
+    std::fs::write(v25_same_icon.join("Contents/MacOS/cypher"), b"new-binary").unwrap();
+
+    write_test_mac_bundle(
+        &v23_old_icon,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.23",
+        None,
+        Some("cypher.icns"),
+        &[("cypher.icns", b"icns-v1")],
+    );
+    write_test_mac_bundle(
+        &v26_new_car,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.26",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("Assets.car", b"car-v3"), ("AppIcon.icns", b"icns-v2")],
+    );
+    write_test_mac_bundle(&bare, PRODUCTION_MAC_BUNDLE_ID, "0.4.25", None, None, &[]);
+
+    let fp24 = bundle_icon_fingerprint(&v24).expect("v24 fingerprint");
+    let fp25 = bundle_icon_fingerprint(&v25_same_icon).expect("v25 fingerprint");
+    let fp23 = bundle_icon_fingerprint(&v23_old_icon).expect("v23 fingerprint");
+    let fp26 = bundle_icon_fingerprint(&v26_new_car).expect("v26 fingerprint");
+
+    assert_eq!(
+        fp24, fp25,
+        "unchanged icon resources must keep an identical fingerprint across releases"
+    );
+    assert_ne!(
+        fp23, fp24,
+        "icon migration 0.4.23 -> 0.4.24 must change fingerprint"
+    );
+    assert_ne!(fp24, fp26, "updated Assets.car must change fingerprint");
+    assert!(bundle_icon_fingerprint(&bare).is_none());
+}
+
 #[cfg(unix)]
 #[test]
-fn touch_bundle_timestamps_advances_stale_bundle_and_plist_mtime() {
+fn startup_reconciliation_handles_fresh_upgrade_dmg_and_dev_bundles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let prod = tmp.path().join("Cypher.app");
+    write_test_mac_bundle(
+        &prod,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.25",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("Assets.car", b"car-v2"), ("AppIcon.icns", b"icns-v2")],
+    );
+    let now = std::time::SystemTime::now();
+
+    // 1. Brand-new install: fresh device-id (< 30s old), no updates/ dir -> RecordOnly.
+    let fresh_data = tmp.path().join("fresh-data");
+    std::fs::create_dir_all(&fresh_data).unwrap();
+    std::fs::write(fresh_data.join("device-id"), "dev-1").unwrap();
+    let mut refreshed = 0;
+    let action = reconcile_mac_icon_cache_with(&prod, &fresh_data, now, |_| refreshed += 1);
+    assert_eq!(action, StartupIconAction::RecordOnly);
+    assert_eq!(refreshed, 0);
+    let expected_fp = bundle_icon_fingerprint(&prod).unwrap();
+    assert_eq!(
+        read_recorded_mac_icon_fingerprint(&fresh_data).as_deref(),
+        Some(expected_fp.as_str())
+    );
+    // Subsequent boot is a Noop.
+    assert_eq!(
+        reconcile_mac_icon_cache_with(&prod, &fresh_data, now, |_| refreshed += 1),
+        StartupIconAction::Noop
+    );
+    assert_eq!(refreshed, 0);
+
+    // 2. Existing user upgrading from <= 0.4.24 (has old device-id / updates dir,
+    //    no recorded fingerprint yet) -> RefreshAndRecord once, then Noop.
+    let upgrader_data = tmp.path().join("upgrader-data");
+    std::fs::create_dir_all(upgrader_data.join("updates")).unwrap();
+    let mut refreshed = 0;
+    let action = reconcile_mac_icon_cache_with(&prod, &upgrader_data, now, |_| refreshed += 1);
+    assert_eq!(action, StartupIconAction::RefreshAndRecord);
+    assert_eq!(refreshed, 1);
+    assert_eq!(
+        reconcile_mac_icon_cache_with(&prod, &upgrader_data, now, |_| refreshed += 1),
+        StartupIconAction::Noop
+    );
+    assert_eq!(refreshed, 1);
+
+    // 3. Existing user detected via aged device-id (even without updates/ dir).
+    let aged_data = tmp.path().join("aged-data");
+    std::fs::create_dir_all(&aged_data).unwrap();
+    let device_id = aged_data.join("device-id");
+    std::fs::write(&device_id, "dev-old").unwrap();
+    run(
+        "touch",
+        &["-t", "202001010000", &device_id.to_string_lossy()],
+    )
+    .unwrap();
+    let mut refreshed = 0;
+    assert_eq!(
+        reconcile_mac_icon_cache_with(&prod, &aged_data, now, |_| refreshed += 1),
+        StartupIconAction::RefreshAndRecord
+    );
+    assert_eq!(refreshed, 1);
+
+    // 4. Manual DMG drag-and-drop update with a new icon -> RefreshAndRecord once.
+    write_test_mac_bundle(
+        &prod,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.5.0",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("Assets.car", b"car-v3"), ("AppIcon.icns", b"icns-v3")],
+    );
+    let mut refreshed = 0;
+    assert_eq!(
+        reconcile_mac_icon_cache_with(&prod, &upgrader_data, now, |_| refreshed += 1),
+        StartupIconAction::RefreshAndRecord
+    );
+    assert_eq!(refreshed, 1);
+    assert_eq!(
+        read_recorded_mac_icon_fingerprint(&upgrader_data),
+        bundle_icon_fingerprint(&prod)
+    );
+
+    // 5. Dev/preview bundle never triggers refresh or writes fingerprint.
+    let dev = tmp.path().join("Cypher Dev.app");
+    write_test_mac_bundle(
+        &dev,
+        "ai.mvp-lab.cypher.dev",
+        "0.5.0",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("Assets.car", b"car-v3")],
+    );
+    let dev_data = tmp.path().join("dev-data");
+    std::fs::create_dir_all(dev_data.join("updates")).unwrap();
+    let mut refreshed = 0;
+    assert_eq!(
+        reconcile_mac_icon_cache_with(&dev, &dev_data, now, |_| refreshed += 1),
+        StartupIconAction::Noop
+    );
+    assert_eq!(refreshed, 0);
+    assert!(read_recorded_mac_icon_fingerprint(&dev_data).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn touch_bundle_timestamps_advances_stale_bundle_plist_and_icon_asset_mtimes() {
     let tmp = tempfile::tempdir().unwrap();
     let bundle = tmp.path().join("Cypher.app");
-    let plist = bundle.join("Contents").join("Info.plist");
-    std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
-    std::fs::write(&plist, "<plist/>").unwrap();
+    write_test_mac_bundle(
+        &bundle,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.25",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("Assets.car", b"car"), ("AppIcon.icns", b"icns")],
+    );
+    let plist = bundle.join("Contents/Info.plist");
+    let resources = bundle.join("Contents/Resources");
+    let car = resources.join("Assets.car");
+    let icns = resources.join("AppIcon.icns");
 
-    // Backdate both the bundle dir and Info.plist to simulate a tarball build
-    // timestamp older than the host's cached icon entry.
+    // Backdate every icon-relevant path to simulate a tarball build timestamp
+    // older than the host's cached icon entry.
     let stale = "202001010000";
     run(
         "touch",
@@ -835,75 +1081,119 @@ fn touch_bundle_timestamps_advances_stale_bundle_and_plist_mtime() {
             stale,
             &bundle.to_string_lossy(),
             &plist.to_string_lossy(),
+            &resources.to_string_lossy(),
+            &car.to_string_lossy(),
+            &icns.to_string_lossy(),
         ],
     )
     .unwrap();
-    let old_bundle_mtime = std::fs::metadata(&bundle).unwrap().modified().unwrap();
-    let old_plist_mtime = std::fs::metadata(&plist).unwrap().modified().unwrap();
+    let old_mtimes: Vec<_> = [&bundle, &plist, &resources, &car, &icns]
+        .into_iter()
+        .map(|p| std::fs::metadata(p).unwrap().modified().unwrap())
+        .collect();
 
     touch_bundle_timestamps(&bundle).unwrap();
 
-    let new_bundle_mtime = std::fs::metadata(&bundle).unwrap().modified().unwrap();
-    let new_plist_mtime = std::fs::metadata(&plist).unwrap().modified().unwrap();
-    assert!(
-        new_bundle_mtime > old_bundle_mtime,
-        "bundle mtime must advance after refresh"
-    );
-    assert!(
-        new_plist_mtime > old_plist_mtime,
-        "Info.plist mtime must advance after refresh"
-    );
+    for (path, old_mtime) in [&bundle, &plist, &resources, &car, &icns]
+        .into_iter()
+        .zip(old_mtimes)
+    {
+        let new_mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+        assert!(
+            new_mtime > old_mtime,
+            "{} mtime must advance after refresh",
+            path.display()
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn apply_mac_app_swaps_bundle_refreshes_timestamps_and_finds_lsregister() {
+fn apply_mac_app_swaps_bundle_detects_icon_changes_and_refreshes_timestamps() {
     assert!(
         Path::new(LSREGISTER).is_file(),
         "macOS LaunchServices lsregister binary must exist at {LSREGISTER}"
     );
+    assert!(
+        Path::new("/usr/bin/killall").is_file(),
+        "macOS killall binary must exist at /usr/bin/killall"
+    );
 
     let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
     let installed = tmp.path().join("Cypher.app");
-    let staged = tmp.path().join("staged").join("Cypher.app");
+    let staged_new_icon = tmp.path().join("staged-0424").join("Cypher.app");
+    let staged_same_icon = tmp.path().join("staged-0425").join("Cypher.app");
 
-    std::fs::create_dir_all(installed.join("Contents/Resources")).unwrap();
-    std::fs::write(installed.join("Contents/Info.plist"), "0.4.23").unwrap();
-    std::fs::write(installed.join("Contents/Resources/cypher.icns"), "old").unwrap();
-
-    std::fs::create_dir_all(staged.join("Contents/Resources")).unwrap();
-    std::fs::write(staged.join("Contents/Info.plist"), "0.4.24").unwrap();
-    std::fs::write(staged.join("Contents/Resources/Assets.car"), "new-car").unwrap();
-    std::fs::write(staged.join("Contents/Resources/AppIcon.icns"), "new-icns").unwrap();
+    write_test_mac_bundle(
+        &installed,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.23",
+        None,
+        Some("cypher.icns"),
+        &[("cypher.icns", b"old")],
+    );
+    write_test_mac_bundle(
+        &staged_new_icon,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.24",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("Assets.car", b"new-car"), ("AppIcon.icns", b"new-icns")],
+    );
+    write_test_mac_bundle(
+        &staged_same_icon,
+        PRODUCTION_MAC_BUNDLE_ID,
+        "0.4.25",
+        Some("AppIcon"),
+        Some("AppIcon"),
+        &[("Assets.car", b"new-car"), ("AppIcon.icns", b"new-icns")],
+    );
 
     // Backdate staged copy so `ditto` preserves a stale timestamp; the refresh
-    // step must still advance the replaced bundle's mtime past it.
+    // step must still advance the replaced bundle's mtimes past it.
     run(
         "touch",
         &[
             "-t",
             "202001010000",
-            &staged.to_string_lossy(),
-            &staged.join("Contents/Info.plist").to_string_lossy(),
+            &staged_new_icon.to_string_lossy(),
+            &staged_new_icon
+                .join("Contents/Info.plist")
+                .to_string_lossy(),
+            &staged_new_icon
+                .join("Contents/Resources/Assets.car")
+                .to_string_lossy(),
         ],
     )
     .unwrap();
-    let staged_mtime = std::fs::metadata(&staged).unwrap().modified().unwrap();
+    let staged_mtime = std::fs::metadata(&staged_new_icon)
+        .unwrap()
+        .modified()
+        .unwrap();
 
-    let mut refreshed_path = None;
-    apply_mac_app_with(&staged, &installed, |bundle| {
-        // The refresh hook must observe the swapped bundle (not the old copy)
-        // and no leftover `.old` sibling.
-        assert_eq!(
-            std::fs::read_to_string(bundle.join("Contents/Info.plist")).unwrap(),
-            "0.4.24"
-        );
-        touch_bundle_timestamps(bundle).unwrap();
-        refreshed_path = Some(bundle.to_path_buf());
-    })
+    // 1. Icon-changing update (0.4.23 -> 0.4.24): icon_changed must be true.
+    let mut observed_changed = None;
+    let mut observed_fp = None;
+    apply_mac_app_with(
+        &staged_new_icon,
+        &installed,
+        Some(&data_dir),
+        |bundle, icon_changed, new_fp, dir| {
+            touch_bundle_timestamps(bundle).unwrap();
+            observed_changed = Some(icon_changed);
+            observed_fp = new_fp.map(ToOwned::to_owned);
+            if icon_changed && let (Some(dir), Some(fp)) = (dir, new_fp) {
+                write_recorded_mac_icon_fingerprint(dir, fp).unwrap();
+            }
+        },
+    )
     .unwrap();
 
-    assert_eq!(refreshed_path.as_deref(), Some(installed.as_path()));
+    assert_eq!(observed_changed, Some(true));
+    assert_eq!(observed_fp, bundle_icon_fingerprint(&installed));
+    assert_eq!(read_recorded_mac_icon_fingerprint(&data_dir), observed_fp);
     assert!(installed.join("Contents/Resources/Assets.car").is_file());
     assert!(!installed.join("Contents/Resources/cypher.icns").exists());
     assert!(
@@ -911,13 +1201,42 @@ fn apply_mac_app_swaps_bundle_refreshes_timestamps_and_finds_lsregister() {
         "installed bundle mtime must advance past the staged tarball timestamp"
     );
     assert!(
-        std::fs::metadata(installed.join("Contents/Info.plist"))
+        std::fs::metadata(installed.join("Contents/Resources/Assets.car"))
             .unwrap()
             .modified()
             .unwrap()
             > staged_mtime,
-        "installed Info.plist mtime must advance past the staged tarball timestamp"
+        "installed Assets.car mtime must advance past the staged tarball timestamp"
     );
+
+    // 2. Same-icon update (0.4.24 -> 0.4.25) with matching recorded fingerprint:
+    //    icon_changed must be false (no Dock / NotificationCenter restart).
+    let mut second_changed = None;
+    apply_mac_app_with(
+        &staged_same_icon,
+        &installed,
+        Some(&data_dir),
+        |_bundle, icon_changed, _new_fp, _dir| {
+            second_changed = Some(icon_changed);
+        },
+    )
+    .unwrap();
+    assert_eq!(second_changed, Some(false));
+
+    // 3. Same-icon bundle swap when data_dir still holds an older stale
+    //    fingerprint: icon_changed must be true so stale caches still heal.
+    write_recorded_mac_icon_fingerprint(&data_dir, "stale-old-fingerprint").unwrap();
+    let mut stale_changed = None;
+    apply_mac_app_with(
+        &staged_same_icon,
+        &installed,
+        Some(&data_dir),
+        |_bundle, icon_changed, _new_fp, _dir| {
+            stale_changed = Some(icon_changed);
+        },
+    )
+    .unwrap();
+    assert_eq!(stale_changed, Some(true));
 }
 
 #[cfg(target_os = "macos")]
@@ -929,7 +1248,7 @@ fn apply_mac_app_skips_refresh_when_swap_fails() {
     std::fs::create_dir_all(staged.join("Contents")).unwrap();
 
     let mut refreshed = false;
-    let err = apply_mac_app_with(&staged, &missing_installed, |_| {
+    let err = apply_mac_app_with(&staged, &missing_installed, None, |_, _, _, _| {
         refreshed = true;
     });
     assert!(err.is_err());

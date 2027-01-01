@@ -110,11 +110,17 @@ impl Updater {
                 prune_staged_updates(&data_dir, |staged| {
                     !version_newer(staged, current_version())
                 });
-                if let InstallKind::Managed { app_root } = detect_install() {
-                    heal_pinned_service(&app_root, &data_dir);
-                    prune_managed_versions(&app_root, |installed| {
-                        !version_newer(installed, current_version())
-                    });
+                match detect_install() {
+                    InstallKind::Managed { app_root } => {
+                        heal_pinned_service(&app_root, &data_dir);
+                        prune_managed_versions(&app_root, |installed| {
+                            !version_newer(installed, current_version())
+                        });
+                    }
+                    InstallKind::MacApp { bundle } => {
+                        reconcile_mac_icon_cache_on_startup(&bundle, &data_dir);
+                    }
+                    InstallKind::Unmanaged => {}
                 }
                 Ok(())
             })
@@ -351,7 +357,9 @@ impl Updater {
                 let staged = stage_mac_app(&self.edge_url, &manifest, &self.data_dir).await?;
                 {
                     let bundle = bundle.clone();
-                    off_runtime(move || apply_mac_app(&staged, &bundle)).await?;
+                    let data_dir = self.data_dir.clone();
+                    off_runtime(move || apply_mac_app_for_data_dir(&staged, &bundle, &data_dir))
+                        .await?;
                 }
                 relaunch_app_after_exit(&bundle);
                 self.status_tx
