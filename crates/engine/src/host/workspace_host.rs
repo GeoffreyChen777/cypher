@@ -532,12 +532,7 @@ impl WorkspaceHost {
     /// Run a mutation under the registry lock, then wake the publish/persist
     /// task and push the write to the room.
     fn mutate<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
-        let result = f(&mut lock(&self.inner.reg));
-        self.inner.bump_changed();
-        if let Some(room) = lock(&self.inner.room).as_ref() {
-            room.nudge();
-        }
-        result
+        self.inner.mutate(f)
     }
 
     /// Several registry writes as one batch (a topic rollover's,
@@ -906,6 +901,30 @@ impl WorkspaceHostInner {
         self.changed_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
+    fn nudge_room(&self) {
+        if let Some(room) = lock(&self.room).as_ref() {
+            room.nudge();
+        }
+    }
+
+    /// Run a local mutation under the registry lock, release it, then wake
+    /// the publish/persist task and nudge the active room whenever pending
+    /// batches are queued. Every local `self.reg` write that enqueues pending
+    /// ops goes through this so writes never sit stranded in
+    /// `RegistryDoc::pending`.
+    fn mutate<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
+        let (result, has_pending) = {
+            let mut reg = lock(&self.reg);
+            let result = f(&mut reg);
+            (result, reg.pending_len() > 0)
+        };
+        self.bump_changed();
+        if has_pending {
+            self.nudge_room();
+        }
+        result
+    }
+
     fn mark_evicted(&self) {
         if self.evicted.swap(true, Ordering::Relaxed) {
             return;
@@ -943,12 +962,10 @@ impl WorkspaceHostInner {
         if self.announced.swap(true, Ordering::Relaxed) && !unpaired {
             return;
         }
-        if let Err(err) = announce_device(&mut lock(&self.reg), &self.config) {
+        if let Err(err) = self.mutate(|doc| announce_device(doc, &self.config)) {
             tracing::warn!(error = %err, "device announce failed");
             self.announced.store(false, Ordering::Relaxed);
-            return;
         }
-        self.bump_changed();
     }
 
     /// Drop persisted read-only folder grants for any chat whose registry row

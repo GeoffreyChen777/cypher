@@ -465,6 +465,73 @@ async fn chat_config_selects_the_run_harness() {
     a.shutdown().await;
 }
 
+/// Deterministic end-to-end mirror of the live-edge convergence test against
+/// the in-process `MockEdge`, configured with a `ws://` origin via
+/// `EdgeConfig::with_static_token` (the same path `CYPHER_EDGE_WS=ws://…`
+/// takes). Proves `EdgeConfig` URL normalization and `reconcile_own_device()`
+/// room nudging converge two engines' device rows and cross-device renames
+/// immediately on boot.
+#[tokio::test]
+async fn two_edge_engines_announce_and_converge_over_ws_origin() {
+    use cypher_engine::EdgeConfig;
+
+    let edge = support::e2e_edge::MockEdge::start().await;
+    let ws_base = edge.url().replacen("http://", "ws://", 1);
+    let org = "org-ws-origin";
+
+    let assemble = |dir: &std::path::Path, device_id: &str| {
+        std::fs::create_dir_all(dir).expect("create data dir");
+        std::fs::write(dir.join("device-id"), device_id).expect("write device id");
+        let cfg = Some(EdgeConfig::with_static_token(
+            ws_base.clone(),
+            format!("alice@{org}"),
+        ));
+        support::test_engine(|| {
+            EngineCore::assemble_with_identity(dir, registry(), HarnessId::Mock, cfg, org, "alice")
+        })
+    };
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let a = assemble(dir_a.path(), "dev-edge-a");
+    let b = assemble(dir_b.path(), "dev-edge-b");
+
+    for core in [&a, &b] {
+        wait_for(
+            || {
+                let ids: Vec<String> = core
+                    .workspace
+                    .read_devices()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.id)
+                    .collect();
+                ids == ["dev-edge-a", "dev-edge-b"]
+            },
+            "both edge-configured device rows converged",
+        )
+        .await;
+    }
+
+    b.workspace
+        .rename_device("dev-edge-a", "renamed over ws origin")
+        .expect("rename");
+    wait_for(
+        || {
+            a.workspace
+                .read_devices()
+                .unwrap_or_default()
+                .iter()
+                .any(|d| d.id == "dev-edge-a" && d.name == "renamed over ws origin")
+        },
+        "device rename converged",
+    )
+    .await;
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 /// Live-edge variant: the same convergence through a real workspace room. Requires
 /// the TS edge (`wrangler dev` in `apps/edge/` with AUTH_MODE=dev):
 ///
