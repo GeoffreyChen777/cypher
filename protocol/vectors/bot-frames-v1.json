@@ -10,6 +10,7 @@
     {"name": "state awaiting review", "frame": {"t": "state", "exchangeId": "ex-1", "state": "awaiting_review"}},
     {"name": "link added by redeeming", "frame": {"t": "link", "connectionId": "cn-1", "op": "added", "peer": {"botRoomId": "room-a", "name": "Auth bot", "ownerName": "Alice"}}},
     {"name": "link added from an invite", "frame": {"t": "link", "connectionId": "cn-2", "op": "added", "peer": {"botRoomId": "room-b", "name": "Release bot", "ownerName": "Bob"}, "inviteId": "inv-1"}},
+    {"name": "link added with revision", "frame": {"t": "link", "connectionId": "cn-3", "op": "added", "peer": {"botRoomId": "room-c", "name": "Ops bot", "ownerName": "Carol"}, "rev": 2}},
     {"name": "link revoked", "frame": {"t": "link", "connectionId": "cn-1", "op": "revoked"}}
   ],
   "invalid": [
@@ -20,7 +21,8 @@
     {"name": "answer without a connection", "frame": {"t": "answer", "exchangeId": "ex-1", "status": "answered", "text": "a", "answeredAt": 1}},
     {"name": "state in camelCase", "frame": {"t": "state", "exchangeId": "ex-1", "state": "awaitingReview"}},
     {"name": "link with an unknown op", "frame": {"t": "link", "connectionId": "cn-1", "op": "paused"}},
-    {"name": "link peer without a room", "frame": {"t": "link", "connectionId": "cn-1", "op": "added", "peer": {"name": "x"}}}
+    {"name": "link peer without a room", "frame": {"t": "link", "connectionId": "cn-1", "op": "added", "peer": {"name": "x"}}},
+    {"name": "link with a negative revision", "frame": {"t": "link", "connectionId": "cn-1", "op": "revoked", "rev": -1}}
   ],
   "codes": [
     {"code": "room-a.c2VjcmV0_x-1", "room": "room-a", "secret": "c2VjcmV0_x-1"},

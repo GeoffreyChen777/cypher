@@ -64,6 +64,12 @@ pub enum BotFrame {
         /// The invite a peer redeemed, on the inviting side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invite_id: Option<String>,
+        /// Monotonic revision of this connection's pending link change. Present
+        /// on newer Edges so `ack.linkRevs` only clears the revision the host
+        /// actually observed; absent on older Edges (clients fall back to
+        /// `ack.links`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<u64>,
     },
     /// A frame from a newer Edge: acknowledged and skipped.
     #[serde(other)]
@@ -287,7 +293,9 @@ pub struct InboxPage {
 
 /// `POST /bots/:id/ack`: what the host has written down. `asks` names
 /// `ask` entries, `states` the `state` and `answer` entries of this bot's
-/// own questions (at the state they reported), `links` the `link` entries.
+/// own questions (at the state they reported), `link_revs` the `link` entries
+/// at the revision they reported, and `links` legacy unversioned `link`
+/// entries (for older Edges that omit `rev`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AckRequest {
@@ -297,11 +305,16 @@ pub struct AckRequest {
     pub states: Vec<StateAck>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_revs: Vec<LinkAck>,
 }
 
 impl AckRequest {
     pub fn is_empty(&self) -> bool {
-        self.asks.is_empty() && self.states.is_empty() && self.links.is_empty()
+        self.asks.is_empty()
+            && self.states.is_empty()
+            && self.links.is_empty()
+            && self.link_revs.is_empty()
     }
 }
 
@@ -310,6 +323,13 @@ impl AckRequest {
 pub struct StateAck {
     pub exchange_id: String,
     pub state: WireState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkAck {
+    pub connection_id: String,
+    pub rev: u64,
 }
 
 /// Every `/bots/*` error: `{error, message?}`.

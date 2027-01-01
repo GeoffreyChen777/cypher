@@ -52,7 +52,7 @@ export type BotFrame =
       answeredAt: number;
     }
   | { t: "state"; exchangeId: string; state: WireState }
-  | { t: "link"; connectionId: string; op: LinkOp; peer?: WirePeer; inviteId?: string };
+  | { t: "link"; connectionId: string; op: LinkOp; peer?: WirePeer; inviteId?: string; rev?: number };
 
 /** Longest question and answer, in UTF-8 bytes. */
 export const QUESTION_MAX_BYTES = 8 * 1024;
@@ -136,12 +136,16 @@ export const parseBotFrame = (value: unknown): BotFrame | undefined => {
       const peer = frame.peer === undefined ? undefined : parsePeer(frame.peer);
       if (frame.peer !== undefined && !peer) return undefined;
       if (frame.inviteId !== undefined && !isString(frame.inviteId)) return undefined;
+      if (frame.rev !== undefined && (typeof frame.rev !== "number" || !Number.isInteger(frame.rev) || frame.rev < 0)) {
+        return undefined;
+      }
       return {
         t: "link",
         connectionId: frame.connectionId,
         op: frame.op,
         ...(peer ? { peer } : {}),
-        ...(isString(frame.inviteId) ? { inviteId: frame.inviteId } : {})
+        ...(isString(frame.inviteId) ? { inviteId: frame.inviteId } : {}),
+        ...(frame.rev !== undefined ? { rev: frame.rev } : {})
       };
     }
     default:

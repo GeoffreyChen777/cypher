@@ -139,10 +139,23 @@ describe("BotRoom invites", () => {
     expect(redeemed.body.peer).toEqual({ botRoomId: alice.room, name: "Auth bot", ownerName: "alice" });
 
     expect(await inbox(alice)).toEqual([
-      { t: "link", connectionId, op: "added", peer: { botRoomId: bob.room, name: "Release bot", ownerName: "bob" }, inviteId: created.inviteId }
+      {
+        t: "link",
+        connectionId,
+        op: "added",
+        peer: { botRoomId: bob.room, name: "Release bot", ownerName: "bob" },
+        inviteId: created.inviteId,
+        rev: 1
+      }
     ]);
     expect(await inbox(bob)).toEqual([
-      { t: "link", connectionId, op: "added", peer: { botRoomId: alice.room, name: "Auth bot", ownerName: "alice" } }
+      {
+        t: "link",
+        connectionId,
+        op: "added",
+        peer: { botRoomId: alice.room, name: "Auth bot", ownerName: "alice" },
+        rev: 1
+      }
     ]);
     await call("alice", "POST", `/bots/${alice.room}/ack`, { links: [connectionId] });
     expect(await inbox(alice)).toEqual([]);
@@ -237,7 +250,7 @@ describe("BotRoom exchanges", () => {
     const connectionId = await connect(alice, bob);
     await ask(bob, connectionId, "Still there?", "ex-r");
     expect((await call("bob", "DELETE", `/bots/${bob.room}/connections/${connectionId}`)).status).toBe(200);
-    expect(await inbox(alice)).toEqual([{ t: "link", connectionId, op: "revoked" }]);
+    expect(await inbox(alice)).toEqual([{ t: "link", connectionId, op: "revoked", rev: 2 }]);
     expect(await inbox(bob)).toMatchObject([{ t: "answer", exchangeId: "ex-r", status: "expired" }]);
     expect((await ask(alice, connectionId)).status).toBe(404);
     expect((await ask(bob, connectionId)).status).toBe(404);
@@ -346,12 +359,65 @@ describe("BotRoom nudges", () => {
         t: "link",
         connectionId,
         op: "added",
-        peer: { botRoomId: alice.room, name: "Auth bot", ownerName: "alice", ownerAvatarUrl: newer }
+        peer: { botRoomId: alice.room, name: "Auth bot", ownerName: "alice", ownerAvatarUrl: newer },
+        rev: 2
       }
     ]);
     // Republishing the same profile announces nothing.
-    await call("bob", "POST", `/bots/${bob.room}/ack`, { links: [connectionId] });
+    await call("bob", "POST", `/bots/${bob.room}/ack`, { linkRevs: [{ connectionId, rev: 2 }] });
     expect((await republish(alice, newer)).status).toBe(200);
+    expect(await inbox(bob)).toEqual([]);
+  });
+
+  it("stale linkRevs ack does not drop a concurrent profile update or revocation", async () => {
+    const alice = await publish("alice", "Auth bot");
+    const bob = await publish("bob", "Release bot");
+    const photo1 = "https://avatars.githubusercontent.com/u/1?v=4";
+    const photo2 = "https://lh3.googleusercontent.com/a/new";
+    const republish = (bot: Bot, ownerAvatarUrl: string) =>
+      call(bot.user, "POST", `/bots/${bot.room}/publish`, {
+        name: "Auth bot",
+        ownerName: bot.user,
+        ownerAvatarUrl,
+        hostDeviceId: bot.device
+      });
+    expect((await republish(alice, photo1)).status).toBe(200);
+    const { code } = await invite(alice);
+    const redeemed = await call("bob", "POST", `/bots/${bob.room}/connect`, { code });
+    expect(redeemed.status).toBe(200);
+    const connectionId = redeemed.body.connectionId as string;
+
+    // Bob reads rev 1 (photo1) before Alice republishes photo2 (rev 2).
+    expect(await inbox(bob)).toEqual([
+      {
+        t: "link",
+        connectionId,
+        op: "added",
+        peer: { botRoomId: alice.room, name: "Auth bot", ownerName: "alice", ownerAvatarUrl: photo1 },
+        rev: 1
+      }
+    ]);
+    expect((await republish(alice, photo2)).status).toBe(200);
+
+    // Bob's stale ack for rev 1 must NOT wipe out the concurrent rev 2 update.
+    await call("bob", "POST", `/bots/${bob.room}/ack`, { linkRevs: [{ connectionId, rev: 1 }] });
+    expect(await inbox(bob)).toEqual([
+      {
+        t: "link",
+        connectionId,
+        op: "added",
+        peer: { botRoomId: alice.room, name: "Auth bot", ownerName: "alice", ownerAvatarUrl: photo2 },
+        rev: 2
+      }
+    ]);
+
+    // Alice revokes (rev 3) before Bob acks rev 2: stale rev 2 ack must NOT hide revocation.
+    expect((await call("alice", "DELETE", `/bots/${alice.room}/connections/${connectionId}`)).status).toBe(200);
+    await call("bob", "POST", `/bots/${bob.room}/ack`, { linkRevs: [{ connectionId, rev: 2 }] });
+    expect(await inbox(bob)).toEqual([{ t: "link", connectionId, op: "revoked", rev: 3 }]);
+
+    // Matching rev 3 ack clears the pending link frame.
+    await call("bob", "POST", `/bots/${bob.room}/ack`, { linkRevs: [{ connectionId, rev: 3 }] });
     expect(await inbox(bob)).toEqual([]);
   });
 });

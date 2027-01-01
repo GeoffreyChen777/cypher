@@ -86,6 +86,7 @@ interface ConnectionRow {
   revoked_at: number | null;
   invite_id: string | null;
   link_pending: string | null;
+  link_rev: number;
 }
 
 interface InboxRow {
@@ -163,11 +164,12 @@ export class BotRoom implements DurableObject {
       `CREATE TABLE IF NOT EXISTS connections (
         id TEXT PRIMARY KEY, peer_room TEXT NOT NULL, peer_name TEXT NOT NULL,
         peer_owner_name TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER,
-        invite_id TEXT, link_pending TEXT)`
+        invite_id TEXT, link_pending TEXT, link_rev INTEGER NOT NULL DEFAULT 0)`
     );
-    // Added with owners' photos; rooms made before have the table without it.
+    // Added later; rooms made before have the table without these columns.
     const columns = [...sql.exec("PRAGMA table_info(connections)")].map((row) => row.name);
     if (!columns.includes("peer_avatar")) sql.exec("ALTER TABLE connections ADD COLUMN peer_avatar TEXT");
+    if (!columns.includes("link_rev")) sql.exec("ALTER TABLE connections ADD COLUMN link_rev INTEGER NOT NULL DEFAULT 0");
     // Questions addressed to this bot. `text` is dropped once the host has it.
     sql.exec(
       `CREATE TABLE IF NOT EXISTS inbox (
@@ -519,7 +521,8 @@ export class BotRoom implements DurableObject {
               }
             }
           : {}),
-        ...(op === "added" && row.invite_id ? { inviteId: row.invite_id } : {})
+        ...(op === "added" && row.invite_id ? { inviteId: row.invite_id } : {}),
+        rev: row.link_rev
       });
     }
     for (const row of this.rows<InboxRow>(
@@ -582,8 +585,8 @@ export class BotRoom implements DurableObject {
     const connectionId = id(reply.connectionId, "connectionId");
     const createdAt = Number(reply.createdAt);
     this.ctx.storage.sql.exec(
-      `INSERT INTO connections (id, peer_room, peer_name, peer_owner_name, peer_avatar, created_at, link_pending)
-       VALUES (?, ?, ?, ?, ?, ?, 'added') ON CONFLICT(id) DO NOTHING`,
+      `INSERT INTO connections (id, peer_room, peer_name, peer_owner_name, peer_avatar, created_at, link_pending, link_rev)
+       VALUES (?, ?, ?, ?, ?, ?, 'added', 1) ON CONFLICT(id) DO NOTHING`,
       connectionId,
       peerRoom,
       peer.name,
@@ -610,7 +613,11 @@ export class BotRoom implements DurableObject {
   private async revoke(connectionId: string, room: string, now: number) {
     const row = this.connection(connectionId) ?? refuse(404, "no_connection", "No such connection.");
     if (row.revoked_at === null) {
-      this.ctx.storage.sql.exec("UPDATE connections SET revoked_at = ?, link_pending = NULL WHERE id = ?", now, connectionId);
+      this.ctx.storage.sql.exec(
+        "UPDATE connections SET revoked_at = ?, link_pending = NULL, link_rev = link_rev + 1 WHERE id = ?",
+        now,
+        connectionId
+      );
       this.expireConnection(connectionId, now);
       try {
         await this.peerCall(row.peer_room, "revoke", { connectionId, room });
@@ -727,6 +734,11 @@ export class BotRoom implements DurableObject {
         state
       );
     }
+    for (const entry of list(body.linkRevs)) {
+      const { connectionId, rev } = (entry ?? {}) as { connectionId?: unknown; rev?: unknown };
+      if (typeof connectionId !== "string" || typeof rev !== "number" || !Number.isInteger(rev) || rev < 0) continue;
+      sql.exec("UPDATE connections SET link_pending = NULL WHERE id = ? AND link_rev = ?", connectionId, rev);
+    }
     for (const connectionId of list(body.links)) {
       if (typeof connectionId !== "string") continue;
       sql.exec("UPDATE connections SET link_pending = NULL WHERE id = ?", connectionId);
@@ -765,8 +777,8 @@ export class BotRoom implements DurableObject {
         const connectionId = crypto.randomUUID();
         sql.exec("UPDATE invites SET uses = uses + 1 WHERE id = ?", invite.id);
         sql.exec(
-          `INSERT INTO connections (id, peer_room, peer_name, peer_owner_name, peer_avatar, created_at, invite_id, link_pending)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'added')`,
+          `INSERT INTO connections (id, peer_room, peer_name, peer_owner_name, peer_avatar, created_at, invite_id, link_pending, link_rev)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'added', 1)`,
           connectionId,
           body.room,
           String(peer!.name).slice(0, NAME_MAX),
@@ -787,7 +799,7 @@ export class BotRoom implements DurableObject {
           return ok({ ok: false });
         }
         sql.exec(
-          `UPDATE connections SET peer_name = ?, peer_owner_name = ?, peer_avatar = ?, link_pending = 'added'
+          `UPDATE connections SET peer_name = ?, peer_owner_name = ?, peer_avatar = ?, link_pending = 'added', link_rev = link_rev + 1
            WHERE id = ?`,
           String(peer.name).slice(0, NAME_MAX),
           String(peer.ownerName ?? "").slice(0, NAME_MAX),
@@ -801,7 +813,7 @@ export class BotRoom implements DurableObject {
         const row = typeof body.connectionId === "string" ? this.connection(body.connectionId) : undefined;
         if (!row || row.peer_room !== body.room) return ok({ ok: false });
         if (row.revoked_at === null) {
-          sql.exec("UPDATE connections SET revoked_at = ?, link_pending = 'revoked' WHERE id = ?", now, row.id);
+          sql.exec("UPDATE connections SET revoked_at = ?, link_pending = 'revoked', link_rev = link_rev + 1 WHERE id = ?", now, row.id);
           this.expireConnection(row.id, now);
           await this.nudgeHost();
         }

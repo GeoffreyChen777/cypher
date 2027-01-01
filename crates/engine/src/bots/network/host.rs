@@ -18,8 +18,8 @@ use cypher_doc::{MessagePart, MessageRole, SessionCommandPayload};
 use cypher_proto::{
     AckRequest, ActivityKind, AnswerRequest, AnswerStatus, Bot, BotChat, BotConnection,
     BotExchange, BotFrame, BotInvite, BotOrigin, BotThread, Chat, ChatConfig, ExchangeDirection,
-    ExchangeState, HarnessId, LinkOp, ReplyMode, RunRequest, SandboxLevel, SessionStatus, StateAck,
-    StateRequest, WIRE_ANSWER_MAX_BYTES, WireState,
+    ExchangeState, HarnessId, LinkAck, LinkOp, ReplyMode, RunRequest, SandboxLevel, SessionStatus,
+    StateAck, StateRequest, WIRE_ANSWER_MAX_BYTES, WireState,
 };
 
 use super::{Bots, is_settled, net, one_line, peer_label, scrub::scrub};
@@ -318,9 +318,13 @@ impl Bots {
                     op,
                     peer,
                     invite_id,
+                    rev,
                 } => {
                     self.on_link(bot, &connection_id, op, peer, invite_id.as_deref())?;
-                    ack.links.push(connection_id);
+                    match rev {
+                        Some(rev) => ack.link_revs.push(LinkAck { connection_id, rev }),
+                        None => ack.links.push(connection_id),
+                    }
                 }
                 BotFrame::Ask {
                     exchange_id,

@@ -59,6 +59,7 @@ struct Conn {
     revoked: bool,
     invite_id: Option<String>,
     link_pending: Option<LinkOp>,
+    link_rev: u64,
 }
 
 struct Incoming {
@@ -255,6 +256,7 @@ impl BotEdge for FakeEdge {
                             if let Some(conn) = hub.live_conn(&peer_room, &connection_id) {
                                 conn.peer = me.clone();
                                 conn.link_pending = Some(LinkOp::Added);
+                                conn.link_rev += 1;
                             }
                             nudges.extend(hub.nudge_for(&peer_room));
                         }
@@ -291,12 +293,14 @@ impl BotEdge for FakeEdge {
                     op: LinkOp::Added,
                     peer: Some(c.peer.clone()),
                     invite_id: c.invite_id.clone(),
+                    rev: Some(c.link_rev),
                 }),
                 Some(LinkOp::Revoked) => entries.push(BotFrame::Link {
                     connection_id: c.id.clone(),
                     op: LinkOp::Revoked,
                     peer: None,
                     invite_id: None,
+                    rev: Some(c.link_rev),
                 }),
                 None => {}
             }
@@ -424,6 +428,7 @@ impl BotEdge for FakeEdge {
                     revoked: false,
                     invite_id: Some(invite_id),
                     link_pending: Some(LinkOp::Added),
+                    link_rev: 1,
                 });
                 WirePeer {
                     bot_room_id: peer_room.clone(),
@@ -444,6 +449,7 @@ impl BotEdge for FakeEdge {
                     revoked: false,
                     invite_id: None,
                     link_pending: Some(LinkOp::Added),
+                    link_rev: 1,
                 });
             nudges = hub.nudge_for(&peer_room);
             connected = Connected {
@@ -472,6 +478,7 @@ impl BotEdge for FakeEdge {
             }
             conn.revoked = true;
             conn.link_pending = None;
+            conn.link_rev += 1;
             let peer_room = conn.peer_room.clone();
             expire(r, connection_id);
             if let Some(peer) = hub.rooms.get_mut(&peer_room)
@@ -482,6 +489,7 @@ impl BotEdge for FakeEdge {
             {
                 conn.revoked = true;
                 conn.link_pending = Some(LinkOp::Revoked);
+                conn.link_rev += 1;
                 expire(peer, connection_id);
             }
             nudges = hub.nudge_for(&peer_room);
@@ -638,6 +646,15 @@ impl BotEdge for FakeEdge {
                 .find(|o| o.exchange_id == ack.exchange_id && o.state == ack.state)
             {
                 o.acked_state = Some(o.state);
+            }
+        }
+        for lr in &request.link_revs {
+            if let Some(c) = r
+                .connections
+                .iter_mut()
+                .find(|c| c.id == lr.connection_id && c.link_rev == lr.rev)
+            {
+                c.link_pending = None;
             }
         }
         for id in &request.links {
