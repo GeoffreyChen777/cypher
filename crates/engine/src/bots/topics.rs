@@ -197,19 +197,17 @@ impl Bots {
 
     /// One look at every workspace this device hosts, at `now` (epoch ms).
     pub async fn topics_tick_at(&self, now: i64) {
-        let bots: Vec<Bot> = {
-            let workspace = &self.inner.workspace;
-            workspace
-                .read_bots()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|bot| bot.host_device_id == workspace.device_id())
-                .collect()
-        };
         let mut unsealed: Vec<(String, String)> = Vec::new();
         let mut faulted = false;
         {
             let _one = self.inner.topics.run.lock().await;
+            let workspace = &self.inner.workspace;
+            let bots: Vec<Bot> = workspace
+                .read_bots()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|bot| bot.host_device_id == workspace.device_id())
+                .collect();
             for bot in &bots {
                 match self.tend_topics(bot, now).await {
                     Ok(candidates) => unsealed.extend(candidates),

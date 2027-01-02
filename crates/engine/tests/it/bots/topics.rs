@@ -2209,6 +2209,30 @@ async fn migration_resumes_after_a_kill() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_ticks_do_not_double_migrate() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false).await;
+    rig.core.bots.hold_topics_host(true);
+    rig.core
+        .workspace
+        .delete_records(p::KIND_BOT_SEGMENTS, std::slice::from_ref(&bot.chat_id));
+    seed_legacy(&rig, &bot.chat_id, 4, 120);
+
+    // Two concurrent `topics_tick_at` calls must read the bot list *inside*
+    // `topics.run`; otherwise the second tick holds a stale `bot.chat_id` and
+    // re-migrates the legacy chat into a duplicate open topic row.
+    tokio::join!(rig.tick(now()), rig.tick(now()));
+
+    let moved = rig.bot(&bot.id);
+    assert_ne!(moved.chat_id, bot.chat_id);
+    let rows = rig.rows(&bot.id);
+    let ranges = rows.iter().filter(|s| s.range.is_some()).count();
+    let open = p::all_open_topics(&rows, &bot.id).len();
+    assert_eq!((ranges, rows.len(), open), (4, 5, 1));
+    rig.core.shutdown().await;
+}
+
 // ── deletion and the command ────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
