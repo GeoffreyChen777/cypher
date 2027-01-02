@@ -1372,7 +1372,9 @@ impl Bots {
             Fields::All,
         ) {
             tracing::warn!(bot = %bot_id, error = %err, "could not log bot activity");
+            return;
         }
+        prune_bot_activity(&self.inner.workspace, bot_id);
     }
 
     /// Change one work row under the row lock and write only the changed
@@ -1444,6 +1446,24 @@ fn diff_record_maps(
 /// inside `/a/b`).
 pub(super) fn is_within(path: &str, root: &str) -> bool {
     Path::new(path).starts_with(Path::new(root))
+}
+
+/// Keep at most [`p::KEEP_ACTIVITY`] activity rows for `bot_id`, deleting the
+/// oldest excess rows immediately (matching `bots/network.rs` and `bots/memory.rs`).
+fn prune_bot_activity(workspace: &WorkspaceHost, bot_id: &str) {
+    let mut mine: Vec<(i64, String)> = workspace
+        .read_bot_records()
+        .activity
+        .into_iter()
+        .filter(|a| a.bot_id == bot_id)
+        .map(|a| (a.at, a.id))
+        .collect();
+    if mine.len() > p::KEEP_ACTIVITY {
+        mine.sort();
+        let over = mine.len() - p::KEEP_ACTIVITY;
+        let stale: Vec<String> = mine.into_iter().take(over).map(|(_, id)| id).collect();
+        workspace.delete_records(p::KIND_BOT_ACTIVITY, &stale);
+    }
 }
 
 #[cfg(test)]
@@ -1739,5 +1759,60 @@ mod tests {
                 "summary": null,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn prune_bot_activity_keeps_newest_entries_for_target_bot_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = WorkspaceHost::open(
+            std::sync::Arc::new(cypher_sync::DocsStore::open(dir.path()).unwrap()),
+            crate::host::workspace_host::WorkspaceHostConfig {
+                device_id: "dev".into(),
+                device_name: "Local".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                allow_device_rejoin: false,
+            },
+        )
+        .unwrap();
+
+        let total = p::KEEP_ACTIVITY + 5;
+        for i in 0..total {
+            let entry = BotActivity {
+                id: format!("a-{i:04}"),
+                bot_id: "bot-a".into(),
+                at: 1_000 + i as i64,
+                kind: ActivityKind::SessionStarted,
+                text: format!("entry {i}"),
+                chat_id: None,
+                work_id: None,
+                space_id: None,
+            };
+            ws.put_record(p::KIND_BOT_ACTIVITY, &entry.id, &entry, Fields::All)
+                .unwrap();
+        }
+        let other = BotActivity {
+            id: "other-0".into(),
+            bot_id: "bot-b".into(),
+            at: 1,
+            kind: ActivityKind::SessionStarted,
+            text: "other".into(),
+            chat_id: None,
+            work_id: None,
+            space_id: None,
+        };
+        ws.put_record(p::KIND_BOT_ACTIVITY, &other.id, &other, Fields::All)
+            .unwrap();
+
+        prune_bot_activity(&ws, "bot-a");
+
+        let records = ws.read_bot_records().activity;
+        let mine: Vec<&BotActivity> = records.iter().filter(|a| a.bot_id == "bot-a").collect();
+        let others: Vec<&BotActivity> = records.iter().filter(|a| a.bot_id == "bot-b").collect();
+        assert_eq!(mine.len(), p::KEEP_ACTIVITY);
+        assert!(mine.iter().all(|a| a.at >= 1_005), "oldest 5 pruned");
+        assert_eq!(others.len(), 1, "other bot activity untouched");
     }
 }

@@ -48,7 +48,7 @@ Client→server:
 
 | frame | shape |
 |---|---|
-| hello | `{t:"hello", cursor: number\|null, device, caps?: ["trust"]}` — must be first; `caps` names the optional server frames the client understands |
+| hello | `{t:"hello", cursor: number\|null, device, caps?: ["trust", "e2e1", "notify", "conn_presence", "paged_sync"]}` — must be first; `caps` names the optional server frames the client understands |
 | push | `{t:"push", batch, ops: [Op]}` |
 | presence | `{t:"presence", at}` |
 | probe | `{t:"probe"}` |
@@ -58,6 +58,7 @@ Server→client:
 | frame | shape |
 |---|---|
 | state | `{t:"state", seq, full, rows, gcFloor, presence, trust?: {length}}` — hello reply; `full=false` ⇒ rows are the `seq > cursor` delta; `trust` (the user's trust chain length) only for a `trust`-capable hello when the room knows it |
+| state_paged | `{t:"state_paged", seq, full, gcFloor}` — sent instead of `state` only to sockets whose hello declared `caps: ["paged_sync"]` when the SQLite size estimate of pending `rows` exceeds `512 KiB`. Leaves the socket unready (`ready = false`, no row broadcasts) so the client fetches pages over HTTPS (`GET /rows?paged=1`) and re-sends `hello(cursor: baseSeq)` on the **same WebSocket** for a fast incremental join |
 | rows | `{t:"rows", seq, rows}` — merged full rows for every touched row, broadcast to all sockets |
 | ack | `{t:"ack", batch, seq, applied}` |
 | presence | `{t:"presence", device, at}` |
@@ -107,6 +108,32 @@ The vectors are in `protocol/vectors/registry-core-v1.json`; see
   on the op), so nothing is lost.
 - Local-only rows on a full resync re-seed the same way; unpushed writes always live in
   the pending queue and replay over whatever the server returns.
+
+## Paginated HTTPS pull (`GET /rows?paged=1`) and `state_paged` handoff
+
+Large registries (10+ MiB across thousands of rows) exceed mobile WebSocket frame limits
+and make single-frame joins slow or fragile.
+
+- **Query parameters** (when `paged=1` is passed to `GET /registry/:orgId/rows`; omitting
+  `paged=1` preserves the legacy unpaged JSON response unchanged):
+  - `maxBytes`: soft serialized byte budget per page (default `1_048_576`, clamped to `64 KiB..4 MiB`).
+  - `maxRows`: row cap per page (default `1000`, clamped to `1..5000`).
+  - `afterKind` / `afterId`: `(kind, id)` keyset continuation cursor for `full=true` scans.
+  - `since`: delta cursor (same `full` decision as WS `hello`: `cursor === null || cursor < gcFloor || cursor > seq`).
+- **Full pagination (`full: true`)**:
+  - Ordered by primary key `(kind, id)` (`WHERE (kind > ? OR (kind = ? AND id > ?)) ORDER BY kind, id LIMIT maxRows + 1`).
+  - Always returns at least 1 row when any remain so an oversized single row never deadlocks.
+  - Response: `{ seq, full: true, gcFloor, rows, presence, hasMore, nextAfterKind?, nextAfterId? }`.
+  - Clients record `baseSeq = page1.seq`, pull continuation pages with `since` omitted, restart from page 1 (bounded retries) if `lastPage.gcFloor > baseSeq` or `lastPage.seq < baseSeq`, and apply the accumulated snapshot atomically at `seq = baseSeq, full = true`. The follow-up `hello(cursor: baseSeq)` on the same WebSocket reconciles all concurrent writes/deletes that landed during the scan.
+- **Delta pagination (`full: false`)**:
+  - Ordered by `(seq, kind, id)` (`WHERE seq > cursor`), never splitting rows sharing the same `seq` batch across pages (always emits at least one complete `seq` batch).
+  - Intermediate pages return `{ seq: lastEmittedSeq, full: false, gcFloor, rows, presence, hasMore: true, nextSince: lastEmittedSeq }`; the final page returns `{ seq: roomSeq, full: false, gcFloor, rows, presence, hasMore: false }`.
+- **Mixed-version compatibility matrix**:
+
+| Edge \ Client | Old client (no `paged_sync`, unpaged `GET /rows`) | New client (`caps: ["paged_sync"]`, `paged=1`, 32 MiB fallback ceilings) |
+| --- | --- | --- |
+| **Old Edge** (ignores `paged_sync` & `paged=1`, omits `hasMore`) | Legacy single-frame `state` / unpaged `/rows` (unchanged). | `hello` receives single `state` (accepted up to 32 MiB on iOS/Rust); `/rows` omits `hasMore` → treated as single-page response (accepted up to 32 MiB). |
+| **New Edge** (`state_paged` > 512 KiB, `GET /rows?paged=1`) | Never sent `state_paged` (capability-gated); unpaged `/rows` unchanged. | Large `hello` gets `state_paged` (`ready = false`) → client pulls `GET /rows?paged=1` → re-sends `hello(cursor: baseSeq)` on same WS for tiny delta `state` join. |
 
 ## Presence and operations
 

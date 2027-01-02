@@ -66,9 +66,12 @@ const BACKOFF_CAP: Duration = Duration::from_secs(30);
 /// joining otherwise redialed every [`BACKOFF_BASE`] forever.
 const HEALTHY_SESSION: Duration = Duration::from_secs(30);
 const HTTP_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
-/// Registry pulls are JSON and buffered in memory. The Edge endpoint returns
-/// the current table, so refuse an unexpectedly large body before decoding.
-const MAX_HTTP_PULL_BYTES: usize = 8 * 1024 * 1024;
+/// Registry pulls are JSON and buffered in memory. Raised to 32 MiB as a
+/// safety fallback for older Edges that ignore `paged=1` and return the full
+/// table in one response.
+const MAX_HTTP_PULL_BYTES: usize = 32 * 1024 * 1024;
+/// Default soft per-page byte budget requested from `GET /rows?paged=1`.
+const DEFAULT_HTTP_PAGE_BYTES: usize = 1024 * 1024;
 
 /// Quiet-room probe cadence default. The workspace registry is one room per
 /// engine, so a fixed 15min cadence costs ~100 DO wakes/day total.
@@ -154,9 +157,36 @@ pub enum RegistryEvent {
     Trust { length: u64, e2e: Option<E2eHead> },
 }
 
-/// Plain-HTTPS pull/push transport used when the WebSocket is unavailable.
+/// Query parameters for `GET /registry/:org/rows`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistryPullQuery {
+    /// Delta cursor (`None` asks for a full snapshot).
+    pub since: Option<u64>,
+    /// Request paginated responses (`paged=1`).
+    pub paged: bool,
+    /// Keyset cursor for `full=true` pagination (`(kind, id)`).
+    pub after_kind: Option<String>,
+    pub after_id: Option<String>,
+    /// Soft per-page byte budget (`maxBytes`).
+    pub max_bytes: Option<usize>,
+    /// Optional row cap (`maxRows`).
+    pub max_rows: Option<usize>,
+    /// Whether to piggyback an HTTP presence beat (`beat=1`).
+    pub beat: bool,
+}
+
+/// Plain-HTTPS pull/push transport used when the WebSocket is unavailable or
+/// when the server hands off an oversized `hello` via `state_paged`.
 pub trait RegistryTransport: Send + Sync + 'static {
     fn fetch(&self, since: u64) -> BoxFuture<'static, Result<String, SyncError>>;
+
+    fn fetch_page(
+        &self,
+        query: RegistryPullQuery,
+    ) -> BoxFuture<'static, Result<String, SyncError>> {
+        self.fetch(query.since.unwrap_or(0))
+    }
+
     fn push(&self, body: String) -> BoxFuture<'static, Result<String, SyncError>>;
 }
 

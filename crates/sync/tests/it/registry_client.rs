@@ -486,6 +486,7 @@ async fn trust_head_arrives_in_state_and_in_trust_frames() {
             "e2e1".to_string(),
             "notify".to_string(),
             "conn_presence".to_string(),
+            "paged_sync".to_string(),
         ]]
     );
 
@@ -843,4 +844,316 @@ async fn conn_presence_negotiates_marks_gone_switches_mode_and_falls_back_on_leg
     );
     assert!(!client_old.presence_mode().is_relaxed());
     client_old.shutdown().await;
+}
+
+type FetchHook = Arc<dyn Fn(usize, &cypher_sync::RegistryPullQuery) + Send + Sync>;
+
+/// Mock HTTPS transport backed by [`MockRegistryServer`] with configurable
+/// per-page row limit, legacy unpaged mode, and optional per-page hook (for
+/// injecting concurrent writes or mid-scan GC jumps).
+struct MockPagedTransport {
+    server: Arc<MockRegistryServer>,
+    max_rows: usize,
+    legacy_unpaged: bool,
+    fetches: Arc<std::sync::atomic::AtomicUsize>,
+    on_fetch: Option<FetchHook>,
+}
+
+impl cypher_sync::RegistryTransport for MockPagedTransport {
+    fn fetch(
+        &self,
+        since: u64,
+    ) -> futures::future::BoxFuture<'static, Result<String, cypher_sync::SyncError>> {
+        self.fetch_page(cypher_sync::RegistryPullQuery {
+            since: Some(since),
+            paged: false,
+            after_kind: None,
+            after_id: None,
+            max_bytes: None,
+            max_rows: None,
+            beat: true,
+        })
+    }
+
+    fn fetch_page(
+        &self,
+        query: cypher_sync::RegistryPullQuery,
+    ) -> futures::future::BoxFuture<'static, Result<String, cypher_sync::SyncError>> {
+        let idx = self
+            .fetches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if let Some(hook) = &self.on_fetch {
+            hook(idx, &query);
+        }
+        let body = self
+            .server
+            .http_rows(&query, Some(self.max_rows), self.legacy_unpaged);
+        Box::pin(async move { Ok(body) })
+    }
+
+    fn push(
+        &self,
+        _body: String,
+    ) -> futures::future::BoxFuture<'static, Result<String, cypher_sync::SyncError>> {
+        Box::pin(async { Ok(r#"{"batch":"","seq":0,"applied":0}"#.into()) })
+    }
+}
+
+fn chat_upsert_op(id: &str, title: &str, n: u64) -> cypher_doc::RowOp {
+    let mut set = std::collections::BTreeMap::new();
+    set.insert("id".into(), serde_json::json!(id));
+    set.insert("deviceId".into(), serde_json::json!("dev-seed"));
+    set.insert("title".into(), serde_json::json!(title));
+    set.insert("archived".into(), serde_json::json!(false));
+    set.insert(
+        "createdAt".into(),
+        serde_json::json!(1_700_000_000_000i64 + n as i64),
+    );
+    cypher_doc::RowOp {
+        kind: "chats".into(),
+        id: id.into(),
+        op: cypher_doc::OpKind::Upsert,
+        set: Some(set),
+        hlc: format!("{:013}-000001-dev-seed", 1_700_000_000_000u64 + n),
+        clocks: None,
+    }
+}
+
+fn chat_delete_op(id: &str, n: u64) -> cypher_doc::RowOp {
+    cypher_doc::RowOp {
+        kind: "chats".into(),
+        id: id.into(),
+        op: cypher_doc::OpKind::Delete,
+        set: None,
+        hlc: format!("{:013}-000001-dev-seed", 1_700_000_000_000u64 + n),
+        clocks: None,
+    }
+}
+
+/// `state_paged` WS handoff -> multi-page full HTTPS pull with concurrent writes
+/// mid-scan -> same-WebSocket re-hello(cursor: base_seq) catches up everything.
+#[tokio::test]
+async fn state_paged_handoff_pages_full_catches_up_concurrent_writes_on_same_socket() {
+    let server = Arc::new(MockRegistryServer::start().await);
+    // Seed seq 1 (old baseline), then seq 2 (10 rows) with gc_floor = 2 so a
+    // returning client at cursor=1 is non-cold (hedged dial -> WS hello first)
+    // and triggers a full `state_paged` handoff.
+    assert_eq!(
+        server.apply_ops(&[chat_upsert_op("stale-old", "Old", 1)]),
+        1
+    );
+    let seed_ops: Vec<_> = (0..10)
+        .map(|i| chat_upsert_op(&format!("c-{i:02}"), &format!("Chat {i}"), i + 10))
+        .collect();
+    assert_eq!(server.apply_ops(&seed_ops), 2);
+    server.set_gc_floor(2);
+
+    // Threshold forces `state_paged` on full snapshot (11 rows), while a tiny
+    // delta after re-hello stays well below threshold and joins directly.
+    server.set_state_paged_threshold(Some(1_500));
+
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_hook = server.clone();
+    let injected_hook = injected.clone();
+    let transport = Arc::new(MockPagedTransport {
+        server: server.clone(),
+        max_rows: 3,
+        legacy_unpaged: false,
+        fetches: fetches.clone(),
+        on_fetch: Some(Arc::new(move |call_idx, query| {
+            // After page 1 (which captured base_seq=2 and c-00..c-02), inject
+            // concurrent writes touching already-scanned c-00, deleting c-01,
+            // and adding c-99 (seq=3).
+            if call_idx == 2
+                && query.after_kind.is_some()
+                && !injected_hook.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                server_hook.apply_ops(&[
+                    chat_upsert_op("c-00", "Renamed during page", 500),
+                    chat_delete_op("c-01", 501),
+                    chat_upsert_op("c-99", "Added during page", 502),
+                ]);
+            }
+        })),
+    });
+
+    // Returning client with stale cursor=1 (< gc_floor=2).
+    let doc = new_doc("dev-returning");
+    {
+        let mut d = doc.lock().unwrap();
+        let old_row = server.row("chats", "stale-old").unwrap();
+        d.apply_state(1, true, 0, vec![old_row]);
+    }
+    let client = RegistryClient::connect_via_transport(
+        Arc::new(cypher_sync::StaticUrl(server.url())),
+        doc.clone(),
+        "dev-returning",
+        transport,
+    )
+    .await
+    .expect("connects");
+
+    wait_until(|| {
+        let d = doc.lock().unwrap();
+        d.cursor() == 3 && client.stats().connected
+    })
+    .await;
+
+    assert_eq!(
+        server.state_paged_sent(),
+        1,
+        "expected exactly 1 state_paged handoff"
+    );
+    // All pages pulled over HTTPS (11 rows / 3 per page = 4+ pages).
+    assert!(
+        fetches.load(std::sync::atomic::Ordering::SeqCst) >= 4,
+        "expected multi-page HTTPS fetch"
+    );
+    // Same WebSocket handled both hellos (no reconnect needed).
+    assert_eq!(server.ws_connections(), 1, "re-hello must stay on same WS");
+    assert_eq!(client.stats().disconnects, 0);
+
+    let chats = doc.lock().unwrap().read_chats().unwrap();
+    assert_eq!(chats.len(), 11, "11 initial - 1 deleted + 1 added");
+    let c0 = chats.iter().find(|c| c.id == "c-00").unwrap();
+    assert_eq!(c0.title.as_deref(), Some("Renamed during page"));
+    assert!(chats.iter().all(|c| c.id != "c-01"), "c-01 deleted");
+    assert!(chats.iter().any(|c| c.id == "c-99"), "c-99 present");
+
+    client.shutdown().await;
+}
+
+/// Mid-scan `gcFloor > base_seq` restarts the full paged pull from page 1 cleanly.
+#[tokio::test]
+async fn paged_full_pull_restarts_when_gc_floor_advances_past_base_seq() {
+    let server = Arc::new(MockRegistryServer::start().await);
+    let seed_ops: Vec<_> = (0..6)
+        .map(|i| chat_upsert_op(&format!("c-{i:02}"), &format!("Chat {i}"), i + 1))
+        .collect();
+    assert_eq!(server.apply_ops(&seed_ops), 1);
+    server.set_state_paged_threshold(Some(1_000));
+
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bumped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_hook = server.clone();
+    let bumped_hook = bumped.clone();
+    let transport = Arc::new(MockPagedTransport {
+        server: server.clone(),
+        max_rows: 2,
+        legacy_unpaged: false,
+        fetches: fetches.clone(),
+        on_fetch: Some(Arc::new(move |call_idx, query| {
+            // On the first continuation page, advance seq=2 and gcFloor=2 (> base_seq=1).
+            if call_idx == 2
+                && query.after_kind.is_some()
+                && !bumped_hook.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                server_hook.apply_ops(&[chat_upsert_op("c-gc", "Post GC", 200)]);
+                server_hook.set_gc_floor(2);
+            }
+        })),
+    });
+
+    let doc = new_doc("dev-gc");
+    let client = RegistryClient::connect_via_transport(
+        Arc::new(cypher_sync::StaticUrl(server.url())),
+        doc.clone(),
+        "dev-gc",
+        transport,
+    )
+    .await
+    .expect("connects");
+
+    wait_until(|| doc.lock().unwrap().cursor() == 2 && client.stats().connected).await;
+    // 2 pages on failed attempt + 4 pages on fresh retry (7 rows / 2 per page) = 6 fetches.
+    assert!(
+        fetches.load(std::sync::atomic::Ordering::SeqCst) >= 6,
+        "expected full restart after gcFloor jump"
+    );
+    let chats = doc.lock().unwrap().read_chats().unwrap();
+    assert_eq!(chats.len(), 7);
+    assert!(chats.iter().any(|c| c.id == "c-gc"));
+    client.shutdown().await;
+}
+
+/// Multi-page delta pull (`full=false`) via `state_paged` advances `nextSince`
+/// across `seq` boundaries and joins on the same WebSocket.
+#[tokio::test]
+async fn state_paged_delta_pages_by_seq_and_legacy_edge_single_page_works() {
+    let server = Arc::new(MockRegistryServer::start().await);
+    assert_eq!(server.apply_ops(&[chat_upsert_op("base", "Base", 1)]), 1);
+    for seq_batch in 2u64..=6 {
+        let ops = vec![
+            chat_upsert_op(&format!("d-{seq_batch}-a"), "A", seq_batch * 10),
+            chat_upsert_op(&format!("d-{seq_batch}-b"), "B", seq_batch * 10 + 1),
+        ];
+        assert_eq!(server.apply_ops(&ops), seq_batch);
+    }
+
+    // Client already synced through seq 1; delta has 10 rows across seq 2..=6.
+    let doc = new_doc("dev-delta");
+    {
+        let mut d = doc.lock().unwrap();
+        let base_row = server.row("chats", "base").unwrap();
+        d.apply_state(1, true, 0, vec![base_row]);
+    }
+    server.set_state_paged_threshold(Some(1_200));
+
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport = Arc::new(MockPagedTransport {
+        server: server.clone(),
+        max_rows: 3, // forces multiple seq-boundary delta pages
+        legacy_unpaged: false,
+        fetches: fetches.clone(),
+        on_fetch: None,
+    });
+    let client = RegistryClient::connect_via_transport(
+        Arc::new(cypher_sync::StaticUrl(server.url())),
+        doc.clone(),
+        "dev-delta",
+        transport,
+    )
+    .await
+    .expect("connects");
+
+    wait_until(|| doc.lock().unwrap().cursor() == 6 && client.stats().connected).await;
+    assert!(server.state_paged_sent() >= 1);
+    assert!(
+        fetches.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+        "expected multi-page delta fetch"
+    );
+    assert_eq!(server.ws_connections(), 1, "delta re-hello on same WS");
+    assert_eq!(doc.lock().unwrap().read_chats().unwrap().len(), 11);
+    client.shutdown().await;
+
+    // Legacy Edge compatibility: ignores `paged=1` and omits `hasMore`.
+    let legacy_doc = new_doc("dev-legacy-edge");
+    let legacy_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let legacy_transport = Arc::new(MockPagedTransport {
+        server: server.clone(),
+        max_rows: 2,
+        legacy_unpaged: true,
+        fetches: legacy_fetches.clone(),
+        on_fetch: None,
+    });
+    let legacy_client = RegistryClient::connect_via_transport(
+        Arc::new(cypher_sync::StaticUrl(server.url())),
+        legacy_doc.clone(),
+        "dev-legacy-edge",
+        legacy_transport,
+    )
+    .await
+    .expect("connects against legacy unpaged Edge");
+
+    wait_until(|| legacy_doc.lock().unwrap().cursor() == 6 && legacy_client.stats().connected)
+        .await;
+    assert_eq!(legacy_doc.lock().unwrap().read_chats().unwrap().len(), 11);
+    assert_eq!(
+        legacy_fetches.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "unpaged response without hasMore completes in a single pull"
+    );
+    legacy_client.shutdown().await;
 }

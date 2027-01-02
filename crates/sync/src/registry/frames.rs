@@ -28,8 +28,19 @@ pub const CAP_NOTIFY: &str = "notify";
 /// `state.legacyPeers`, so clients fall back to the 15s/45s beat cadence.
 pub const CAP_CONN_PRESENCE: &str = "conn_presence";
 
+/// Hello capability: oversized WS `state` handoff via `state_paged` +
+/// paginated `GET /rows?paged=1`, followed by re-sending `hello` on the same
+/// WebSocket. Older rooms ignore the capability and send a normal `state`.
+pub const CAP_PAGED_SYNC: &str = "paged_sync";
+
 /// Every capability this client declares.
-pub const CAPS: &[&str] = &[CAP_TRUST, CAP_E2E, CAP_NOTIFY, CAP_CONN_PRESENCE];
+pub const CAPS: &[&str] = &[
+    CAP_TRUST,
+    CAP_E2E,
+    CAP_NOTIFY,
+    CAP_CONN_PRESENCE,
+    CAP_PAGED_SYNC,
+];
 
 fn default_true() -> bool {
     true
@@ -98,6 +109,17 @@ pub enum ServerFrame {
         /// `true` so older rooms stay on 15s/45s cadence).
         #[serde(rename = "legacyPeers", default = "default_true")]
         legacy_peers: bool,
+    },
+    /// Server deferred an oversized `state` reply to paginated HTTPS
+    /// (`GET /rows?paged=1`, sent only to sockets that declared
+    /// [`CAP_PAGED_SYNC`]). The socket remains unready until the client finishes
+    /// paging over HTTPS and re-sends `hello(cursor: base_seq)` on the same WS.
+    #[serde(rename = "state_paged")]
+    StatePaged {
+        seq: u64,
+        full: bool,
+        #[serde(rename = "gcFloor", default)]
+        gc_floor: u64,
     },
     Rows {
         seq: u64,
@@ -194,8 +216,34 @@ mod tests {
         .unwrap();
         assert_eq!(
             hello,
-            serde_json::json!({"t":"hello","cursor":4,"device":"dev-a","caps":["trust","e2e1","notify","conn_presence"]})
+            serde_json::json!({"t":"hello","cursor":4,"device":"dev-a","caps":["trust","e2e1","notify","conn_presence","paged_sync"]})
         );
+    }
+
+    #[test]
+    fn state_paged_frame_parses() {
+        let paged: ServerFrame = serde_json::from_str(
+            r#"{"t":"state_paged","seq":909377,"full":true,"gcFloor":624399}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            paged,
+            ServerFrame::StatePaged {
+                seq: 909377,
+                full: true,
+                gc_floor: 624399,
+            }
+        ));
+        let delta_paged: ServerFrame =
+            serde_json::from_str(r#"{"t":"state_paged","seq":12,"full":false}"#).unwrap();
+        assert!(matches!(
+            delta_paged,
+            ServerFrame::StatePaged {
+                seq: 12,
+                full: false,
+                gc_floor: 0,
+            }
+        ));
     }
 
     #[test]

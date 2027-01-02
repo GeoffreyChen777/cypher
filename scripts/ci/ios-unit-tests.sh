@@ -50,6 +50,14 @@ if [[ "${CYPHER_STRESS_TESTS:-0}" == 1 ]]; then
 fi
 xcodebuild "${common[@]}" -scheme Cypher -skip-testing:CypherTests/AppLaunchTests test
 
+# Clear any lingering hosted-test process and wait for simulator services to
+# settle before relaunching the same bundle ID in a fresh process; avoids
+# CoreSimulator's `No such process` launch-handover race on Xcode 27.
+if [[ "$simulator" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
+  xcrun simctl terminate "$simulator" ai.mvp-lab.cypher.ios >/dev/null 2>&1 || true
+  xcrun simctl bootstatus "$simulator" -b >/dev/null 2>&1 || true
+fi
+
 # Reuse the same products in a fresh process. This scheme runs the actual
 # app with an offline route, not the blank host or an external UI driver.
 xcodebuild "${common[@]}" -scheme CypherLaunch \

@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use cypher_doc::{RegistryRow, RowOp, apply_op};
 
+use super::RegistryPullQuery;
 use super::frames::E2eHead;
 use crate::lock;
 
@@ -65,6 +66,13 @@ struct Shared {
     sockets: HashMap<u64, LiveSocket>,
     /// How long a hello waits for its `state` (a slow or stalled join).
     state_delay: std::time::Duration,
+    /// When `Some(limit)`, a `hello` with `caps: ["paged_sync"]` whose pending
+    /// serialized rows exceed `limit` bytes gets `state_paged` (with `ready = false`).
+    state_paged_threshold: Option<usize>,
+    /// Number of `state_paged` frames sent (assertion surface for tests).
+    state_paged_sent: u64,
+    /// Total WebSocket connections accepted (proves re-hello stays on same WS).
+    ws_connections: u64,
 }
 
 fn has_legacy_peers(sockets: &HashMap<u64, LiveSocket>, for_id: u64, for_device: &str) -> bool {
@@ -144,6 +152,7 @@ impl MockRegistryServer {
                     let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
                         return;
                     };
+                    lock(&state).ws_connections += 1;
                     serve(ws, state, bcast, trust, drop_rx).await;
                 });
             }
@@ -288,6 +297,200 @@ impl MockRegistryServer {
     pub fn set_gc_floor(&self, floor: u64) {
         lock(&self.state).gc_floor = floor;
     }
+
+    /// Configure the byte threshold above which `hello` with `paged_sync`
+    /// answers `state_paged` instead of a single `state` frame.
+    pub fn set_state_paged_threshold(&self, threshold: Option<usize>) {
+        lock(&self.state).state_paged_threshold = threshold;
+    }
+
+    /// Number of `state_paged` frames sent so far.
+    pub fn state_paged_sent(&self) -> u64 {
+        lock(&self.state).state_paged_sent
+    }
+
+    /// Total WebSocket connections accepted so far.
+    pub fn ws_connections(&self) -> u64 {
+        lock(&self.state).ws_connections
+    }
+
+    /// Apply a batch of ops directly on the mock server (simulating a
+    /// concurrent writer during pagination or before a client joins).
+    pub fn apply_ops(&self, ops: &[RowOp]) -> u64 {
+        let mut state = lock(&self.state);
+        let next_seq = state.seq + 1;
+        let mut touched: Vec<RegistryRow> = Vec::new();
+        let mut applied = 0u64;
+        for op in ops {
+            let key = (op.kind.clone(), op.id.clone());
+            let before = touched
+                .iter()
+                .find(|r| r.kind == op.kind && r.id == op.id)
+                .or_else(|| state.rows.get(&key));
+            let (next, changed) = apply_op(before, op);
+            let Some(mut next) = next else { continue };
+            if !changed {
+                continue;
+            }
+            applied += 1;
+            next.seq = next_seq;
+            touched.retain(|r| !(r.kind == next.kind && r.id == next.id));
+            touched.push(next);
+        }
+        if applied > 0 {
+            for row in &touched {
+                state
+                    .rows
+                    .insert((row.kind.clone(), row.id.clone()), row.clone());
+            }
+            state.seq = next_seq;
+        }
+        state.seq
+    }
+
+    /// Serve `GET /rows` (paginated when `query.paged && !legacy_unpaged`)
+    /// matching `apps/edge/src/registry/registry-room.ts`.
+    pub fn http_rows(
+        &self,
+        query: &RegistryPullQuery,
+        max_rows_override: Option<usize>,
+        legacy_unpaged: bool,
+    ) -> String {
+        let state = lock(&self.state);
+        let seq = state.seq;
+        let gc_floor = state.gc_floor;
+        let cursor = query.since;
+        let full = match cursor {
+            None => true,
+            Some(c) => c < gc_floor || c > seq,
+        };
+        if !query.paged || legacy_unpaged {
+            let mut rows: Vec<&RegistryRow> = state
+                .rows
+                .values()
+                .filter(|r| full || r.seq > cursor.unwrap_or(0))
+                .collect();
+            rows.sort_by_key(|r| (r.seq, &r.kind, &r.id));
+            return json!({
+                "seq": seq,
+                "full": full,
+                "gcFloor": gc_floor,
+                "rows": rows,
+                "presence": state.presence,
+            })
+            .to_string();
+        }
+        let max_bytes = query.max_bytes.unwrap_or(1_048_576);
+        let max_rows = max_rows_override
+            .or(query.max_rows)
+            .unwrap_or(1000)
+            .clamp(1, 5000);
+        if full {
+            let mut all: Vec<&RegistryRow> = state.rows.values().collect();
+            all.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+            let iter = all.into_iter().filter(|r| match &query.after_kind {
+                Some(ak) => {
+                    let ai = query.after_id.as_deref().unwrap_or("");
+                    r.kind.as_str() > ak.as_str()
+                        || (r.kind.as_str() == ak.as_str() && r.id.as_str() > ai)
+                }
+                None => true,
+            });
+            let mut rows: Vec<&RegistryRow> = Vec::new();
+            let mut used_bytes = 0usize;
+            let mut has_more = false;
+            for r in iter {
+                if rows.len() >= max_rows {
+                    has_more = true;
+                    break;
+                }
+                let row_bytes = serde_json::to_string(r).unwrap().len() + 1;
+                if !rows.is_empty() && used_bytes + row_bytes > max_bytes {
+                    has_more = true;
+                    break;
+                }
+                rows.push(r);
+                used_bytes += row_bytes;
+            }
+            let mut body = json!({
+                "seq": seq,
+                "full": true,
+                "gcFloor": gc_floor,
+                "rows": rows,
+                "presence": state.presence,
+                "hasMore": has_more,
+            });
+            if has_more && let Some(last) = rows.last() {
+                body["nextAfterKind"] = json!(last.kind);
+                body["nextAfterId"] = json!(last.id);
+            }
+            return body.to_string();
+        }
+
+        // Delta mode: atomic seq-boundary pagination.
+        let since = cursor.unwrap_or(0);
+        let mut all: Vec<&RegistryRow> = state.rows.values().filter(|r| r.seq > since).collect();
+        all.sort_by(|a, b| (a.seq, &a.kind, &a.id).cmp(&(b.seq, &b.kind, &b.id)));
+        let mut rows: Vec<&RegistryRow> = Vec::new();
+        let mut used_bytes = 0usize;
+        let mut last_emitted_seq = since;
+        let mut has_more = false;
+
+        let mut batch_seq: Option<u64> = None;
+        let mut batch_rows: Vec<&RegistryRow> = Vec::new();
+        let mut batch_bytes = 0usize;
+
+        for r in all {
+            let row_bytes = serde_json::to_string(r).unwrap().len() + 1;
+            if let Some(bs) = batch_seq
+                && r.seq != bs
+            {
+                rows.append(&mut batch_rows);
+                used_bytes += batch_bytes;
+                last_emitted_seq = bs;
+                batch_seq = Some(r.seq);
+                if !rows.is_empty()
+                    && (rows.len() + 1 > max_rows || used_bytes + row_bytes > max_bytes)
+                {
+                    has_more = true;
+                    break;
+                }
+                batch_rows.push(r);
+                batch_bytes = row_bytes;
+                continue;
+            }
+            batch_seq = Some(r.seq);
+            if !rows.is_empty()
+                && (rows.len() + batch_rows.len() + 1 > max_rows
+                    || used_bytes + batch_bytes + row_bytes > max_bytes)
+            {
+                batch_rows.clear();
+                has_more = true;
+                break;
+            }
+            batch_rows.push(r);
+            batch_bytes += row_bytes;
+        }
+        if !has_more
+            && let Some(bs) = batch_seq
+            && !batch_rows.is_empty()
+        {
+            rows.append(&mut batch_rows);
+            last_emitted_seq = bs;
+        }
+        let mut body = json!({
+            "seq": if has_more { last_emitted_seq } else { seq },
+            "full": false,
+            "gcFloor": gc_floor,
+            "rows": rows,
+            "presence": state.presence,
+            "hasMore": has_more,
+        });
+        if has_more {
+            body["nextSince"] = json!(last_emitted_seq);
+        }
+        body.to_string()
+    }
 }
 
 impl Drop for MockRegistryServer {
@@ -362,7 +565,6 @@ async fn serve(
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        ready = true;
                         let caps: Vec<String> = frame
                             .get("caps")
                             .and_then(Value::as_array)
@@ -372,6 +574,53 @@ async fn serve(
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let paged_sync_capable = caps.iter().any(|c| c == "paged_sync");
+                        let maybe_paged = {
+                            let mut state = lock(&state);
+                            let full = match cursor {
+                                None => true,
+                                Some(c) => c < state.gc_floor || c > state.seq,
+                            };
+                            if paged_sync_capable
+                                && let Some(limit) = state.state_paged_threshold
+                            {
+                                let est: usize = state
+                                    .rows
+                                    .values()
+                                    .filter(|r| full || r.seq > cursor.unwrap_or(0))
+                                    .map(|r| serde_json::to_string(r).unwrap().len() + 128)
+                                    .sum();
+                                if est > limit {
+                                    state.hello_caps.push(caps.clone());
+                                    state.state_paged_sent += 1;
+                                    Some((
+                                        json!({
+                                            "t": "state_paged",
+                                            "seq": state.seq,
+                                            "full": full,
+                                            "gcFloor": state.gc_floor,
+                                        })
+                                        .to_string(),
+                                        state.state_delay,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((reply, delay)) = maybe_paged {
+                            ready = false;
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            if sink.send(WsMessage::Text(reply)).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        ready = true;
                         trust_capable = caps.iter().any(|c| c == "trust");
                         e2e_capable = caps.iter().any(|c| c == "e2e1");
                         let reply = {

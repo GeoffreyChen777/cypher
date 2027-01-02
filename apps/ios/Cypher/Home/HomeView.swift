@@ -272,31 +272,46 @@ struct HomeView: View {
     }
 
     private var tabletSidebarHeader: some View {
-        HStack(spacing: 6) {
-            ContextSwitcher(
-                mode: mode,
-                activeWorkspace: activeWorkspace,
-                onSelectSessions: selectSessionsContext,
-                onSelectWorkspace: selectWorkspaceContext,
-                onNewWorkspace: {
-                    shell.closeLeftDrawer()
-                    botSettings = BotSettingsTarget(botId: nil)
-                })
-            Spacer(minLength: 4)
-            HStack(spacing: 4) {
-                if mode == .workspaces {
-                    newWorkspaceButton
-                        .font(.system(size: 15, weight: .medium))
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
-                        .hoverEffect(.highlight)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                ContextSwitcher(
+                    mode: mode,
+                    activeWorkspace: activeWorkspace,
+                    onSelectSessions: selectSessionsContext,
+                    onSelectWorkspace: selectWorkspaceContext,
+                    onNewWorkspace: {
+                        shell.closeLeftDrawer()
+                        botSettings = BotSettingsTarget(botId: nil)
+                    })
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    if mode == .workspaces {
+                        newWorkspaceButton
+                            .font(.system(size: 15, weight: .medium))
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
+                            .hoverEffect(.highlight)
+                    }
+                    if !duoVerticalRail.isActive {
+                        tabletAccountMenu
+                    }
                 }
-                if !duoVerticalRail.isActive {
-                    tabletAccountMenu
-                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.textMuted)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(Theme.textMuted)
+            if !model.connected && model.demo == nil {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(Theme.textFaint)
+                    Text("Connecting…")
+                        .font(Theme.sans(11.5, weight: .medium, relativeTo: .caption2))
+                        .foregroundStyle(Theme.textFaint)
+                        .lineLimit(1)
+                }
+                .padding(.leading, 4)
+                .accessibilityIdentifier("tablet.connectingStatus")
+            }
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)

@@ -79,6 +79,17 @@ enum RegistryNotifyError: Error, Equatable, Sendable {
     case sendFailed
 }
 
+/// Query parameters for `GET /registry/{orgId}/rows`.
+struct RegistryPullQuery: Equatable, Sendable {
+    var since: UInt64?
+    var paged = true
+    var afterKind: String?
+    var afterId: String?
+    var maxBytes: Int? = RegistryClient.defaultHttpPageBytes
+    var maxRows: Int? = nil
+    var beat = true
+}
+
 actor RegistryClient {
     // Constants mirrored from crates/sync/src/registry.rs; the socket
     // timings shared with the chat client live in RoomSocketLifecycle.Timing.
@@ -93,7 +104,16 @@ actor RegistryClient {
     /// legacy peers (W3-5: 120s safety beats, immediate offline on `presence_gone`,
     /// 180s fallback ceiling).
     static let connPresenceTtlNs: UInt64 = 180_000_000_000
-    static let maxHttpPullBytes = 8 * 1024 * 1024
+    /// Raised to 32 MiB as a safety fallback for older Edges that ignore `paged=1`.
+    static let maxHttpPullBytes = 32 * 1024 * 1024
+    /// Default soft per-page byte budget requested from `GET /rows?paged=1`.
+    static let defaultHttpPageBytes = 1_048_576
+    /// Maximum retries when a paged full scan is invalidated mid-flight by GC or reset.
+    static let maxPagedPullRetries = 3
+    /// Hard ceiling on pages fetched in one pull cycle.
+    static let maxPullPages = 512
+    /// Maximum `state_paged` → HTTPS pull → re-hello cycles on a single WebSocket.
+    static let maxStatePagedHandoffs = 3
     static let maxNotifyBodyBytes = 16_384
 
     /// MainActor-isolated bridge to the store's RegistryDoc.
@@ -114,8 +134,9 @@ actor RegistryClient {
 
     private let device: String
     private let urlProvider: @Sendable () async -> URL?
-    private let rowsRequest: @Sendable (UInt64?) async -> URLRequest?
+    private let rowsPageRequest: @Sendable (RegistryPullQuery) async -> URLRequest?
     private let pushRequest: @Sendable () async -> URLRequest?
+    private let httpFetch: @Sendable (URLRequest) async throws -> (Data, URLResponse)
     private let delegate: Delegate
     private let life: RoomSocketLifecycle<RegistryClient>
     private struct PendingNotify {
@@ -133,6 +154,12 @@ actor RegistryClient {
     private var lastPresenceSentAt: UInt64?
     /// Last `ActivityReport` carried on a presence beat over the current socket.
     private var lastSentActivity: ActivityReport?
+    /// Number of `state_paged` handoffs performed on the current WebSocket.
+    private var statePagedHandoffs = 0
+    /// True while a `state_paged` HTTPS pull + re-hello handoff is running.
+    private var statePagedInFlight = false
+    /// Single-flight HTTPS rows pull shared between fallback polls and `state_paged`.
+    private var activePullTask: Task<Bool, Never>?
 
     /// Active peer freshness TTL (`180s` when `conn_presence` is relaxed, `45s` otherwise).
     var activePresenceTtlNs: UInt64 {
@@ -163,6 +190,27 @@ actor RegistryClient {
         let gcFloor: UInt64
         let rows: [RegistryRow]
         let presence: [String: Int64]
+        let hasMore: Bool
+        let nextAfterKind: String?
+        let nextAfterId: String?
+        let nextSince: UInt64?
+
+        private enum CodingKeys: String, CodingKey {
+            case seq, full, gcFloor, rows, presence, hasMore, nextAfterKind, nextAfterId, nextSince
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            seq = try c.decode(UInt64.self, forKey: .seq)
+            full = try c.decode(Bool.self, forKey: .full)
+            gcFloor = try c.decodeIfPresent(UInt64.self, forKey: .gcFloor) ?? 0
+            rows = try c.decode([RegistryRow].self, forKey: .rows)
+            presence = try c.decodeIfPresent([String: Int64].self, forKey: .presence) ?? [:]
+            hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+            nextAfterKind = try c.decodeIfPresent(String.self, forKey: .nextAfterKind)
+            nextAfterId = try c.decodeIfPresent(String.self, forKey: .nextAfterId)
+            nextSince = try c.decodeIfPresent(UInt64.self, forKey: .nextSince)
+        }
     }
 
     private struct PushBody: Encodable {
@@ -178,16 +226,21 @@ actor RegistryClient {
     init(
         device: String,
         urlProvider: @escaping @Sendable () async -> URL?,
-        rowsRequest: @escaping @Sendable (UInt64?) async -> URLRequest?,
+        rowsPageRequest: @escaping @Sendable (RegistryPullQuery) async -> URLRequest?,
         pushRequest: @escaping @Sendable () async -> URLRequest?,
         delegate: Delegate,
-        transport: any WebSocketTransport = URLSessionWebSocketTransport(),
-        clock: any RoomClock = SystemRoomClock()
+        transport: any WebSocketTransport = URLSessionWebSocketTransport(
+            maximumMessageSize: URLSessionWebSocketTransport.roomMaximumMessageSize),
+        clock: any RoomClock = SystemRoomClock(),
+        httpFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = {
+            try await URLSession.shared.data(for: $0)
+        }
     ) {
         self.device = device
         self.urlProvider = urlProvider
-        self.rowsRequest = rowsRequest
+        self.rowsPageRequest = rowsPageRequest
         self.pushRequest = pushRequest
+        self.httpFetch = httpFetch
         self.delegate = delegate
         life = RoomSocketLifecycle(
             transport: transport, clock: clock,
@@ -200,6 +253,30 @@ actor RegistryClient {
                     await client.delegate.event(.disconnected)
                 },
                 timers: [RegistryClient.presenceIntervalNs]))
+    }
+
+    init(
+        device: String,
+        urlProvider: @escaping @Sendable () async -> URL?,
+        rowsRequest: @escaping @Sendable (UInt64?) async -> URLRequest?,
+        pushRequest: @escaping @Sendable () async -> URLRequest?,
+        delegate: Delegate,
+        transport: any WebSocketTransport = URLSessionWebSocketTransport(
+            maximumMessageSize: URLSessionWebSocketTransport.roomMaximumMessageSize),
+        clock: any RoomClock = SystemRoomClock(),
+        httpFetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse) = {
+            try await URLSession.shared.data(for: $0)
+        }
+    ) {
+        self.init(
+            device: device,
+            urlProvider: urlProvider,
+            rowsPageRequest: { query in await rowsRequest(query.since) },
+            pushRequest: pushRequest,
+            delegate: delegate,
+            transport: transport,
+            clock: clock,
+            httpFetch: httpFetch)
     }
 
     // MARK: Lifecycle
@@ -219,13 +296,14 @@ actor RegistryClient {
         case .reconnect: if gen == life.generation { connect() }
         case .reconnectGrace: await life.reconnectGraceExpired(gen: gen, owner: self)
         case .timer: await presenceTick(gen: gen)
-        case .poll: if life.shouldPoll { await pullSync() }
+        case .poll: if life.shouldPoll, !statePagedInFlight { await pullSync() }
         // A registry that never synced has nothing to show: pull beside the dial.
-        case .startPoll: if life.shouldPoll, await delegate.helloCursor() == nil { await pullSync() }
+        case .startPoll:
+            if life.shouldPoll, !statePagedInFlight, await delegate.helloCursor() == nil { await pullSync() }
         }
     }
 
-    /// HTTPS fallback: POST pending LWW batches, then GET the server delta.
+    /// HTTPS fallback: POST pending LWW batches, then GET paginated rows.
     /// The response uses the same JSON state semantics as the WebSocket hello.
     func pullSync() async {
         guard !life.closed else { return }
@@ -236,36 +314,233 @@ actor RegistryClient {
                 break
             }
             request.httpBody = bytes
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                let http = response as? HTTPURLResponse
-            else {
+            do {
+                let (data, response) = try await httpFetch(request)
+                guard let http = response as? HTTPURLResponse else {
+                    roomLog.error("registry: HTTPS push returned non-HTTP response")
+                    await delegate.resetPushable()
+                    break
+                }
+                if http.statusCode != 200 {
+                    roomLog.error("registry: HTTPS push failed with HTTP \(http.statusCode)")
+                    await delegate.resetPushable()
+                    break
+                }
+                let ack = try JSONDecoder().decode(HTTPAck.self, from: data)
+                await delegate.acknowledge(ack.batch, ack.seq)
+            } catch {
+                roomLog.error("registry: HTTPS push error: \(String(describing: error), privacy: .public)")
                 await delegate.resetPushable()
                 break
             }
-            if http.statusCode != 200 {
-                await delegate.resetPushable()
-                break
-            }
-            guard let ack = try? JSONDecoder().decode(HTTPAck.self, from: data) else {
-                await delegate.resetPushable()
-                break
-            }
-            await delegate.acknowledge(ack.batch, ack.seq)
         }
-        guard let request = await rowsRequest(await delegate.helloCursor()),
-            let (data, response) = try? await URLSession.shared.data(for: request),
-            data.count <= RegistryClient.maxHttpPullBytes,
-            (response as? HTTPURLResponse)?.statusCode == 200,
-            let frame = try? JSONDecoder().decode(HTTPPull.self, from: data)
-        else { return }
-        await delegate.event(
-            .state(
-                seq: frame.seq, full: frame.full,
-                gcFloor: frame.gcFloor, rows: frame.rows,
-                presence: frame.presence))
+        _ = await pullRowsShared(sendBeat: true)
+    }
+
+    private func pullRowsShared(sendBeat: Bool) async -> Bool {
+        if let active = activePullTask {
+            return await active.value
+        }
+        let task = Task<Bool, Never> { [self] in
+            await self.pullRowsPaged(sendBeat: sendBeat)
+        }
+        activePullTask = task
+        let result = await task.value
+        if activePullTask == task {
+            activePullTask = nil
+        }
+        return result
+    }
+
+    private func fetchPullPage(_ query: RegistryPullQuery) async -> HTTPPull? {
+        guard !life.closed, !Task.isCancelled else { return nil }
+        guard let request = await rowsPageRequest(query) else {
+            roomLog.error("registry: HTTPS pull skipped (request/token unavailable)")
+            return nil
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await httpFetch(request)
+        } catch {
+            roomLog.error("registry: HTTPS pull network error: \(String(describing: error), privacy: .public)")
+            return nil
+        }
+        guard let http = response as? HTTPURLResponse else {
+            roomLog.error("registry: HTTPS pull returned non-HTTP response")
+            return nil
+        }
+        guard http.statusCode == 200 else {
+            roomLog.error("registry: HTTPS pull failed with HTTP \(http.statusCode)")
+            return nil
+        }
+        guard data.count <= Self.maxHttpPullBytes else {
+            roomLog.error(
+                "registry: HTTPS pull response too large (\(data.count) bytes > \(Self.maxHttpPullBytes) limit)"
+            )
+            return nil
+        }
+        do {
+            return try JSONDecoder().decode(HTTPPull.self, from: data)
+        } catch {
+            roomLog.error(
+                "registry: HTTPS pull JSON decode failed: \(String(describing: error), privacy: .public)"
+            )
+            return nil
+        }
+    }
+
+    /// Paginated HTTPS rows pull (`GET /rows?paged=1`), compatible with both
+    /// paginated and older single-page Edges (omitting `hasMore`).
+    private func pullRowsPaged(sendBeat: Bool) async -> Bool {
+        for attempt in 0..<Self.maxPagedPullRetries {
+            guard !life.closed, !Task.isCancelled else { return false }
+            let initialSince = await delegate.helloCursor()
+            guard
+                let first = await fetchPullPage(
+                    RegistryPullQuery(
+                        since: initialSince,
+                        paged: true,
+                        maxBytes: Self.defaultHttpPageBytes,
+                        beat: sendBeat))
+            else {
+                return false
+            }
+
+            if first.full {
+                let baseSeq = first.seq
+                var allRows = first.rows
+                var lastGcFloor = first.gcFloor
+                var lastPresence = first.presence
+                var hasMore = first.hasMore
+                var nextKind = first.nextAfterKind
+                var nextId = first.nextAfterId
+                var prevCursor: (String, String)? = nil
+                var pages = 1
+                var restart = false
+
+                while hasMore {
+                    if pages >= Self.maxPullPages {
+                        roomLog.error("registry: paged full pull exceeded \(Self.maxPullPages) page cap")
+                        return false
+                    }
+                    guard let ak = nextKind, let ai = nextId else {
+                        roomLog.error("registry: paged full pull missing continuation cursor")
+                        return false
+                    }
+                    if let prev = prevCursor, (ak, ai) <= prev {
+                        roomLog.error("registry: paged full pull cursor did not advance")
+                        return false
+                    }
+                    prevCursor = (ak, ai)
+                    guard
+                        let page = await fetchPullPage(
+                            RegistryPullQuery(
+                                since: nil,
+                                paged: true,
+                                afterKind: ak,
+                                afterId: ai,
+                                maxBytes: Self.defaultHttpPageBytes,
+                                beat: false))
+                    else {
+                        return false
+                    }
+                    if !page.full || page.gcFloor > baseSeq || page.seq < baseSeq {
+                        roomLog.info(
+                            "registry: paged full pull invalidated mid-scan (attempt=\(attempt), baseSeq=\(baseSeq), pageSeq=\(page.seq), gcFloor=\(page.gcFloor)); retrying"
+                        )
+                        restart = true
+                        break
+                    }
+                    allRows.append(contentsOf: page.rows)
+                    lastGcFloor = page.gcFloor
+                    lastPresence = page.presence
+                    hasMore = page.hasMore
+                    nextKind = page.nextAfterKind
+                    nextId = page.nextAfterId
+                    pages += 1
+                }
+
+                if restart { continue }
+
+                let rxNow = life.clock.now()
+                for (peer, at) in lastPresence {
+                    peerPresence[peer] = (at: at, receivedAt: rxNow)
+                }
+                await delegate.event(
+                    .state(
+                        seq: baseSeq, full: true,
+                        gcFloor: lastGcFloor, rows: allRows,
+                        presence: lastPresence))
+                return true
+            }
+
+            // Delta mode: apply each `seq`-boundary page immediately and advance cursor.
+            var prevSince = initialSince ?? 0
+            var nextSince = first.nextSince ?? first.seq
+            var hasMore = first.hasMore
+            let firstRxNow = life.clock.now()
+            for (peer, at) in first.presence {
+                peerPresence[peer] = (at: at, receivedAt: firstRxNow)
+            }
+            await delegate.event(
+                .state(
+                    seq: first.seq, full: false,
+                    gcFloor: first.gcFloor, rows: first.rows,
+                    presence: first.presence))
+
+            var pages = 1
+            var restart = false
+            while hasMore {
+                if pages >= Self.maxPullPages {
+                    roomLog.error("registry: paged delta pull exceeded \(Self.maxPullPages) page cap")
+                    return false
+                }
+                guard nextSince > prevSince else {
+                    roomLog.error("registry: paged delta pull cursor did not advance (\(nextSince) <= \(prevSince))")
+                    return false
+                }
+                prevSince = nextSince
+                guard
+                    let page = await fetchPullPage(
+                        RegistryPullQuery(
+                            since: nextSince,
+                            paged: true,
+                            maxBytes: Self.defaultHttpPageBytes,
+                            beat: false))
+                else {
+                    return false
+                }
+                if page.full {
+                    roomLog.info(
+                        "registry: paged delta switched to full mid-scan (attempt=\(attempt)); retrying"
+                    )
+                    restart = true
+                    break
+                }
+                let rxNow = life.clock.now()
+                for (peer, at) in page.presence {
+                    peerPresence[peer] = (at: at, receivedAt: rxNow)
+                }
+                await delegate.event(
+                    .state(
+                        seq: page.seq, full: false,
+                        gcFloor: page.gcFloor, rows: page.rows,
+                        presence: page.presence))
+                nextSince = page.nextSince ?? page.seq
+                hasMore = page.hasMore
+                pages += 1
+            }
+            if restart { continue }
+            return true
+        }
+        roomLog.error("registry: paged pull exhausted \(Self.maxPagedPullRetries) retries")
+        return false
     }
 
     func stop() {
+        activePullTask?.cancel()
+        activePullTask = nil
         resetSessionState()
         life.stop()
     }
@@ -351,6 +626,8 @@ actor RegistryClient {
         peerPresence.removeAll()
         lastPresenceSentAt = nil
         lastSentActivity = nil
+        statePagedHandoffs = 0
+        statePagedInFlight = false
     }
 
     private func failSession(gen: Int) async {
@@ -499,10 +776,35 @@ actor RegistryClient {
         life.noteProtocolFrame()
 
         switch frame {
+        case .statePaged(let seq, let full, let gcFloor):
+            // Pause the 15s hello deadline while paginated HTTPS pull runs;
+            // keepalive pings stay active on the same socket.
+            life.helloAnswered()
+            guard !statePagedInFlight else { return }
+            guard statePagedHandoffs < Self.maxStatePagedHandoffs else {
+                roomLog.error(
+                    "registry: exceeded \(Self.maxStatePagedHandoffs) state_paged handoffs on one socket; redialing"
+                )
+                await failSession(gen: gen)
+                return
+            }
+            statePagedHandoffs += 1
+            statePagedInFlight = true
+            let attempt = statePagedHandoffs
+            roomLog.info(
+                "registry: received state_paged (seq=\(seq), full=\(full), gcFloor=\(gcFloor), attempt=\(attempt)); pulling over HTTPS"
+            )
+            life.adopt(
+                Task { [weak self] in
+                    await self?.completeStatePagedHandoff(gen: gen)
+                })
+
         case .state(
             let seq, let full, let gcFloor, let rows, let presence, let trust, let clients, let notify,
             let connPresence, let legacyPeers):
             life.helloAnswered()
+            statePagedHandoffs = 0
+            statePagedInFlight = false
             let wasJoined = life.joined
             life.didJoin()
             serverSupportsNotify = notify
@@ -577,6 +879,25 @@ actor RegistryClient {
         }
     }
 
+    private func completeStatePagedHandoff(gen: Int) async {
+        let ok = await pullRowsShared(sendBeat: false)
+        guard gen == life.generation, !life.closed, life.socket != nil, !Task.isCancelled else {
+            if gen == life.generation { statePagedInFlight = false }
+            return
+        }
+        statePagedInFlight = false
+        guard ok else {
+            roomLog.error("registry: paged HTTPS handoff failed; redialing with backoff")
+            await failSession(gen: gen)
+            return
+        }
+        // Cursor advanced to baseSeq / latest delta seq; re-send hello on the
+        // SAME WebSocket for a fast incremental join.
+        life.armHello()
+        let cursor = await delegate.helloCursor()
+        await send(HelloFrame(cursor: cursor, device: device))
+    }
+
     // MARK: Outbound
 
     private func pushPending() async {
@@ -626,7 +947,7 @@ struct HelloFrame: Encodable {
 
 /// What this client declares in its hello (`registry::frames::CAPS`).
 enum RegistryCaps {
-    static let hello = ["trust", "e2e1", "notify", "conn_presence"]
+    static let hello = ["trust", "e2e1", "notify", "conn_presence", "paged_sync"]
 }
 
 struct NotifyFrame: Encodable {
@@ -693,6 +1014,7 @@ enum RegistryServerFrame: Decodable {
     case state(
         seq: UInt64, full: Bool, gcFloor: UInt64, rows: [RegistryRow], presence: [String: Int64], trust: TrustHead?,
         clients: [E2EReadinessInput.Client]?, notify: Bool, connPresence: Bool, legacyPeers: Bool)
+    case statePaged(seq: UInt64, full: Bool, gcFloor: UInt64)
     case rows(seq: UInt64, rows: [RegistryRow])
     case ack(batch: String, seq: UInt64, applied: UInt64)
     case presence(device: String, at: Int64)
@@ -742,6 +1064,11 @@ enum RegistryServerFrame: Decodable {
                 notify: (try? c.decodeIfPresent(Bool.self, forKey: .notify)) ?? false,
                 connPresence: connPresence,
                 legacyPeers: legacyPeers)
+        case "state_paged":
+            self = .statePaged(
+                seq: try c.decode(UInt64.self, forKey: .seq),
+                full: try c.decode(Bool.self, forKey: .full),
+                gcFloor: try c.decodeIfPresent(UInt64.self, forKey: .gcFloor) ?? 0)
         case "trust":
             self = .trust(
                 length: try c.decode(UInt64.self, forKey: .length),

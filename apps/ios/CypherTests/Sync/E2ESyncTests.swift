@@ -615,7 +615,7 @@ final class E2ERegistryTests: XCTestCase {
         let hello = try XCTUnwrap(socket.sentStrings.first { $0.contains(#""t":"hello""#) })
         let caps = try XCTUnwrap(
             (try JSONSerialization.jsonObject(with: Data(hello.utf8)) as? [String: Any])?["caps"] as? [String])
-        XCTAssertEqual(caps, ["trust", "e2e1", "notify", "conn_presence"])
+        XCTAssertEqual(caps, ["trust", "e2e1", "notify", "conn_presence", "paged_sync"])
         socket.deliver(
             .string(
                 #"{"t":"state","seq":1,"full":true,"rows":[],"clients":[{"device":"mac","at":5,"caps":["trust","e2e1"]},{"device":"ios-old","at":4,"caps":["trust"]}],"trust":{"length":7,"e2e":{"keys":2,"recoveryRev":1,"policyRev":0,"rev":9}}}"#

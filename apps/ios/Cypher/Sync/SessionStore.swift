@@ -220,7 +220,8 @@ final class SessionStore {
 
     init(
         chatId: String, config: AppConfig, offline: Bool = false,
-        transport: any WebSocketTransport = URLSessionWebSocketTransport(),
+        transport: any WebSocketTransport = URLSessionWebSocketTransport(
+            maximumMessageSize: URLSessionWebSocketTransport.roomMaximumMessageSize),
         clock: any RoomClock = SystemRoomClock()
     ) {
         self.chatId = chatId
