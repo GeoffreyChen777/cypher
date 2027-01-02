@@ -918,6 +918,13 @@ impl Transcript {
         // frames too; the rows only depend on what the revision covers.
         let (revision, memory_cards, plan_calls, known_commands, lead) = {
             let s = self.state.read(cx);
+            #[cfg(test)]
+            let lead = self
+                .topics
+                .lead_override
+                .clone()
+                .unwrap_or_else(|| Self::topic_lead_of(s));
+            #[cfg(not(test))]
             let lead = Self::topic_lead_of(s);
             let memory_cards = super::memory_card::MemoryCards::of(&s.bot_records);
             let plan_calls = super::bot_plan::PlanCalls::of(&s.bot_records);

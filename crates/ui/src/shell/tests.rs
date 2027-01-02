@@ -3604,14 +3604,13 @@ fn the_board_follows_a_rollover_with_the_draft(cx: &mut gpui::TestAppContext) {
     );
     let ids = row_ids(&transcript, vcx);
     assert_eq!(
-        ids.get(..2),
-        Some(
-            &[
-                "topic-card:bob-chat".to_string(),
-                "topic-divider:bob-chat-2".to_string()
-            ][..]
-        ),
+        ids.get(..1),
+        Some(&["topic-divider:bob-chat-2".to_string()][..]),
         "{ids:?}"
+    );
+    assert!(
+        ids.iter().all(|id| !id.starts_with("topic-card:")),
+        "live transcript never prepends historical topic cards: {ids:?}"
     );
     // The current topic's opening post draws nothing of its own.
     let slot_state = shell.read_with(vcx, |shell, _| {
@@ -3644,7 +3643,91 @@ fn the_board_follows_a_rollover_with_the_draft(cx: &mut gpui::TestAppContext) {
         ids.iter().all(|id| !id.starts_with("topic-bob-chat-2")),
         "the post's text is not drawn: {ids:?}"
     );
-    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert_eq!(ids.len(), 2, "{ids:?}");
+}
+
+/// An empty new topic renders the minimal New Topic canvas with per-chat
+/// digest disclosure and History action, and exits cleanly once the first
+/// message arrives.
+#[gpui::test]
+fn empty_new_topic_canvas_toggles_digest_opens_history_and_exits_on_message(
+    cx: &mut gpui::TestAppContext,
+) {
+    use bots::PanelItem;
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    roll_bob_over(&state, vcx);
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("new-topic-canvas").is_some(),
+        "empty new topic shows the minimal New Topic canvas"
+    );
+    let digest_bounds = vcx
+        .debug_bounds("new-topic-digest-toggle")
+        .expect("What I was handed pill");
+    assert!(
+        vcx.debug_bounds("new-topic-history").is_some(),
+        "History pill renders on empty new topic canvas"
+    );
+
+    // Clicking "What I was handed" fetches GetTopicDigest for this chat only.
+    shell.update(vcx, |shell, _| {
+        shell.board.call_replies.push_back(Ok(
+            serde_json::json!({ "text": "Carried summary for bob-chat-2." }),
+        ));
+    });
+    vcx.simulate_click(digest_bounds.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("new-topic-digest-body").is_some(),
+        "digest body expands inline below the pills"
+    );
+    let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    assert!(
+        calls
+            .iter()
+            .any(|(m, p)| m == methods::GET_TOPIC_DIGEST && p["chatId"] == "bob-chat-2"),
+        "expected GetTopicDigest for bob-chat-2, got {calls:?}"
+    );
+    // Digest open state is keyed strictly by chat_id (isolated across chats).
+    assert!(shell.read_with(vcx, |shell, _| {
+        shell.board.new_topic_digest_open.contains("bob-chat-2")
+            && !shell.board.new_topic_digest_open.contains("bob-chat-3")
+    }));
+
+    // Clicking "History" opens the History panel (re-query bounds since
+    // expanding the digest body shifted the centered column).
+    let history_bounds = vcx.debug_bounds("new-topic-history").expect("History pill");
+    vcx.simulate_click(history_bounds.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.board.panel.clone()),
+        Some(PanelItem::History)
+    );
+
+    // Once the first message arrives, the empty canvas exits immediately.
+    let slot_state = shell.read_with(vcx, |shell, _| {
+        shell.tiles.slots[&shell.board.slot.unwrap()].state.clone()
+    });
+    slot_state.update(vcx, |s, cx| {
+        s.apply_transcript(vec![entry(
+            "m-first",
+            cypher_doc::MessageRole::User,
+            "first message",
+        )]);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("new-topic-canvas").is_none(),
+        "empty canvas exits as soon as a real message exists"
+    );
 }
 
 /// A card's Open shows the earlier topic in the panel, read-only and
@@ -4868,7 +4951,7 @@ fn bot_migration_switches_chat_carries_draft_and_surfaces_warnings(cx: &mut gpui
     assert_eq!(board_chat(&shell, vcx).as_deref(), Some("bob-chat-new"));
 
     // Once the synced chats and HostTransfer segments arrive, the transcript
-    // renders the closed topic card followed by the HostTransfer divider.
+    // renders only the current HostTransfer divider (no inline archived card).
     state.update(vcx, |s, cx| {
         let mut new_chat = topic_chat("bob-chat-new", false);
         new_chat.device_id = "linux-b".into();
@@ -4890,14 +4973,13 @@ fn bot_migration_switches_chat_carries_draft_and_surfaces_warnings(cx: &mut gpui
     vcx.run_until_parked();
     let ids = row_ids(&transcript, vcx);
     assert_eq!(
-        ids.get(..2),
-        Some(
-            &[
-                "topic-card:bob-chat".to_string(),
-                "topic-divider:bob-chat-new".to_string(),
-            ][..]
-        ),
+        ids.get(..1),
+        Some(&["topic-divider:bob-chat-new".to_string()][..]),
         "{ids:?}"
+    );
+    assert!(
+        ids.iter().all(|id| !id.starts_with("topic-card:")),
+        "live transcript never prepends historical topic cards: {ids:?}"
     );
 }
 

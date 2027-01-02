@@ -137,6 +137,7 @@ const DIGEST_LABEL: &str = "What I was handed";
 /// divider before a topic.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TopicLead {
+    #[allow(dead_code)]
     Card(TopicCard),
     Divider(TopicDivider),
 }
@@ -270,6 +271,7 @@ where
 /// which names the last divider while the current topic's row is on its
 /// way. No earlier topics: nothing. `now` is the drawing client's clock
 /// (see [`topic_card`]).
+#[allow(dead_code)]
 pub fn topic_lead<Tz: TimeZone>(
     bot: &Bot,
     segments: &[BotSegment],
@@ -354,17 +356,117 @@ pub fn opening_post(
     entries: &[SessionMessageEntry],
     chat_id: &str,
 ) -> Option<(i64, SegmentReason)> {
+    opening_post_detail(entries, chat_id).map(|(at, reason, _)| (at, reason))
+}
+
+/// The current doc's opening post: its time, reason, and optional previous
+/// segment id.
+pub fn opening_post_detail(
+    entries: &[SessionMessageEntry],
+    chat_id: &str,
+) -> Option<(i64, SegmentReason, Option<String>)> {
     entries.iter().take(4).find_map(|entry| {
         entry.parts.iter().find_map(|part| match part {
             MessagePart::Post {
                 from:
                     cypher_proto::BotPost::Topic {
-                        segment_id, reason, ..
+                        segment_id,
+                        prev_segment_id,
+                        reason,
                     },
                 ..
-            } if segment_id == chat_id => Some((entry.created_at, *reason)),
+            } if segment_id == chat_id => {
+                Some((entry.created_at, *reason, prev_segment_id.clone()))
+            }
             _ => None,
         })
+    })
+}
+
+/// Whether `entry` contains only hidden topic-opening post(s) (`BotPost::Topic`),
+/// which draw no visible rows in the transcript.
+pub fn is_topic_opening_only_entry(entry: &SessionMessageEntry) -> bool {
+    !entry.parts.is_empty()
+        && entry.parts.iter().all(|part| match part {
+            MessagePart::Post { from, .. } => is_topic_post(from),
+            _ => false,
+        })
+}
+
+/// The single divider leading `chat_id` in `bot`'s live transcript when the
+/// workspace has any earlier or sibling topic. Returns `None` when this is the
+/// workspace's first (and only) topic. Never emits historical `TopicLead::Card`
+/// rows (earlier topics live in the History panel).
+pub fn current_topic_divider<Tz: TimeZone>(
+    bot: &Bot,
+    chat_id: &str,
+    segments: &[BotSegment],
+    current_post: Option<(i64, SegmentReason)>,
+    tz: &Tz,
+) -> Option<TopicDivider>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let mine = segments_of(segments, &bot.id);
+    if !mine.iter().any(|s| s.chat_id != chat_id && s.id != chat_id) {
+        return None;
+    }
+    let current_ix = mine
+        .iter()
+        .position(|s| s.id == chat_id || s.chat_id == chat_id);
+    let segment = current_ix.map(|ix| mine[ix]);
+    let prev = match segment.and_then(|s| s.prev.as_deref()) {
+        Some(prev_id) => mine.iter().find(|s| s.id == prev_id).copied(),
+        None => match current_ix {
+            Some(ix) => ix.checked_sub(1).map(|i| mine[i]),
+            None => mine
+                .iter()
+                .rev()
+                .find(|s| s.id != chat_id && s.chat_id != chat_id)
+                .copied(),
+        },
+    };
+    let (at, reason) = match (segment, current_post) {
+        (Some(segment), _) => (segment.opened_at, topic_divider_reason(segment, prev)),
+        (None, Some((at, reason))) => {
+            let stand_in = BotSegment {
+                id: chat_id.to_owned(),
+                bot_id: bot.id.clone(),
+                chat_id: chat_id.to_owned(),
+                seq: 0,
+                state: Default::default(),
+                reason,
+                opened_at: at,
+                closed_at: None,
+                range: None,
+                first_at: None,
+                last_at: None,
+                entries: 0,
+                owner_messages: 0,
+                bytes: 0,
+                title: None,
+                summary: None,
+                summary_state: Default::default(),
+                pass: None,
+                seal: None,
+                prev: None,
+                next: None,
+                worktree_path: None,
+            };
+            (at, topic_divider_reason(&stand_in, prev))
+        }
+        (None, None) => (0, None),
+    };
+    let digest_chat = match segment {
+        Some(segment) if segment.is_range() => None,
+        Some(segment) => Some(segment.chat_id.clone()),
+        None => Some(chat_id.to_owned()),
+    };
+    Some(TopicDivider {
+        segment_id: segment.map_or_else(|| chat_id.to_owned(), |s| s.id.clone()),
+        label: topic_divider_label(at, tz),
+        reason,
+        digest_chat,
     })
 }
 
@@ -432,6 +534,11 @@ pub(super) struct TopicUi {
     tab_out: Option<TabOut>,
     /// A legacy range: only entries from `from` to `to` (ids, inclusive).
     pub(super) range: Option<(String, String)>,
+    /// Test-only override allowing card-rendering unit tests (`CardRig`) to
+    /// mount `TopicLead::Card` rows directly now that live transcripts only
+    /// prepend the current topic's single divider.
+    #[cfg(test)]
+    pub(super) lead_override: Option<Vec<TopicLead>>,
 }
 
 impl TopicUi {
@@ -508,27 +615,55 @@ pub fn range_entries(
 }
 
 impl Transcript {
-    /// The topic lead of the chat this transcript shows: earlier topics'
-    /// cards when it is a workspace's current topic.
+    /// The topic lead of the chat this transcript shows: a single divider for
+    /// the current open owner topic whenever the workspace has any other topic
+    /// (supporting both the primary topic and parallel open topics, while
+    /// excluding hidden threads and read-only archived topic peeks). Never
+    /// prepends historical `TopicLead::Card` rows.
     pub(super) fn topic_lead_of(state: &AppState) -> Vec<TopicLead> {
         let Some(chat_id) = state.selected_chat.as_deref() else {
             return Vec::new();
         };
-        let Some(bot) = state.bots.iter().find(|b| b.chat_id == chat_id) else {
+        let records = &state.bot_records;
+        let bot = if let Some(chat) = state.chats.iter().find(|c| c.id == chat_id) {
+            if !crate::files::roots::is_open_workspace_chat(chat, &state.bots, &records.segments) {
+                return Vec::new();
+            }
+            state.bot_for_chat(chat_id)
+        } else {
+            // Fallback for minimal states where the chat row hasn't synced yet:
+            // match primary `Bot.chat_id` or an open non-range segment, never
+            // an archived segment.
+            let archived = records.segments.iter().any(|s| {
+                (s.id == chat_id || s.chat_id == chat_id)
+                    && s.state != cypher_proto::SegmentState::Open
+            });
+            if archived {
+                return Vec::new();
+            }
+            state.bots.iter().find(|b| {
+                b.chat_id == chat_id
+                    || records.segments.iter().any(|s| {
+                        s.bot_id == b.id
+                            && s.chat_id == chat_id
+                            && s.state == cypher_proto::SegmentState::Open
+                            && !s.is_range()
+                    })
+            })
+        };
+        let Some(bot) = bot else {
             return Vec::new();
         };
-        let records = &state.bot_records;
-        if !records.segments.iter().any(|s| s.bot_id == bot.id) {
-            return Vec::new();
-        }
-        topic_lead(
+        current_topic_divider(
             bot,
+            chat_id,
             &records.segments,
-            &records.decisions,
             opening_post(&state.transcript, chat_id),
-            chrono::Utc::now().timestamp_millis(),
             &chrono::Local,
         )
+        .map(TopicLead::Divider)
+        .into_iter()
+        .collect()
     }
 
     /// Show only a legacy range's entries (`None`: the whole doc).
@@ -1786,7 +1921,19 @@ mod tests {
                 transcript,
                 visual: gpui::VisualTestContext::from_window(window.into(), cx),
             };
-            rig.transcript.update(&mut rig.visual, |t, cx| t.sync(cx));
+            rig.transcript.update(&mut rig.visual, |t, cx| {
+                let s = state.read(cx);
+                let bot = s.bots.first().expect("bot");
+                t.topics.lead_override = Some(topic_lead(
+                    bot,
+                    &s.bot_records.segments,
+                    &s.bot_records.decisions,
+                    None,
+                    NOW,
+                    &chrono::Utc,
+                ));
+                t.sync(cx);
+            });
             rig.frames(4);
             rig
         }
@@ -2401,5 +2548,79 @@ mod tests {
         assert_eq!(ids(range_entries(&entries, "m-4", "m-9")), ["m-4", "m-5"]);
         // The start not loaded yet: nothing, never the whole doc.
         assert!(range_entries(&entries, "m-7", "m-9").is_empty());
+    }
+
+    #[test]
+    fn live_topic_lead_returns_only_current_divider_for_open_topics() {
+        let mut state = AppState::new();
+        let make_chat = |id: &str, bot: cypher_proto::BotChat| {
+            let mut c = crate::test_fixtures::chat();
+            c.id = id.into();
+            c.bot = Some(bot);
+            c
+        };
+        let main_chat = make_chat("c2", cypher_proto::BotChat::owner("b"));
+        let parallel_chat = make_chat("c3", cypher_proto::BotChat::owner("b"));
+        let archived_chat = make_chat(
+            "c1",
+            cypher_proto::BotChat::thread(
+                "b",
+                cypher_proto::BotOrigin::Owner,
+                cypher_proto::BotThread::Segment,
+            ),
+        );
+        let hidden_chat = make_chat(
+            "work-1",
+            cypher_proto::BotChat::thread(
+                "b",
+                cypher_proto::BotOrigin::Owner,
+                cypher_proto::BotThread::Work {
+                    work_id: "w1".into(),
+                },
+            ),
+        );
+        state.chats = vec![main_chat, parallel_chat, archived_chat, hidden_chat];
+        state.bots = vec![bot("b", "c2")];
+        state.bot_records.segments = vec![
+            segment("c1", 1, "closed", "first", 1_764_230_400_000),
+            segment("c2", 2, "open", "idle", 1_764_316_800_000),
+            segment("c3", 3, "open", "owner", 1_764_320_400_000),
+        ];
+
+        // Primary open topic: only its own divider, never historical cards.
+        state.selected_chat = Some("c2".into());
+        let primary = Transcript::topic_lead_of(&state);
+        assert_eq!(primary.len(), 1);
+        match &primary[0] {
+            TopicLead::Divider(d) => {
+                assert_eq!(d.segment_id, "c2");
+                assert_eq!(d.digest_chat.as_deref(), Some("c2"));
+            }
+            TopicLead::Card(_) => panic!("live transcript must not emit historical cards"),
+        }
+
+        // Parallel open topic (chat_id != bot.chat_id): also gets its own single divider.
+        state.selected_chat = Some("c3".into());
+        let parallel = Transcript::topic_lead_of(&state);
+        assert_eq!(parallel.len(), 1);
+        match &parallel[0] {
+            TopicLead::Divider(d) => {
+                assert_eq!(d.segment_id, "c3");
+                assert_eq!(d.reason.as_deref(), Some("you started it"));
+                assert_eq!(d.digest_chat.as_deref(), Some("c3"));
+            }
+            TopicLead::Card(_) => panic!("live transcript must not emit historical cards"),
+        }
+
+        // Archived read-only peek and hidden threads get no topic lead.
+        state.selected_chat = Some("c1".into());
+        assert!(Transcript::topic_lead_of(&state).is_empty());
+        state.selected_chat = Some("work-1".into());
+        assert!(Transcript::topic_lead_of(&state).is_empty());
+
+        // First/only topic of a workspace gets no divider.
+        state.bot_records.segments = vec![segment("c2", 1, "open", "first", 1_764_316_800_000)];
+        state.selected_chat = Some("c2".into());
+        assert!(Transcript::topic_lead_of(&state).is_empty());
     }
 }

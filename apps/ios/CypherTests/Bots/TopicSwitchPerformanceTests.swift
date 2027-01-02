@@ -186,17 +186,21 @@ final class TopicSwitchPerformanceTests: XCTestCase {
         let memo = TopicLeadMemo()
         let actions = TopicLeadActionBox()
 
-        let expected1 = Topics.lead(
-            botId: "bot-bench", chatId: openIds[0], segments: segments, decisions: decisions, zone: zone, now: now)
+        let expectedDivider1 = try XCTUnwrap(
+            Topics.currentDivider(botId: "bot-bench", chatId: openIds[0], segments: segments, zone: zone))
         let first = memo.resolve(
             botId: "bot-bench", chatId: openIds[0], segments: segments, decisions: decisions,
             recordsVersion: 1, zone: zone, now: now)
-        XCTAssertEqual(first.items, expected1, "Memoized lead must match Topics.lead item-for-item")
+        XCTAssertEqual(
+            first.items, [.divider(expectedDivider1)],
+            "Live transcript lead must contain only the current topic's divider (no historical cards)")
         XCTAssertEqual(memo.prefixBuilds, 1)
         XCTAssertEqual(memo.leadBuilds, 1)
 
-        // Verify precomputed TopicCardModel properties on both Chinese and English cards.
-        let cards = first.items.compactMap { item -> TopicCardModel? in
+        // Verify archivedLeadPrefix & precomputed TopicCardModel properties remain intact for History/cards.
+        let archivedPrefix = Topics.archivedLeadPrefix(
+            botId: "bot-bench", segments: segments, decisions: decisions, zone: zone, now: now)
+        let cards = archivedPrefix.items.compactMap { item -> TopicCardModel? in
             if case .card(let card) = item { return card }
             return nil
         }
@@ -206,7 +210,7 @@ final class TopicSwitchPerformanceTests: XCTestCase {
         XCTAssertEqual(cards[1].chinese, true)
         XCTAssertEqual(cards[1].countLine, "4 项决定 · 展开查看")
 
-        // Same topic re-evaluated: 0 prefix rebuilds, 0 lead rebuilds, O(1) equal TopicLeadContext.
+        // Same topic re-evaluated: 0 index rebuilds, 0 lead rebuilds, O(1) equal TopicLeadContext.
         let firstAgain = memo.resolve(
             botId: "bot-bench", chatId: openIds[0], segments: segments, decisions: decisions,
             recordsVersion: 1, zone: zone, now: now)
@@ -216,18 +220,19 @@ final class TopicSwitchPerformanceTests: XCTestCase {
         let ctxB = TopicLeadContext(items: firstAgain.items, actions: actions, cacheToken: firstAgain.token)
         XCTAssertEqual(ctxA, ctxB)
 
-        // Switching across all 5 open topics reuses the 55-card archived prefix (prefixBuilds stays 1).
+        // Switching across all 5 open topics reuses the indexed segments (prefixBuilds stays 1)
+        // and emits only each topic's single divider.
         var tokens: [String: UInt64] = [openIds[0]: first.token]
         for chatId in openIds.dropFirst() {
-            let expected = Topics.lead(
-                botId: "bot-bench", chatId: chatId, segments: segments, decisions: decisions, zone: zone, now: now)
+            let expectedDivider = try XCTUnwrap(
+                Topics.currentDivider(botId: "bot-bench", chatId: chatId, segments: segments, zone: zone))
             let got = memo.resolve(
                 botId: "bot-bench", chatId: chatId, segments: segments, decisions: decisions,
                 recordsVersion: 1, zone: zone, now: now)
-            XCTAssertEqual(got.items, expected)
+            XCTAssertEqual(got.items, [.divider(expectedDivider)])
             tokens[chatId] = got.token
         }
-        XCTAssertEqual(memo.prefixBuilds, 1, "Archived prefix must never rebuild across open-topic switches")
+        XCTAssertEqual(memo.prefixBuilds, 1, "Segment index must never rebuild across open-topic switches")
         XCTAssertEqual(memo.leadBuilds, 5)
 
         // Returning to openIds[0] hits the per-chat cache with the exact same cacheToken.

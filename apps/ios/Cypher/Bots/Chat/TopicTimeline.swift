@@ -83,10 +83,12 @@ struct TopicLeadContext: Equatable {
     }
 }
 
-/// Memoizes `Topics.lead` across `SessionView.body` re-evaluations and across
-/// open parallel topic switches within the same workspace: the archived card +
-/// divider prefix is built ONCE per `(botId, segments/decisions, zone, year)`,
-/// and switching to another open topic appends only its single trailing divider.
+/// Memoizes the live transcript's single-divider topic lead across
+/// `SessionView.body` re-evaluations and across open parallel topic switches
+/// within the same workspace: the sorted segment index for `botId` is built
+/// ONCE per `(botId, segments, zone)`, and each open topic resolves only its
+/// own single `.divider(TopicDividerModel)` (never prepending historical
+/// `.card` rows, which live in the History panel).
 @MainActor
 final class TopicLeadMemo {
     private struct CurrentPostKey: Hashable {
@@ -94,17 +96,13 @@ final class TopicLeadMemo {
         var reason: SegmentReason
     }
 
-    private struct PrefixCache {
+    private struct IndexCache {
         var botId: String
         var recordsVersion: UInt64?
         var segments: [BotSegment]?
-        var decisions: [TopicDecision]?
         var zoneId: String
-        var year: Int
         var mine: [BotSegment]
         var indexById: [String: Int]
-        var archivedIds: Set<String>
-        var items: [TopicLeadItem]
     }
 
     private struct ChatKey: Hashable {
@@ -112,10 +110,10 @@ final class TopicLeadMemo {
         var currentPost: CurrentPostKey?
     }
 
-    private var prefix: PrefixCache?
+    private var index: IndexCache?
     private var byChat: [ChatKey: (items: [TopicLeadItem], token: UInt64)] = [:]
     private var nextToken: UInt64 = 1
-    /// Count of archived prefix rebuilds (tests).
+    /// Count of workspace segment-index rebuilds (tests).
     private(set) var prefixBuilds = 0
     /// Count of per-chat lead assemblies (tests).
     private(set) var leadBuilds = 0
@@ -124,38 +122,36 @@ final class TopicLeadMemo {
         botId: String,
         chatId: String,
         segments: [BotSegment],
-        decisions: [TopicDecision],
+        decisions _: [TopicDecision],
         recordsVersion: UInt64? = nil,
         currentPost: (at: Int64, reason: SegmentReason)? = nil,
         zone: TimeZone = .current,
-        now: Int64 = TopicDates.now
+        now _: Int64 = TopicDates.now
     ) -> (items: [TopicLeadItem], token: UInt64) {
-        let year = TopicDates.year(of: now, zone: zone)
         let zoneId = zone.identifier
-        let prefixMatches: Bool = {
-            guard let cached = prefix, cached.botId == botId, cached.zoneId == zoneId, cached.year == year else {
+        let indexMatches: Bool = {
+            guard let cached = index, cached.botId == botId, cached.zoneId == zoneId else {
                 return false
             }
             if let version = recordsVersion, let cachedVersion = cached.recordsVersion {
                 return version == cachedVersion
             }
-            return cached.segments == segments && cached.decisions == decisions
+            return cached.segments == segments
         }()
 
-        if !prefixMatches {
-            let built = Topics.archivedLeadPrefix(
-                botId: botId, segments: segments, decisions: decisions, zone: zone, now: now)
-            prefix = PrefixCache(
+        if !indexMatches {
+            let mine = Topics.segments(segments, of: botId)
+            var indexById: [String: Int] = Dictionary(minimumCapacity: mine.count)
+            for (ix, segment) in mine.enumerated() where indexById[segment.id] == nil {
+                indexById[segment.id] = ix
+            }
+            index = IndexCache(
                 botId: botId,
                 recordsVersion: recordsVersion,
                 segments: recordsVersion == nil ? segments : nil,
-                decisions: recordsVersion == nil ? decisions : nil,
                 zoneId: zoneId,
-                year: year,
-                mine: built.mine,
-                indexById: built.indexById,
-                archivedIds: built.archivedIds,
-                items: built.items)
+                mine: mine,
+                indexById: indexById)
             byChat.removeAll(keepingCapacity: true)
             prefixBuilds += 1
         }
@@ -168,21 +164,12 @@ final class TopicLeadMemo {
 
         leadBuilds += 1
         let items: [TopicLeadItem]
-        if let cached = prefix {
-            if cached.items.isEmpty {
-                items = []
-            } else if !cached.archivedIds.contains(chatId) {
-                let divider = Topics.trailingDivider(
-                    botId: botId, chatId: chatId, mine: cached.mine, indexById: cached.indexById,
-                    currentPost: currentPost, zone: zone)
-                var combined = cached.items
-                combined.append(.divider(divider))
-                items = combined
-            } else {
-                items = Topics.lead(
-                    botId: botId, chatId: chatId, segments: segments, decisions: decisions,
-                    currentPost: currentPost, zone: zone, now: now)
-            }
+        if let cached = index,
+            let divider = Topics.currentDivider(
+                botId: botId, chatId: chatId, mine: cached.mine, indexById: cached.indexById,
+                currentPost: currentPost, zone: zone)
+        {
+            items = [.divider(divider)]
         } else {
             items = []
         }

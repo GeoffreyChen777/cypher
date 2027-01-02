@@ -57,20 +57,30 @@ impl Shell {
             .unwrap_or_default()
             .into();
 
-        // Content outlet: selected chat → transcript; nothing selected → the
-        // "Send a message to start" canvas with a watermark; no spaces at all
-        // → the onboarding card. The composer sits below the first two
-        // (new-chat mode mints the chat id on first send).
-        let bot_start = (has_selection && self.bot_chat_is_fresh(sid, cx))
-            .then(|| self.render_bot_start(sid, stack_h, cx))
-            .flatten();
+        // Content outlet: selected chat → empty workspace/new-topic canvas or
+        // transcript; nothing selected → the "Send a message to start" canvas
+        // with a watermark; no spaces at all → the onboarding card. The
+        // composer sits below the first two (new-chat mode mints the chat id
+        // on first send).
+        let bot_empty = has_selection
+            .then(|| self.bot_empty_kind(sid, cx))
+            .flatten()
+            .and_then(|kind| match kind {
+                super::super::bots::BotEmptyKind::WorkspaceStart => {
+                    self.render_bot_start(sid, stack_h, cx)
+                }
+                super::super::bots::BotEmptyKind::NewTopic => {
+                    self.render_new_topic_canvas(sid, stack_h, cx)
+                }
+            });
         let outlet: AnyElement = if locked {
             let (body, action) =
                 crate::encryption::locked_body(slot_state.read(cx).encryption.as_ref());
             locked_canvas(body, action, stack_h, theme, cx)
-        } else if let Some(start) = bot_start {
-            // A new bot's start screen stands in for its empty transcript.
-            start
+        } else if let Some(empty_canvas) = bot_empty {
+            // A new workspace's start screen or an empty new topic's minimal
+            // canvas stands in for its empty transcript.
+            empty_canvas
         } else if has_selection {
             // Cached, so loader pulses replay the transcript instead of
             // rebuilding its rows; its live layer paints their frames over
