@@ -1,6 +1,7 @@
 // RegistryClient socket lifecycle against a fake transport and manual clock:
 // hello and probe deadlines, backoff, the generation guard and kick().
 
+import Observation
 import XCTest
 @testable import Cypher
 
@@ -217,7 +218,8 @@ final class RegistryClientLifecycleTests: XCTestCase {
     func testHelloDeclaresTheTrustE2e1NotifyAndConnPresenceCapabilities() async throws {
         let socket = try await open()
         let hello = socket.sentStrings.first { $0.contains(#""t":"hello""#) } ?? ""
-        XCTAssertTrue(hello.contains(#""caps":["trust","e2e1","notify","conn_presence"]"#), hello)
+        XCTAssertTrue(
+            hello.contains(#""caps":["trust","e2e1","notify","conn_presence","paged_sync"]"#), hello)
     }
 
     func testStateTrustAndTrustFramesBecomeTrustEvents() async throws {
@@ -427,7 +429,8 @@ final class RegistryClientLifecycleTests: XCTestCase {
     func testNotifyAndNotifiedWireFrameCodecRoundTrip() throws {
         let helloData = try JSONEncoder().encode(HelloFrame(cursor: nil, device: "phone"))
         let hello = try XCTUnwrap(JSONSerialization.jsonObject(with: helloData) as? [String: Any])
-        XCTAssertEqual(hello["caps"] as? [String], ["trust", "e2e1", "notify", "conn_presence"])
+        XCTAssertEqual(
+            hello["caps"] as? [String], ["trust", "e2e1", "notify", "conn_presence", "paged_sync"])
 
         let report = ActivityReport(
             clientId: "install-1", sequence: 42, foreground: true, interactionAgeMs: 0, chatId: nil)
@@ -848,6 +851,321 @@ final class RegistryClientLifecycleTests: XCTestCase {
         store.handle(.disconnected)
         XCTAssertEqual(store.presenceMode, RegistryPresenceMode())
         XCTAssertEqual(store.activePresenceTtlMs, 45_000)
+    }
+
+    // MARK: Paged sync (`paged_sync` / `state_paged`) and 32 MiB ceilings
+
+    func testTransportAndHttpPullLimitsAre32MiB() {
+        XCTAssertEqual(RegistryClient.maxHttpPullBytes, 32 * 1024 * 1024)
+        XCTAssertEqual(URLSessionWebSocketTransport.roomMaximumMessageSize, 32 * 1024 * 1024)
+        let model = AppModel()
+        let transport = model.roomTransport as? URLSessionWebSocketTransport
+        XCTAssertEqual(transport?.maximumMessageSize, 32 * 1024 * 1024)
+    }
+
+    func testStatePagedFrameDecoding() throws {
+        let full = try JSONDecoder().decode(
+            RegistryServerFrame.self,
+            from: Data(#"{"t":"state_paged","seq":909377,"full":true,"gcFloor":624399}"#.utf8))
+        guard case .statePaged(let seq, let isFull, let gcFloor) = full else {
+            return XCTFail("expected .statePaged")
+        }
+        XCTAssertEqual(seq, 909_377)
+        XCTAssertTrue(isFull)
+        XCTAssertEqual(gcFloor, 624_399)
+
+        let delta = try JSONDecoder().decode(
+            RegistryServerFrame.self,
+            from: Data(#"{"t":"state_paged","seq":42,"full":false}"#.utf8))
+        guard case .statePaged(let dSeq, let dFull, let dGc) = delta else {
+            return XCTFail("expected .statePaged")
+        }
+        XCTAssertEqual(dSeq, 42)
+        XCTAssertFalse(dFull)
+        XCTAssertEqual(dGc, 0)
+    }
+
+    func testStatePagedHandoffPausesHelloDeadlinePagesFullAndReHellosOnSameSocket() async throws {
+        let localClock = ManualRoomClock()
+        let localTransport = FakeWebSocketTransport()
+        let doc = RegistryDoc(deviceId: "ipad")
+        // Seed stale cursor=1 (< gcFloor=5) so client is non-cold and dials WS first.
+        doc.applyState(seq: 1, full: true, gcFloor: 0, rows: [])
+
+        final class QueryBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var queries: [RegistryPullQuery] = []
+            func record(_ q: RegistryPullQuery) { lock.withLock { queries.append(q) } }
+            var snapshot: [RegistryPullQuery] { lock.withLock { queries } }
+        }
+        let recorded = QueryBox()
+
+        let page1JSON = """
+            {"seq":10,"full":true,"gcFloor":5,"rows":[
+              {"kind":"chats","id":"c-01","seq":10,"deleted":false,"fields":{"id":"c-01","deviceId":"mac","title":"Old 1"},"clocks":{"id":"1-000001-mac","deviceId":"1-000001-mac","title":"1-000001-mac"}}
+            ],"presence":{"mac":1000},"hasMore":true,"nextAfterKind":"chats","nextAfterId":"c-01"}
+            """
+        let page2JSON = """
+            {"seq":11,"full":true,"gcFloor":5,"rows":[
+              {"kind":"chats","id":"c-02","seq":10,"deleted":false,"fields":{"id":"c-02","deviceId":"mac","title":"Chat 2"},"clocks":{"id":"2-000001-mac","deviceId":"2-000001-mac","title":"2-000001-mac"}}
+            ],"presence":{"mac":1000},"hasMore":false}
+            """
+
+        // Gate page 2 behind a continuation so we can advance clock past 15s helloDeadline
+        // while paging is in flight and prove the socket does NOT time out!
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<Void, Never>?
+            private var opened = false
+            func wait() async {
+                await withCheckedContinuation { c in
+                    var ready = false
+                    lock.withLock {
+                        if opened { ready = true } else { cont = c }
+                    }
+                    if ready { c.resume() }
+                }
+            }
+            func open() {
+                let c: CheckedContinuation<Void, Never>? = lock.withLock {
+                    opened = true
+                    let out = cont
+                    cont = nil
+                    return out
+                }
+                c?.resume()
+            }
+        }
+        let page2Gate = Gate()
+        let okResponse = HTTPURLResponse(
+            url: URL(string: "https://edge.test/registry/org/rows")!,
+            statusCode: 200, httpVersion: nil, headerFields: nil)!
+
+        let events = EventLog()
+        let localClient = RegistryClient(
+            device: "ipad",
+            urlProvider: { URL(string: "wss://edge.test/registry/org/ws") },
+            rowsPageRequest: { query in
+                recorded.record(query)
+                var url = URL(string: "https://edge.test/registry/org/rows")!
+                var items: [URLQueryItem] = []
+                if let ak = query.afterKind { items.append(URLQueryItem(name: "afterKind", value: ak)) }
+                if let ai = query.afterId { items.append(URLQueryItem(name: "afterId", value: ai)) }
+                if let since = query.since { items.append(URLQueryItem(name: "since", value: String(since))) }
+                if query.paged { items.append(URLQueryItem(name: "paged", value: "1")) }
+                url.append(queryItems: items)
+                return URLRequest(url: url)
+            },
+            pushRequest: { nil },
+            delegate: .init(
+                helloCursor: { doc.helloCursor },
+                takePushable: { [] },
+                resetPushable: {},
+                acknowledge: { _, _ in },
+                event: { event in
+                    events.append(event)
+                    if case .state(let seq, let full, let gcFloor, let rows, _) = event {
+                        doc.applyState(seq: seq, full: full, gcFloor: gcFloor, rows: rows)
+                    }
+                }),
+            transport: localTransport,
+            clock: localClock,
+            httpFetch: { request in
+                let hasAfter = request.url?.query()?.contains("afterKind=chats") == true
+                if hasAfter {
+                    await page2Gate.wait()
+                    return (Data(page2JSON.utf8), okResponse)
+                }
+                return (Data(page1JSON.utf8), okResponse)
+            })
+
+        await localClient.start()
+        try await waitUntil("initial hello never sent") {
+            localTransport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true
+        }
+        let socket = try localTransport.socket(at: 0)
+        // Server responds with state_paged -> client begins HTTPS paged pull.
+        socket.deliver(.string(#"{"t":"state_paged","seq":10,"full":true,"gcFloor":5}"#))
+        try await waitUntil("page 2 request reached gate") { recorded.snapshot.count == 2 }
+
+        // Advance 20s (> 15s helloDeadlineNs) with keepalive pong: hello deadline is paused!
+        for _ in 0..<20 {
+            await tick(localClock)
+            socket.deliver(.string("pong"))
+        }
+        XCTAssertNil(socket.closeCode, "socket must stay open while paged HTTPS pull is in flight")
+        XCTAssertEqual(localTransport.sockets.count, 1)
+
+        // Release page 2 -> client applies atomically at baseSeq=10 and re-sends hello(cursor: 10) on SAME socket.
+        page2Gate.open()
+        try await waitUntil("second hello with cursor 10 sent on same socket") {
+            socket.sentStrings.filter { $0.contains(#""t":"hello""#) }.count == 2
+        }
+        let secondHello = try XCTUnwrap(socket.sentStrings.filter { $0.contains(#""t":"hello""#) }.last)
+        XCTAssertTrue(secondHello.contains(#""cursor":10"#), secondHello)
+        XCTAssertEqual(localTransport.sockets.count, 1, "re-hello must stay on same WebSocket")
+
+        // Server answers second hello with delta catching up concurrent write at seq=11.
+        socket.deliver(
+            .string(
+                """
+                {"t":"state","seq":11,"full":false,"gcFloor":5,"rows":[
+                  {"kind":"chats","id":"c-01","seq":11,"deleted":false,"fields":{"id":"c-01","deviceId":"mac","title":"Updated 1"},"clocks":{"id":"1-000001-mac","deviceId":"1-000001-mac","title":"9-000001-mac"}}
+                ],"presence":{"mac":2000},"connPresence":true,"legacyPeers":false}
+                """))
+        await eventually("joined after re-hello") { events.count("connected") == 1 }
+        XCTAssertEqual(doc.helloCursor, 11)
+        XCTAssertEqual(doc.overlayRow(kind: "chats", id: "c-01")?.fields["title"]?.stringValue, "Updated 1")
+        XCTAssertEqual(doc.overlayRow(kind: "chats", id: "c-02")?.fields["title"]?.stringValue, "Chat 2")
+
+        await localClient.stop()
+    }
+
+    func testPagedPullRetriesOnGcFloorJumpHandlesDeltaPagesAndLegacySinglePage() async throws {
+        let localClock = ManualRoomClock()
+        let localTransport = FakeWebSocketTransport()
+        let doc = RegistryDoc(deviceId: "ipad")
+        let okResponse = HTTPURLResponse(
+            url: URL(string: "https://edge.test/registry/org/rows")!,
+            statusCode: 200, httpVersion: nil, headerFields: nil)!
+
+        final class FetchScript: @unchecked Sendable {
+            private let lock = NSLock()
+            var responses: [String]
+            var calls = 0
+            init(_ responses: [String]) { self.responses = responses }
+            func next() -> String {
+                lock.withLock {
+                    let idx = min(calls, responses.count - 1)
+                    calls += 1
+                    return responses[idx]
+                }
+            }
+            var callCount: Int { lock.withLock { calls } }
+        }
+
+        // Attempt 1: page 1 (baseSeq=10), page 2 has gcFloor=11 (> baseSeq) -> restart!
+        // Attempt 2: page 1 (baseSeq=12, hasMore=false) -> succeeds!
+        let fullScript = FetchScript([
+            #"{"seq":10,"full":true,"gcFloor":5,"rows":[{"kind":"chats","id":"a","seq":10,"deleted":false,"fields":{"id":"a"},"clocks":{"id":"1-000001-m"}}],"presence":{},"hasMore":true,"nextAfterKind":"chats","nextAfterId":"a"}"#,
+            #"{"seq":11,"full":true,"gcFloor":11,"rows":[],"presence":{},"hasMore":false}"#,
+            #"{"seq":12,"full":true,"gcFloor":11,"rows":[{"kind":"chats","id":"b","seq":12,"deleted":false,"fields":{"id":"b"},"clocks":{"id":"2-000001-m"}}],"presence":{},"hasMore":false}"#,
+        ])
+
+        let client1 = RegistryClient(
+            device: "ipad",
+            urlProvider: { nil },
+            rowsPageRequest: { _ in URLRequest(url: URL(string: "https://edge.test/registry/org/rows")!) },
+            pushRequest: { nil },
+            delegate: .init(
+                helloCursor: { doc.helloCursor }, takePushable: { [] }, resetPushable: {},
+                acknowledge: { _, _ in },
+                event: { event in
+                    if case .state(let seq, let full, let gcFloor, let rows, _) = event {
+                        doc.applyState(seq: seq, full: full, gcFloor: gcFloor, rows: rows)
+                    }
+                }),
+            transport: localTransport, clock: localClock,
+            httpFetch: { _ in (Data(fullScript.next().utf8), okResponse) })
+
+        await client1.pullSync()
+        XCTAssertEqual(fullScript.callCount, 3)
+        XCTAssertEqual(doc.helloCursor, 12)
+        XCTAssertNil(doc.overlayRow(kind: "chats", id: "a"))
+        XCTAssertNotNil(doc.overlayRow(kind: "chats", id: "b"))
+        await client1.stop()
+
+        // Delta pagination (2 pages advancing nextSince 12 -> 13 -> 14), plus legacy Edge omitting `hasMore`.
+        let deltaScript = FetchScript([
+            #"{"seq":13,"full":false,"gcFloor":11,"rows":[{"kind":"chats","id":"d1","seq":13,"deleted":false,"fields":{"id":"d1"},"clocks":{"id":"3-000001-m"}}],"presence":{},"hasMore":true,"nextSince":13}"#,
+            #"{"seq":14,"full":false,"gcFloor":11,"rows":[{"kind":"chats","id":"d2","seq":14,"deleted":false,"fields":{"id":"d2"},"clocks":{"id":"4-000001-m"}}],"presence":{},"hasMore":false}"#,
+            // Legacy Edge response without hasMore/nextSince:
+            #"{"seq":15,"full":false,"gcFloor":11,"rows":[{"kind":"chats","id":"leg","seq":15,"deleted":false,"fields":{"id":"leg"},"clocks":{"id":"5-000001-m"}}],"presence":{}}"#,
+        ])
+        let client2 = RegistryClient(
+            device: "ipad",
+            urlProvider: { nil },
+            rowsPageRequest: { _ in URLRequest(url: URL(string: "https://edge.test/registry/org/rows")!) },
+            pushRequest: { nil },
+            delegate: .init(
+                helloCursor: { doc.helloCursor }, takePushable: { [] }, resetPushable: {},
+                acknowledge: { _, _ in },
+                event: { event in
+                    if case .state(let seq, let full, let gcFloor, let rows, _) = event {
+                        doc.applyState(seq: seq, full: full, gcFloor: gcFloor, rows: rows)
+                    }
+                }),
+            transport: localTransport, clock: localClock,
+            httpFetch: { _ in (Data(deltaScript.next().utf8), okResponse) })
+
+        await client2.pullSync()
+        XCTAssertEqual(deltaScript.callCount, 2)
+        XCTAssertEqual(doc.helloCursor, 14)
+        XCTAssertNotNil(doc.overlayRow(kind: "chats", id: "d1"))
+        XCTAssertNotNil(doc.overlayRow(kind: "chats", id: "d2"))
+
+        await client2.pullSync()
+        XCTAssertEqual(deltaScript.callCount, 3)
+        XCTAssertEqual(doc.helloCursor, 15)
+        XCTAssertNotNil(doc.overlayRow(kind: "chats", id: "leg"))
+        await client2.stop()
+    }
+
+    // MARK: WorkspaceStore.deviceOnline Observation tracking
+
+    func testWorkspaceStoreDeviceOnlineObservationFiresOnTransitionsAndSkipsSteadyStateHeartbeats() {
+        var now: Int64 = 1_000_000
+        let config = AppConfig(
+            edgeURL: URL(string: "http://localhost:1")!, mode: .dev, userId: "u", orgId: "o",
+            deviceId: "ipad", deviceName: "iPad", devBearer: "dev")
+        let store = WorkspaceStore(config: config)
+        store.clockMs = { now }
+
+        func trackOnline(_ deviceId: String, during action: () -> Void) -> (before: Bool, invalidated: Bool) {
+            var invalidated = false
+            let before = withObservationTracking {
+                store.deviceOnline(deviceId)
+            } onChange: {
+                invalidated = true
+            }
+            action()
+            return (before, invalidated)
+        }
+
+        // 1. Offline -> online via `.presence` MUST notify SwiftUI observers.
+        let cameOnline = trackOnline("mac") {
+            store.handle(.presence(device: "mac", at: now))
+        }
+        XCTAssertFalse(cameOnline.before)
+        XCTAssertTrue(cameOnline.invalidated, "offline -> online must invalidate deviceOnline observer")
+        XCTAssertTrue(store.deviceOnline("mac"))
+
+        // 2. Steady-state heartbeat renewal for an already-online peer MUST NOT invalidate observers.
+        now += 15_000
+        let heartbeat = trackOnline("mac") {
+            store.handle(.presence(device: "mac", at: now))
+        }
+        XCTAssertTrue(heartbeat.before)
+        XCTAssertFalse(heartbeat.invalidated, "steady-state heartbeat must not cause redundant SwiftUI redraws")
+
+        // 3. Online -> offline via `.presenceGone` MUST notify SwiftUI observers immediately.
+        let wentGone = trackOnline("mac") {
+            store.handle(.presenceGone(device: "mac", at: now))
+        }
+        XCTAssertTrue(wentGone.before)
+        XCTAssertTrue(wentGone.invalidated, "presenceGone must invalidate deviceOnline observer")
+        XCTAssertFalse(store.deviceOnline("mac"))
+
+        // 4. `.presenceMode` tightening TTL (180s -> 45s) dropping a 60s-old peer MUST invalidate.
+        store.handle(.presenceMode(RegistryPresenceMode(connPresence: true, legacyPeers: false)))
+        store.handle(.presence(device: "mac", at: now))
+        now += 60_000
+        let ttlTightened = trackOnline("mac") {
+            store.handle(.presenceMode(RegistryPresenceMode(connPresence: true, legacyPeers: true)))
+        }
+        XCTAssertTrue(ttlTightened.before)
+        XCTAssertTrue(ttlTightened.invalidated, "mode switch expiring peer must invalidate observer")
+        XCTAssertFalse(store.deviceOnline("mac"))
     }
 }
 

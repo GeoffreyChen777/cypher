@@ -299,21 +299,42 @@ final class AppConfig: @unchecked Sendable {
         return request
     }
 
-    /// GET /registry/{orgId}/rows?since= — delta pull and HTTP presence beat.
-    func registryRowsRequest(since: UInt64?) async -> URLRequest? {
+    /// GET /registry/{orgId}/rows — paginated or legacy pull and optional HTTP presence beat.
+    func registryRowsRequest(_ query: RegistryPullQuery) async -> URLRequest? {
         guard let token = await currentToken() else { return nil }
         var url = edgeURL.appending(path: "registry/\(orgId)/rows")
-        var query = [
-            URLQueryItem(name: "device", value: deviceId),
-            URLQueryItem(name: "beat", value: "1"),
-        ]
-        if let since {
-            query.append(URLQueryItem(name: "since", value: String(since)))
+        var items = [URLQueryItem(name: "device", value: deviceId)]
+        if query.beat {
+            items.append(URLQueryItem(name: "beat", value: "1"))
         }
-        url.append(queryItems: query)
+        if let since = query.since {
+            items.append(URLQueryItem(name: "since", value: String(since)))
+        }
+        if query.paged {
+            items.append(URLQueryItem(name: "paged", value: "1"))
+        }
+        if let afterKind = query.afterKind {
+            items.append(URLQueryItem(name: "afterKind", value: afterKind))
+        }
+        if let afterId = query.afterId {
+            items.append(URLQueryItem(name: "afterId", value: afterId))
+        }
+        if let maxBytes = query.maxBytes {
+            items.append(URLQueryItem(name: "maxBytes", value: String(maxBytes)))
+        }
+        if let maxRows = query.maxRows {
+            items.append(URLQueryItem(name: "maxRows", value: String(maxRows)))
+        }
+        url.append(queryItems: items)
         var request = URLRequest(url: url)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         return request
+    }
+
+    /// GET /registry/{orgId}/rows?since= — unpaged delta pull and HTTP presence beat.
+    func registryRowsRequest(since: UInt64?) async -> URLRequest? {
+        await registryRowsRequest(
+            RegistryPullQuery(since: since, paged: false, maxBytes: nil, beat: true))
     }
 
     /// POST /registry/{orgId}/push — JSON op batch push with LWW-safe retries.

@@ -46,7 +46,8 @@ final class AppModel {
     @ObservationIgnored var idleDisconnectGraceNs: UInt64 = AppModel.idleDisconnectGraceNs
     /// Injectable clock and socket transport for room clients and idle timers.
     @ObservationIgnored var roomClock: any RoomClock = SystemRoomClock()
-    @ObservationIgnored var roomTransport: any WebSocketTransport = URLSessionWebSocketTransport()
+    @ObservationIgnored var roomTransport: any WebSocketTransport = URLSessionWebSocketTransport(
+        maximumMessageSize: URLSessionWebSocketTransport.roomMaximumMessageSize)
     /// Pending idle-disconnect grace timers for warm off-screen stores.
     @ObservationIgnored var idleDisconnectTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     /// Off-screen stores whose idle grace elapsed while unpushed updates were

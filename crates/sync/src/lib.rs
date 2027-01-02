@@ -30,7 +30,8 @@ pub use chat_client::{
 pub use outbox_lease::{OutboxLease, OutboxLeases};
 pub use registry::frames::E2eHead;
 pub use registry::{
-    PresenceMode, RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning,
+    PresenceMode, RegistryClient, RegistryEvent, RegistryPullQuery, RegistryTransport,
+    RegistryTuning,
 };
 pub use store::{ChatReadRootRow, ConversionRow, DocWrite, DocsStore, StoreError, StoredDoc};
 pub use types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};

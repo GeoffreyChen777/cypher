@@ -92,6 +92,18 @@ const CAP_E2E1 = "e2e1";
 const CAP_NOTIFY = "notify";
 /** Hello capability: connection-derived presence (`presence_gone` / `presence_mode`, W3-5). */
 const CAP_CONN_PRESENCE = "conn_presence";
+/** Hello capability: oversized WS `state` handoff via `state_paged` + `GET /rows?paged=1`. */
+const CAP_PAGED_SYNC = "paged_sync";
+/** Estimated serialized rows size above which a `paged_sync`-capable hello hands off to HTTPS pagination. */
+const WS_STATE_PAGED_THRESHOLD_BYTES = 512 * 1024;
+/** `GET /rows?paged=1` byte/row budget defaults and clamps. */
+const DEFAULT_PAGE_BYTES = 1_048_576;
+const MIN_PAGE_BYTES = 64 * 1024;
+const MAX_PAGE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_PAGE_ROWS = 1000;
+const MIN_PAGE_ROWS = 1;
+const MAX_PAGE_ROWS = 5000;
+const TEXT_ENCODER = new TextEncoder();
 /** `device_seen`: a device's row is rewritten at most this often (its caps
  * changing writes at once), kept this long, and listed this many at most. */
 const SEEN_WRITE_MS = 60 * 60 * 1000;
@@ -255,23 +267,156 @@ export class RegistryRoom implements DurableObject {
     );
   }
 
+  private parseRow(raw: Record<string, SqlStorageValue>): Row {
+    return {
+      kind: raw.kind as string,
+      id: raw.id as string,
+      seq: raw.seq as number,
+      deleted: (raw.deleted as number) === 1,
+      ...(raw.del_hlc ? { delHlc: raw.del_hlc as string } : {}),
+      fields: JSON.parse(raw.fields as string) as Row["fields"],
+      clocks: JSON.parse(raw.clocks as string) as Row["clocks"]
+    };
+  }
+
   private rowsSince(cursor: number): Row[] {
     const out: Row[] = [];
     for (const raw of this.ctx.storage.sql.exec(
       "SELECT kind, id, seq, deleted, del_hlc, fields, clocks FROM rows WHERE seq > ? ORDER BY seq",
       cursor
     )) {
-      out.push({
-        kind: raw.kind as string,
-        id: raw.id as string,
-        seq: raw.seq as number,
-        deleted: (raw.deleted as number) === 1,
-        ...(raw.del_hlc ? { delHlc: raw.del_hlc as string } : {}),
-        fields: JSON.parse(raw.fields as string) as Row["fields"],
-        clocks: JSON.parse(raw.clocks as string) as Row["clocks"]
-      });
+      out.push(this.parseRow(raw));
     }
     return out;
+  }
+
+  /** Lightweight SQLite byte estimate for pending hello `rows` so an oversized
+   * snapshot triggers `state_paged` without materializing 10+ MiB in JS. */
+  private estimateRowsBytes(cursor: number | null): number {
+    const row =
+      cursor === null
+        ? [
+            ...this.ctx.storage.sql.exec(
+              "SELECT COALESCE(SUM(length(CAST(kind AS BLOB)) + length(CAST(id AS BLOB)) + length(CAST(fields AS BLOB)) + length(CAST(clocks AS BLOB)) + 128), 0) AS bytes FROM rows"
+            )
+          ][0]
+        : [
+            ...this.ctx.storage.sql.exec(
+              "SELECT COALESCE(SUM(length(CAST(kind AS BLOB)) + length(CAST(id AS BLOB)) + length(CAST(fields AS BLOB)) + length(CAST(clocks AS BLOB)) + 128), 0) AS bytes FROM rows WHERE seq > ?",
+              cursor
+            )
+          ][0];
+    return Number(row?.bytes ?? 0);
+  }
+
+  /** Keyset-paginated full scan ordered by primary key `(kind, id)`. Always
+   * emits at least 1 row when any remain so an oversized single row can never
+   * deadlock pagination. */
+  private rowsFullPage(
+    afterKind: string | null,
+    afterId: string | null,
+    maxBytes: number,
+    maxRows: number
+  ): { rows: Row[]; hasMore: boolean; nextAfterKind?: string; nextAfterId?: string } {
+    const cursor =
+      afterKind !== null
+        ? this.ctx.storage.sql.exec(
+            "SELECT kind, id, seq, deleted, del_hlc, fields, clocks FROM rows WHERE (kind > ? OR (kind = ? AND id > ?)) ORDER BY kind, id LIMIT ?",
+            afterKind,
+            afterKind,
+            afterId ?? "",
+            maxRows + 1
+          )
+        : this.ctx.storage.sql.exec(
+            "SELECT kind, id, seq, deleted, del_hlc, fields, clocks FROM rows ORDER BY kind, id LIMIT ?",
+            maxRows + 1
+          );
+    const rows: Row[] = [];
+    let usedBytes = 0;
+    let hasMore = false;
+    for (const raw of cursor) {
+      if (rows.length >= maxRows) {
+        hasMore = true;
+        break;
+      }
+      const row = this.parseRow(raw);
+      const rowBytes = TEXT_ENCODER.encode(JSON.stringify(row)).byteLength + 1;
+      if (rows.length > 0 && usedBytes + rowBytes > maxBytes) {
+        hasMore = true;
+        break;
+      }
+      rows.push(row);
+      usedBytes += rowBytes;
+    }
+    if (hasMore && rows.length > 0) {
+      const last = rows[rows.length - 1]!;
+      return { rows, hasMore: true, nextAfterKind: last.kind, nextAfterId: last.id };
+    }
+    return { rows, hasMore: false };
+  }
+
+  /** `seq`-boundary-paginated delta scan (`WHERE seq > cursor ORDER BY seq, kind, id`).
+   * Never splits rows sharing the same `seq` across pages, and always emits at
+   * least one complete `seq` batch when any remain. */
+  private rowsDeltaPage(
+    cursor: number,
+    maxBytes: number,
+    maxRows: number
+  ): { rows: Row[]; hasMore: boolean; lastEmittedSeq: number } {
+    const sqlCursor = this.ctx.storage.sql.exec(
+      "SELECT kind, id, seq, deleted, del_hlc, fields, clocks FROM rows WHERE seq > ? ORDER BY seq, kind, id",
+      cursor
+    );
+    const rows: Row[] = [];
+    let usedBytes = 0;
+    let lastEmittedSeq = cursor;
+    let hasMore = false;
+
+    let batchSeq: number | null = null;
+    let batchRows: Row[] = [];
+    let batchBytes = 0;
+
+    const flushBatch = (): void => {
+      if (batchRows.length === 0 || batchSeq === null) return;
+      rows.push(...batchRows);
+      usedBytes += batchBytes;
+      lastEmittedSeq = batchSeq;
+      batchRows = [];
+      batchBytes = 0;
+    };
+
+    for (const raw of sqlCursor) {
+      const row = this.parseRow(raw);
+      const rowBytes = TEXT_ENCODER.encode(JSON.stringify(row)).byteLength + 1;
+      if (batchSeq !== null && row.seq !== batchSeq) {
+        flushBatch();
+        batchSeq = row.seq;
+        if (rows.length > 0 && (rows.length + 1 > maxRows || usedBytes + rowBytes > maxBytes)) {
+          hasMore = true;
+          break;
+        }
+        batchRows.push(row);
+        batchBytes = rowBytes;
+        continue;
+      }
+      batchSeq = row.seq;
+      if (
+        rows.length > 0 &&
+        (rows.length + batchRows.length + 1 > maxRows || usedBytes + batchBytes + rowBytes > maxBytes)
+      ) {
+        batchRows = [];
+        batchBytes = 0;
+        hasMore = true;
+        break;
+      }
+      batchRows.push(row);
+      batchBytes += rowBytes;
+    }
+
+    if (!hasMore) {
+      flushBatch();
+    }
+    return { rows, hasMore, lastEmittedSeq };
   }
 
   // ── HTTP surface (only reachable through the authed Worker; org membership
@@ -345,12 +490,53 @@ export class RegistryRoom implements DurableObject {
       const seq = this.seq();
       const gcFloor = this.gcFloor();
       const full = cursor === null || cursor < gcFloor || cursor > seq;
+      const presence = this.presenceSnapshot(Date.now());
+      if (url.searchParams.get("paged") !== "1") {
+        return json({
+          seq,
+          full,
+          gcFloor,
+          rows: full ? this.rowsSince(0) : this.rowsSince(cursor),
+          presence
+        });
+      }
+      const maxBytes = clampParam(
+        url.searchParams.get("maxBytes"),
+        DEFAULT_PAGE_BYTES,
+        MIN_PAGE_BYTES,
+        MAX_PAGE_BYTES
+      );
+      const maxRows = clampParam(
+        url.searchParams.get("maxRows"),
+        DEFAULT_PAGE_ROWS,
+        MIN_PAGE_ROWS,
+        MAX_PAGE_ROWS
+      );
+      if (full) {
+        const afterKind = url.searchParams.get("afterKind");
+        const afterId = url.searchParams.get("afterId");
+        const page = this.rowsFullPage(afterKind, afterId, maxBytes, maxRows);
+        return json({
+          seq,
+          full: true,
+          gcFloor,
+          rows: page.rows,
+          presence,
+          hasMore: page.hasMore,
+          ...(page.hasMore
+            ? { nextAfterKind: page.nextAfterKind, nextAfterId: page.nextAfterId }
+            : {})
+        });
+      }
+      const page = this.rowsDeltaPage(cursor, maxBytes, maxRows);
       return json({
-        seq,
-        full,
+        seq: page.hasMore ? page.lastEmittedSeq : seq,
+        full: false,
         gcFloor,
-        rows: full ? this.rowsSince(0) : this.rowsSince(cursor),
-        presence: this.presenceSnapshot(Date.now())
+        rows: page.rows,
+        presence,
+        hasMore: page.hasMore,
+        ...(page.hasMore ? { nextSince: page.lastEmittedSeq } : {})
       });
     }
 
@@ -520,8 +706,29 @@ export class RegistryRoom implements DurableObject {
     if (typeof frame.device === "string" && frame.device.length > 0) {
       state.device = frame.device;
     }
-    state.ready = true;
     const caps = helloCaps(frame.caps);
+    const seq = this.seq();
+    const gcFloor = this.gcFloor();
+    // A cursor from before the tombstone-GC horizon may have missed purged
+    // deletes; a cursor AHEAD of the server means the server lost state (a
+    // reset/wipe) — both force `full`, and the client reacts by replacing
+    // (former) or re-seeding the server (latter; see registry.rs).
+    const full = cursor === null || cursor < gcFloor || cursor > seq;
+    // Capability-gated paged handoff: when the pending rows exceed the safe WS
+    // threshold, answer with `state_paged` and leave `state.ready = false` so
+    // the client pages over HTTPS (`GET /rows?paged=1`) and re-sends `hello` on
+    // this same WebSocket for a tiny delta join. Legacy clients without
+    // `paged_sync` keep the original single-frame `state` path unchanged.
+    if (
+      caps.includes(CAP_PAGED_SYNC) &&
+      this.estimateRowsBytes(full ? null : cursor) > WS_STATE_PAGED_THRESHOLD_BYTES
+    ) {
+      state.ready = false;
+      ws.serializeAttachment(state);
+      send(ws, { t: "state_paged", seq, full, gcFloor });
+      return;
+    }
+    state.ready = true;
     state.trust = caps.includes(CAP_TRUST);
     state.e2e1 = caps.includes(CAP_E2E1);
     state.notify = caps.includes(CAP_NOTIFY);
@@ -537,13 +744,6 @@ export class RegistryRoom implements DurableObject {
     if (state.trust && (trustLength === undefined || (state.e2e1 && e2eHead === undefined))) {
       this.subscribeTrust(state.userId);
     }
-    const seq = this.seq();
-    const gcFloor = this.gcFloor();
-    // A cursor from before the tombstone-GC horizon may have missed purged
-    // deletes; a cursor AHEAD of the server means the server lost state (a
-    // reset/wipe) — both force `full`, and the client reacts by replacing
-    // (former) or re-seeding the server (latter; see registry.rs).
-    const full = cursor === null || cursor < gcFloor || cursor > seq;
     const rows = full ? this.rowsSince(0) : this.rowsSince(cursor);
     const legacyPeers = state.connPresence ? this.hasLegacyPeers(ws, state) : undefined;
     if (state.connPresence) this.lastLegacyPeers.set(ws, legacyPeers!);
@@ -1051,6 +1251,13 @@ const send = (ws: WebSocket, frame: Record<string, unknown>): void => {
   } catch {
     /* socket already gone; hibernation API cleans it up */
   }
+};
+
+const clampParam = (raw: string | null, fallback: number, min: number, max: number): number => {
+  if (raw === null) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
 };
 
 const json = (value: unknown, status = 200): Response =>

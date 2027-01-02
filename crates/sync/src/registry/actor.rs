@@ -36,6 +36,266 @@ pub(super) struct Actor {
     pub(super) wake: Option<broadcast::Receiver<()>>,
 }
 
+/// Maximum retries when a paged full scan is invalidated mid-flight by GC or reset.
+const MAX_PAGED_PULL_RETRIES: usize = 3;
+/// Hard ceiling on pages fetched in one pull cycle (guards against runaway servers).
+const MAX_PULL_PAGES: usize = 512;
+/// Maximum `state_paged` → HTTPS pull → re-hello cycles on a single WebSocket.
+const MAX_STATE_PAGED_HANDOFFS: usize = 3;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullBody {
+    seq: u64,
+    full: bool,
+    #[serde(default)]
+    gc_floor: u64,
+    rows: Vec<RegistryRow>,
+    #[serde(default)]
+    presence: HashMap<String, i64>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_after_kind: Option<String>,
+    #[serde(default)]
+    next_after_id: Option<String>,
+    #[serde(default)]
+    next_since: Option<u64>,
+}
+
+fn hello_cursor(doc: &Mutex<RegistryDoc>) -> Option<u64> {
+    let doc = lock(doc);
+    let cursor = doc.cursor();
+    if cursor == 0 && doc.pending_len() == 0 && doc.generation() == 0 {
+        None
+    } else {
+        Some(cursor)
+    }
+}
+
+async fn fetch_pull_page(
+    transport: &dyn RegistryTransport,
+    query: RegistryPullQuery,
+    http_timeout: Duration,
+) -> Result<PullBody, SyncError> {
+    let body = tokio::time::timeout(http_timeout, transport.fetch_page(query))
+        .await
+        .map_err(|_| SyncError::Protocol("registry HTTPS pull timed out".into()))??;
+    if body.len() > MAX_HTTP_PULL_BYTES {
+        tracing::warn!(bytes = body.len(), "registry HTTPS pull response too large");
+        return Err(SyncError::Protocol(format!(
+            "registry HTTPS pull response too large ({} bytes)",
+            body.len()
+        )));
+    }
+    serde_json::from_str::<PullBody>(&body).map_err(|err| {
+        tracing::warn!(error = %err, "registry HTTPS pull body malformed");
+        SyncError::Protocol(format!("registry HTTPS pull body malformed: {err}"))
+    })
+}
+
+fn apply_pull_presence(presence: &Mutex<PresenceState>, beats: HashMap<String, i64>) {
+    let now = tokio::time::Instant::now();
+    let mut map = lock(presence);
+    for (device, at) in beats {
+        map.gone.remove(&device);
+        map.live.insert(device, (at, now));
+    }
+}
+
+/// Paginated HTTPS pull (`GET /rows?paged=1`), compatible with both paginated
+/// and older single-page Edges.
+///
+/// - `full == true`: records `base_seq = page1.seq`, fetches all keyset pages
+///   via `(nextAfterKind, nextAfterId)`, restarts if `gc_floor > base_seq` or
+///   `seq < base_seq` mid-scan, and applies atomically at `seq = base_seq` so a
+///   subsequent `hello(cursor: base_seq)` catches up any concurrent writes.
+/// - `full == false`: applies each `seq`-boundary delta page immediately and
+///   advances `nextSince`.
+async fn pull_paged(
+    transport: &dyn RegistryTransport,
+    doc: &Mutex<RegistryDoc>,
+    presence: &Mutex<PresenceState>,
+    stats: &Stats,
+    events: &broadcast::Sender<RegistryEvent>,
+    http_timeout: Duration,
+    send_beat: bool,
+) -> Result<(), SyncError> {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    for attempt in 0..MAX_PAGED_PULL_RETRIES {
+        let initial_since = hello_cursor(doc);
+        let first = fetch_pull_page(
+            transport,
+            RegistryPullQuery {
+                since: initial_since,
+                paged: true,
+                after_kind: None,
+                after_id: None,
+                max_bytes: Some(DEFAULT_HTTP_PAGE_BYTES),
+                max_rows: None,
+                beat: send_beat,
+            },
+            http_timeout,
+        )
+        .await?;
+
+        if first.full {
+            let base_seq = first.seq;
+            let mut all_rows = first.rows;
+            let mut last_gc_floor = first.gc_floor;
+            let mut last_presence = first.presence;
+            let mut has_more = first.has_more;
+            let mut next_kind = first.next_after_kind;
+            let mut next_id = first.next_after_id;
+            let mut prev_cursor: Option<(String, String)> = None;
+            let mut pages = 1usize;
+            let mut restart = false;
+
+            while has_more {
+                if pages >= MAX_PULL_PAGES {
+                    return Err(SyncError::Protocol(
+                        "registry paged full pull exceeded page cap".into(),
+                    ));
+                }
+                let (Some(ak), Some(ai)) = (next_kind.take(), next_id.take()) else {
+                    return Err(SyncError::Protocol(
+                        "registry paged full pull missing continuation cursor".into(),
+                    ));
+                };
+                if prev_cursor
+                    .as_ref()
+                    .is_some_and(|(pk, pi)| (&ak, &ai) <= (pk, pi))
+                {
+                    return Err(SyncError::Protocol(
+                        "registry paged full pull cursor did not advance".into(),
+                    ));
+                }
+                prev_cursor = Some((ak.clone(), ai.clone()));
+                let page = fetch_pull_page(
+                    transport,
+                    RegistryPullQuery {
+                        since: None,
+                        paged: true,
+                        after_kind: Some(ak),
+                        after_id: Some(ai),
+                        max_bytes: Some(DEFAULT_HTTP_PAGE_BYTES),
+                        max_rows: None,
+                        beat: false,
+                    },
+                    http_timeout,
+                )
+                .await?;
+                if !page.full || page.gc_floor > base_seq || page.seq < base_seq {
+                    tracing::info!(
+                        attempt,
+                        base_seq,
+                        page_seq = page.seq,
+                        page_gc_floor = page.gc_floor,
+                        page_full = page.full,
+                        "registry paged full pull invalidated mid-scan; retrying"
+                    );
+                    restart = true;
+                    break;
+                }
+                all_rows.extend(page.rows);
+                last_gc_floor = page.gc_floor;
+                last_presence = page.presence;
+                has_more = page.has_more;
+                next_kind = page.next_after_kind;
+                next_id = page.next_after_id;
+                pages += 1;
+            }
+
+            if restart {
+                continue;
+            }
+
+            {
+                let mut registry = lock(doc);
+                registry.apply_state(base_seq, true, last_gc_floor, all_rows);
+            }
+            stats.full_resyncs.fetch_add(1, Relaxed);
+            apply_pull_presence(presence, last_presence);
+            stats.server_known.store(true, Relaxed);
+            stats.last_pushed_ms.store(now_ms(), Relaxed);
+            let _ = events.send(RegistryEvent::Applied);
+            return Ok(());
+        }
+
+        // Delta mode: apply each page in order as its `seq` batch completes.
+        let mut prev_since = initial_since.unwrap_or(0);
+        let mut next_since = first.next_since.unwrap_or(first.seq);
+        let mut has_more = first.has_more;
+        {
+            let mut registry = lock(doc);
+            registry.apply_state(first.seq, false, first.gc_floor, first.rows);
+        }
+        apply_pull_presence(presence, first.presence);
+        stats.server_known.store(true, Relaxed);
+        stats.last_pushed_ms.store(now_ms(), Relaxed);
+        let _ = events.send(RegistryEvent::Applied);
+
+        let mut pages = 1usize;
+        let mut restart = false;
+        while has_more {
+            if pages >= MAX_PULL_PAGES {
+                return Err(SyncError::Protocol(
+                    "registry paged delta pull exceeded page cap".into(),
+                ));
+            }
+            if next_since <= prev_since {
+                return Err(SyncError::Protocol(
+                    "registry paged delta pull cursor did not advance".into(),
+                ));
+            }
+            prev_since = next_since;
+            let page = fetch_pull_page(
+                transport,
+                RegistryPullQuery {
+                    since: Some(next_since),
+                    paged: true,
+                    after_kind: None,
+                    after_id: None,
+                    max_bytes: Some(DEFAULT_HTTP_PAGE_BYTES),
+                    max_rows: None,
+                    beat: false,
+                },
+                http_timeout,
+            )
+            .await?;
+            if page.full {
+                tracing::info!(
+                    attempt,
+                    next_since,
+                    "registry paged delta switched to full mid-scan; retrying"
+                );
+                restart = true;
+                break;
+            }
+            {
+                let mut registry = lock(doc);
+                registry.apply_state(page.seq, false, page.gc_floor, page.rows);
+            }
+            apply_pull_presence(presence, page.presence);
+            stats.server_known.store(true, Relaxed);
+            stats.last_pushed_ms.store(now_ms(), Relaxed);
+            let _ = events.send(RegistryEvent::Applied);
+            next_since = page.next_since.unwrap_or(page.seq);
+            has_more = page.has_more;
+            pages += 1;
+        }
+        if restart {
+            continue;
+        }
+        return Ok(());
+    }
+
+    Err(SyncError::Protocol(
+        "registry paged pull exceeded retry limit".into(),
+    ))
+}
+
 /// Drain every buffered or lagged notification from a broadcast receiver so
 /// only events published AFTER this point fire.
 fn drain_broadcast(rx: &mut broadcast::Receiver<()>) {
@@ -334,50 +594,18 @@ impl Actor {
             if push_failed {
                 lock(&doc).mark_disconnected();
             }
-            let since = lock(&doc).cursor();
-            match tokio::time::timeout(http_timeout, transport.fetch(since)).await {
-                Err(_) => tracing::debug!("registry HTTPS pull timed out"),
-                Ok(Err(err)) => tracing::debug!(error = %err, "registry HTTPS pull failed"),
-                Ok(Ok(body)) => {
-                    if body.len() > MAX_HTTP_PULL_BYTES {
-                        tracing::warn!(
-                            bytes = body.len(),
-                            "registry HTTPS pull response too large"
-                        );
-                        // Keep the single-flight cleanup below on all paths.
-                    }
-                    if body.len() <= MAX_HTTP_PULL_BYTES {
-                        #[derive(Deserialize)]
-                        #[serde(rename_all = "camelCase")]
-                        struct PullBody {
-                            seq: u64,
-                            full: bool,
-                            gc_floor: u64,
-                            rows: Vec<RegistryRow>,
-                            #[serde(default)]
-                            presence: HashMap<String, i64>,
-                        }
-                        match serde_json::from_str::<PullBody>(&body) {
-                            Ok(pull) => {
-                                let mut registry = lock(&doc);
-                                registry.apply_state(pull.seq, pull.full, pull.gc_floor, pull.rows);
-                                drop(registry);
-                                let now = tokio::time::Instant::now();
-                                let mut map = lock(&presence);
-                                for (device, at) in pull.presence {
-                                    map.gone.remove(&device);
-                                    map.live.insert(device, (at, now));
-                                }
-                                stats.server_known.store(true, Relaxed);
-                                stats.last_pushed_ms.store(now_ms(), Relaxed);
-                                let _ = events.send(RegistryEvent::Applied);
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "registry HTTPS pull body malformed")
-                            }
-                        }
-                    }
-                }
+            if let Err(err) = pull_paged(
+                transport.as_ref(),
+                &doc,
+                &presence,
+                &stats,
+                &events,
+                http_timeout,
+                true,
+            )
+            .await
+            {
+                tracing::debug!(error = %err, "registry HTTPS pull failed");
             }
             busy.store(false, Relaxed);
             if sync_again.swap(false, Relaxed) {
@@ -459,51 +687,119 @@ impl Actor {
     ) -> SessionEnd {
         use std::sync::atomic::Ordering::Relaxed;
 
-        // ── hello / state handshake ─────────────────────────────────────────
-        let cursor = {
-            let doc = lock(&self.doc);
-            let cursor = doc.cursor();
-            if cursor == 0 && doc.pending_len() == 0 && doc.generation() == 0 {
-                None
-            } else {
-                Some(cursor)
+        // ── hello / state handshake (with optional `state_paged` handoff) ──
+        let mut state_paged_handoffs = 0usize;
+        let state = loop {
+            let cursor = hello_cursor(&self.doc);
+            let hello = serde_json::to_string(&ClientFrame::Hello {
+                cursor,
+                device: &self.device_id,
+                caps: CAPS,
+            })
+            .expect("hello serializes");
+            if pipe.tx.send(hello).await.is_err() {
+                return SessionEnd::Reconnect;
             }
-        };
-        let hello = serde_json::to_string(&ClientFrame::Hello {
-            cursor,
-            device: &self.device_id,
-            caps: CAPS,
-        })
-        .expect("hello serializes");
-        if pipe.tx.send(hello).await.is_err() {
-            return SessionEnd::Reconnect;
-        }
-        let state = {
-            let state_wait = tokio::time::timeout(HELLO_DEADLINE, async {
+            let reply = {
+                let state_wait = tokio::time::timeout(HELLO_DEADLINE, async {
+                    loop {
+                        match pipe.rx.recv().await {
+                            Some(text) => match serde_json::from_str::<ServerFrame>(&text) {
+                                Ok(
+                                    frame @ (ServerFrame::State { .. }
+                                    | ServerFrame::StatePaged { .. }),
+                                ) => return Some(frame),
+                                Ok(_) => continue, // stale broadcast before our state
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "registry: bad frame during handshake");
+                                    return None;
+                                }
+                            },
+                            None => None?,
+                        }
+                    }
+                });
+                tokio::pin!(state_wait);
                 loop {
-                    match pipe.rx.recv().await {
-                        Some(text) => match serde_json::from_str::<ServerFrame>(&text) {
-                            Ok(frame @ ServerFrame::State { .. }) => return Some(frame),
-                            Ok(_) => continue, // stale broadcast before our state
-                            Err(err) => {
-                                tracing::warn!(error = %err, "registry: bad frame during handshake");
-                                return None;
+                    let hedge_at = self.hedge.due_at();
+                    tokio::select! {
+                        state = &mut state_wait => break state,
+                        _ = crate::hedge::until(hedge_at) => self.hedged_sync(),
+                        _ = self.shutdown.changed() => {
+                            if *self.shutdown.borrow() {
+                                return SessionEnd::Stop;
                             }
-                        },
-                        None => None?,
+                        }
                     }
                 }
-            });
-            tokio::pin!(state_wait);
-            loop {
-                let hedge_at = self.hedge.due_at();
-                tokio::select! {
-                    state = &mut state_wait => break state,
-                    _ = crate::hedge::until(hedge_at) => self.hedged_sync(),
+            };
+            match reply {
+                Ok(Some(frame @ ServerFrame::State { .. })) => break frame,
+                Ok(Some(ServerFrame::StatePaged {
+                    seq,
+                    full,
+                    gc_floor,
+                })) => {
+                    self.hedge.cancel();
+                    let Some(transport) = self.transport.clone() else {
+                        tracing::warn!(
+                            seq,
+                            full,
+                            gc_floor,
+                            "registry: received state_paged without HTTPS transport; redialing"
+                        );
+                        return SessionEnd::Reconnect;
+                    };
+                    if state_paged_handoffs >= MAX_STATE_PAGED_HANDOFFS {
+                        tracing::warn!(
+                            handoffs = state_paged_handoffs,
+                            "registry: exceeded state_paged handoff limit; redialing"
+                        );
+                        return SessionEnd::Reconnect;
+                    }
+                    state_paged_handoffs += 1;
+                    tracing::info!(
+                        seq,
+                        full,
+                        gc_floor,
+                        attempt = state_paged_handoffs,
+                        "registry: server requested paged sync; pulling over HTTPS before re-hello"
+                    );
+                    let pull = pull_paged(
+                        transport.as_ref(),
+                        &self.doc,
+                        &self.presence,
+                        &self.stats,
+                        &self.events,
+                        self.tuning.http_timeout,
+                        false,
+                    );
+                    tokio::pin!(pull);
+                    let pull_result = loop {
+                        tokio::select! {
+                            res = &mut pull => break res,
+                            _ = self.shutdown.changed() => {
+                                if *self.shutdown.borrow() {
+                                    return SessionEnd::Stop;
+                                }
+                            }
+                        }
+                    };
+                    if let Err(err) = pull_result {
+                        tracing::warn!(error = %err, "registry: paged HTTPS handoff failed; redialing");
+                        return SessionEnd::Reconnect;
+                    }
+                    // Cursor has advanced to base_seq / latest delta seq;
+                    // re-send `hello` on the SAME WebSocket for a tiny join.
+                    continue;
+                }
+                _ => {
+                    tracing::warn!("registry: no state frame within deadline");
+                    return SessionEnd::Reconnect;
                 }
             }
         };
-        let Ok(Some(ServerFrame::State {
+        let ServerFrame::State {
             seq,
             full,
             gc_floor,
@@ -514,10 +810,9 @@ impl Actor {
             notify,
             conn_presence,
             legacy_peers,
-        })) = state
+        } = state
         else {
-            tracing::warn!("registry: no state frame within deadline");
-            return SessionEnd::Reconnect;
+            unreachable!("handshake loop only breaks on ServerFrame::State");
         };
         // Joined: the rows came with `state`.
         self.hedge.cancel();
@@ -860,6 +1155,10 @@ impl Actor {
                 drop(map);
                 let _ = self.events.send(RegistryEvent::PresenceMode(mode));
                 let _ = self.events.send(RegistryEvent::Applied);
+            }
+            ServerFrame::StatePaged { .. } => {
+                tracing::warn!("registry: unexpected state_paged in steady state; redialing");
+                return false;
             }
             ServerFrame::Error { code, message } => {
                 self.stats.rejected.fetch_add(1, Relaxed);

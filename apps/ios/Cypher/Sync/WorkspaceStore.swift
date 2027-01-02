@@ -26,6 +26,11 @@ final class WorkspaceStore: WorkspaceData {
     private(set) var sessions: [String: SessionRow] = [:]
     private(set) var presence: [String: Int64] = [:]  // deviceId → last beat ms
     private(set) var presenceMode = RegistryPresenceMode()
+    /// Observed set of currently online device IDs. Updated only on actual
+    /// offline↔online transitions (never on steady-state heartbeat renewals),
+    /// so SwiftUI views reading `deviceOnline(_:)` refresh immediately when a
+    /// peer comes online, leaves, or expires without churning on every beat.
+    private(set) var onlineDevices: Set<String> = []
     private(set) var connected = false
     /// Workspaces (registry `bots` rows), oldest first.
     private(set) var bots: [Bot] = []
@@ -96,6 +101,7 @@ final class WorkspaceStore: WorkspaceData {
     @ObservationIgnored private var presenceReceivedAt: [String: Int64] = [:]
     @ObservationIgnored private var preSuspensionOnlineDevices: Set<String> = []
     @ObservationIgnored private var postSuspensionPresenceGraceUntil: Int64?
+    @ObservationIgnored private var presenceExpiryTask: Task<Void, Never>?
     @ObservationIgnored var clockMs: () -> Int64 = nowMs
     private let config: AppConfig
     private let transport: any WebSocketTransport
@@ -108,7 +114,8 @@ final class WorkspaceStore: WorkspaceData {
     init(
         config: AppConfig, initialDocument: RegistryDoc? = nil,
         pendingActivity: @escaping @MainActor @Sendable () -> ActivityReport? = { nil },
-        transport: any WebSocketTransport = URLSessionWebSocketTransport(),
+        transport: any WebSocketTransport = URLSessionWebSocketTransport(
+            maximumMessageSize: URLSessionWebSocketTransport.roomMaximumMessageSize),
         clock: any RoomClock = SystemRoomClock()
     ) {
         self.config = config
@@ -199,8 +206,8 @@ final class WorkspaceStore: WorkspaceData {
         let client = RegistryClient(
             device: config.deviceId,
             urlProvider: { [config] in await config.registrySocketURL() },
-            rowsRequest: { [config] since in
-                await config.registryRowsRequest(since: since)
+            rowsPageRequest: { [config] query in
+                await config.registryRowsRequest(query)
             },
             pushRequest: { [config] in
                 await config.registryPushRequest()
@@ -239,6 +246,7 @@ final class WorkspaceStore: WorkspaceData {
             } else {
                 clearPostSuspensionPresenceGrace()
             }
+            syncOnlineDevices()
             for relay in relayClients.values {
                 Task { await relay.resetAfterSuspension() }
             }
@@ -256,6 +264,8 @@ final class WorkspaceStore: WorkspaceData {
 
     func stop() {
         saver?.flush()
+        presenceExpiryTask?.cancel()
+        presenceExpiryTask = nil
         if let client {
             Task { await client.stop() }
         }
@@ -266,7 +276,12 @@ final class WorkspaceStore: WorkspaceData {
         relayClients.removeAll()
         connected = false
         presenceMode = RegistryPresenceMode()
+        presence.removeAll()
+        presenceReceivedAt.removeAll()
         clearPostSuspensionPresenceGrace()
+        if !onlineDevices.isEmpty {
+            onlineDevices = []
+        }
         config.trust?.registryLeft()
         config.e2e?.registryLeft()
     }
@@ -299,6 +314,7 @@ final class WorkspaceStore: WorkspaceData {
                 presence[device] = at
                 presenceReceivedAt[device] = now
             }
+            syncOnlineDevices(now: now)
             project()
             saver?.poke()
             resealIfDue()
@@ -330,18 +346,23 @@ final class WorkspaceStore: WorkspaceData {
             project()
             saver?.poke()
         case .presence(let device, let at):
+            let now = clockMs()
             presence[device] = at
-            presenceReceivedAt[device] = clockMs()
+            presenceReceivedAt[device] = now
+            syncOnlineDevices(now: now)
         case .presenceGone(let device, _):
             presence.removeValue(forKey: device)
             presenceReceivedAt.removeValue(forKey: device)
             preSuspensionOnlineDevices.remove(device)
+            syncOnlineDevices()
         case .presenceMode(let mode):
             presenceMode = mode
+            syncOnlineDevices()
         case .disconnected:
             connected = false
             presenceMode = RegistryPresenceMode()
             clearPostSuspensionPresenceGrace()
+            syncOnlineDevices()
             doc.markDisconnected()
             config.trust?.registryLeft()
             config.e2e?.registryLeft()
@@ -363,7 +384,51 @@ final class WorkspaceStore: WorkspaceData {
 
     // MARK: Presence
 
+    /// Recomputes `onlineDevices` from current receipt timestamps and grace
+    /// state, writing the `@Observable` set ONLY on actual membership changes
+    /// so steady-state heartbeat renewals never trigger SwiftUI redraws.
+    private func syncOnlineDevices(now: Int64? = nil) {
+        let now = now ?? clockMs()
+        let ttl = activePresenceTtlMs
+        var next = Set<String>()
+        var nextExpiryMs: Int64?
+        for (deviceId, received) in presenceReceivedAt {
+            let expiresAt = received + ttl
+            if now < expiresAt {
+                next.insert(deviceId)
+                nextExpiryMs = nextExpiryMs.map { min($0, expiresAt) } ?? expiresAt
+            }
+        }
+        if let graceUntil = postSuspensionPresenceGraceUntil, now < graceUntil,
+            !preSuspensionOnlineDevices.isEmpty
+        {
+            next.formUnion(preSuspensionOnlineDevices)
+            nextExpiryMs = nextExpiryMs.map { min($0, graceUntil) } ?? graceUntil
+        }
+        if onlineDevices != next {
+            onlineDevices = next
+        }
+        schedulePresenceExpiry(now: now, nextExpiryMs: nextExpiryMs)
+    }
+
+    /// Arms a single lightweight wake-up for the earliest peer TTL or
+    /// post-suspension grace expiry while the live store is running.
+    private func schedulePresenceExpiry(now: Int64, nextExpiryMs: Int64?) {
+        presenceExpiryTask?.cancel()
+        presenceExpiryTask = nil
+        guard client != nil, let nextExpiryMs else { return }
+        let delayMs = max(1, nextExpiryMs - now)
+        presenceExpiryTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self else { return }
+            self.syncOnlineDevices()
+        }
+    }
+
     func deviceOnline(_ deviceId: String) -> Bool {
+        // Subscribe SwiftUI / Observation callers to online membership transitions
+        // while keeping exact real-time TTL evaluation against `clockMs()`.
+        _ = onlineDevices
         let now = clockMs()
         if let received = presenceReceivedAt[deviceId], now - received < activePresenceTtlMs {
             return true

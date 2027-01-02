@@ -20,6 +20,10 @@ protocol WebSocketTransport: Sendable {
 }
 
 struct URLSessionWebSocketTransport: WebSocketTransport {
+    /// Ceiling for room WebSockets (RegistryRoom / ChatRoom) so full snapshots
+    /// against older Edges never hit URLSession's 1 MiB default frame cap.
+    static let roomMaximumMessageSize = 32 * 1024 * 1024
+
     /// The largest message the socket accepts; nil keeps URLSession's 1 MiB.
     var maximumMessageSize: Int?
 

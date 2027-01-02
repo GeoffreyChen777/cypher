@@ -162,7 +162,8 @@ actor ChatRoomClient {
         rowsRequest: @escaping @Sendable (UInt64) async -> URLRequest?,
         pushRequest: @escaping @Sendable (String) async -> URLRequest?,
         delegate: Delegate, previewEnabled: Bool = false, cipher: E2ERoomCipher? = nil,
-        transport: any WebSocketTransport = URLSessionWebSocketTransport(),
+        transport: any WebSocketTransport = URLSessionWebSocketTransport(
+            maximumMessageSize: URLSessionWebSocketTransport.roomMaximumMessageSize),
         clock: any RoomClock = SystemRoomClock()
     ) {
         self.chatId = chatId
