@@ -21,10 +21,13 @@ import type { CypherTool, ToolResult } from "./tool.ts";
 
 export const WAIT_DEFAULT_INTERVAL_S = 10;
 export const WAIT_MIN_INTERVAL_S = 2;
-export const WAIT_MAX_INTERVAL_S = 120;
+export const WAIT_MAX_INTERVAL_S = 300;
 export const WAIT_DEFAULT_TIMEOUT_S = 600;
 export const WAIT_MIN_TIMEOUT_S = 5;
-export const WAIT_MAX_TIMEOUT_S = 1800;
+export const WAIT_MAX_TIMEOUT_S = 7200;
+export const WAIT_MIN_DURATION_S = 1;
+export const WAIT_MAX_DURATION_S = 7200;
+const WAIT_DEFAULT_DURATION_TICK_S = 5;
 
 export const WAIT_UNTIL_MODES = ["exit_zero", "exit_nonzero", "output_match", "output_not_match"] as const;
 export type WaitUntilMode = (typeof WAIT_UNTIL_MODES)[number];
@@ -51,6 +54,7 @@ export interface WaitParams {
   match?: string;
   pid?: number;
   log_path?: string;
+  duration?: number;
   interval?: number;
   timeout?: number;
   escalate?: { label?: string; reason?: string; patterns?: string[][] };
@@ -60,6 +64,7 @@ export interface WaitToolOptions {
   /** Override minimum/maximum bounds in tests so unit tests complete in milliseconds. */
   minIntervalS?: number;
   minTimeoutS?: number;
+  minDurationS?: number;
   /** Override process-alive probe in tests. */
   isAlive?: (pid: number) => boolean;
   /** Override single command execution in tests. */
@@ -95,7 +100,7 @@ export const WAIT_PARAMETERS = {
     },
     command: {
       type: "string",
-      description: "Shell command to run periodically until the condition is met (mutually exclusive with pid)",
+      description: "Shell command to run periodically until the condition is met (mutually exclusive with pid and duration)",
     },
     until: {
       type: "string",
@@ -104,28 +109,36 @@ export const WAIT_PARAMETERS = {
     },
     match: {
       type: "string",
-      description: 'Regular expression required when until is "output_match" or "output_not_match"',
+      description:
+        'Regular expression required when until is "output_match" or "output_not_match" in command mode, or optional early-return log pattern in pid mode when log_path is provided',
     },
     pid: {
       type: "integer",
       minimum: 1,
-      description: "Process ID of a background job to wait for until it exits (mutually exclusive with command)",
+      description: "Process ID of a background job to wait for until it exits (or until log_path matches `match`; mutually exclusive with command and duration)",
     },
     log_path: {
       type: "string",
-      description: "Optional path to a log file to read trailing lines from in pid mode (checked against read file permissions)",
+      description: "Optional path to a log file to read trailing lines from (and optionally match against `match`) in pid mode; checked against read file permissions",
+    },
+    duration: {
+      type: "number",
+      minimum: WAIT_MIN_DURATION_S,
+      maximum: WAIT_MAX_DURATION_S,
+      description:
+        "Pure countdown delay in seconds (range: 1..=7200) instead of running `bash sleep` (mutually exclusive with command and pid)",
     },
     interval: {
       type: "number",
       minimum: WAIT_MIN_INTERVAL_S,
       maximum: WAIT_MAX_INTERVAL_S,
-      description: "Seconds between checks (default: 10, range: 2..=120)",
+      description: "Seconds between checks in command/pid mode, or progress updates in duration mode (default: 10 for command/pid, 5 for duration; range: 2..=300)",
     },
     timeout: {
       type: "number",
       minimum: WAIT_MIN_TIMEOUT_S,
       maximum: WAIT_MAX_TIMEOUT_S,
-      description: "Maximum total seconds to wait before timing out (default: 600, range: 5..=1800)",
+      description: "Maximum total seconds to wait in command/pid mode before timing out (default: 600, range: 5..=7200)",
     },
     escalate: {
       type: "object",
@@ -153,8 +166,10 @@ export const WAIT_PARAMETERS = {
 
 export function formatElapsed(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const mins = Math.floor(totalSec / 60);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
   const secs = totalSec % 60;
+  if (hours > 0) return `${hours}h ${mins}m ${secs}s`;
   return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
 }
 
@@ -312,17 +327,26 @@ type ValidatedWait =
       label: string;
       pid: number;
       logPath?: string;
+      regex?: RegExp;
       intervalMs: number;
       timeoutMs: number;
+    }
+  | {
+      ok: true;
+      mode: "duration";
+      label: string;
+      durationMs: number;
+      tickMs: number;
     }
   | { ok: false; error: string };
 
 export function validateWaitParams(
   raw: Partial<WaitParams> | undefined,
-  limits: { minIntervalS?: number; minTimeoutS?: number } = {},
+  limits: { minIntervalS?: number; minTimeoutS?: number; minDurationS?: number } = {},
 ): ValidatedWait {
   const minIntervalS = limits.minIntervalS ?? WAIT_MIN_INTERVAL_S;
   const minTimeoutS = limits.minTimeoutS ?? WAIT_MIN_TIMEOUT_S;
+  const minDurationS = limits.minDurationS ?? WAIT_MIN_DURATION_S;
   const params = raw && typeof raw === "object" ? raw : {};
 
   const label = typeof params.label === "string" ? params.label.trim() : "";
@@ -330,8 +354,44 @@ export function validateWaitParams(
 
   const hasCommand = typeof params.command === "string" && params.command.trim().length > 0;
   const hasPid = params.pid !== undefined;
-  if (hasCommand && hasPid) return { ok: false, error: "Provide either 'command' or 'pid', not both." };
-  if (!hasCommand && !hasPid) return { ok: false, error: "Provide either 'command' or 'pid'." };
+  const hasDuration = params.duration !== undefined;
+  const modeCount = Number(hasCommand) + Number(hasPid) + Number(hasDuration);
+  if (modeCount > 1) return { ok: false, error: "Provide only one of 'command', 'pid', or 'duration'." };
+  if (modeCount === 0) return { ok: false, error: "Provide one of 'command', 'pid', or 'duration'." };
+
+  if (hasDuration) {
+    const durationS = Number(params.duration);
+    if (!Number.isFinite(durationS) || durationS < minDurationS || durationS > WAIT_MAX_DURATION_S) {
+      return { ok: false, error: `'duration' must be between ${minDurationS} and ${WAIT_MAX_DURATION_S} seconds.` };
+    }
+    if (
+      params.until !== undefined ||
+      params.match !== undefined ||
+      params.log_path !== undefined ||
+      params.escalate !== undefined ||
+      params.timeout !== undefined
+    ) {
+      return {
+        ok: false,
+        error: "'until', 'match', 'log_path', 'escalate', and 'timeout' are not supported in 'duration' mode.",
+      };
+    }
+    let tickS = Math.min(WAIT_DEFAULT_DURATION_TICK_S, durationS);
+    if (params.interval !== undefined) {
+      const intervalS = Number(params.interval);
+      if (!Number.isFinite(intervalS) || intervalS < minIntervalS || intervalS > WAIT_MAX_INTERVAL_S) {
+        return { ok: false, error: `'interval' must be between ${minIntervalS} and ${WAIT_MAX_INTERVAL_S} seconds.` };
+      }
+      tickS = intervalS;
+    }
+    return {
+      ok: true,
+      mode: "duration",
+      label,
+      durationMs: Math.round(durationS * 1000),
+      tickMs: Math.max(10, Math.round(tickS * 1000)),
+    };
+  }
 
   const intervalS = params.interval === undefined ? WAIT_DEFAULT_INTERVAL_S : Number(params.interval);
   if (!Number.isFinite(intervalS) || intervalS < minIntervalS || intervalS > WAIT_MAX_INTERVAL_S) {
@@ -379,16 +439,31 @@ export function validateWaitParams(
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid < 1) {
     return { ok: false, error: "'pid' must be a positive integer." };
   }
-  if (params.until !== undefined || params.match !== undefined || params.escalate !== undefined) {
-    return { ok: false, error: "'until', 'match', and 'escalate' are only supported in 'command' mode." };
+  if (params.until !== undefined || params.escalate !== undefined) {
+    return { ok: false, error: "'until' and 'escalate' are only supported in 'command' mode." };
   }
   const logPath = typeof params.log_path === "string" && params.log_path.trim().length > 0 ? params.log_path.trim() : undefined;
+  let regex: RegExp | undefined;
+  if (params.match !== undefined && params.match !== "") {
+    if (!logPath) {
+      return { ok: false, error: "'match' in 'pid' mode requires 'log_path'." };
+    }
+    if (typeof params.match !== "string") {
+      return { ok: false, error: "'match' must be a regular expression string." };
+    }
+    try {
+      regex = new RegExp(params.match);
+    } catch (err) {
+      return { ok: false, error: `Invalid 'match' regular expression: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
   return {
     ok: true,
     mode: "pid",
     label,
     pid,
     logPath,
+    regex,
     intervalMs: Math.round(intervalS * 1000),
     timeoutMs: Math.round(timeoutS * 1000),
   };
@@ -408,6 +483,10 @@ function formatProgress(label: string, elapsedMs: number, checks: number, snippe
   return snippet ? `${head}\n${snippet}` : head;
 }
 
+function formatDurationProgress(label: string, elapsedMs: number, totalMs: number): string {
+  return `Waiting · ${label} · ${formatElapsed(elapsedMs)} / ${formatElapsed(totalMs)}`;
+}
+
 function conditionMet(until: WaitUntilMode, exitCode: number | null, output: string, regex?: RegExp): boolean {
   switch (until) {
     case "exit_zero":
@@ -422,12 +501,14 @@ function conditionMet(until: WaitUntilMode, exitCode: number | null, output: str
 }
 
 function buildFinalText(info: {
-  status: "satisfied" | "exited" | "timed_out";
+  status: "satisfied" | "exited" | "matched" | "elapsed" | "timed_out";
   label: string;
   elapsedMs: number;
-  checks: number;
+  checks?: number;
+  durationMs?: number;
   exitCode?: number | null;
   pid?: number;
+  pidAlive?: boolean;
   logPath?: string;
   output: string;
   truncated: boolean;
@@ -436,12 +517,19 @@ function buildFinalText(info: {
   const title =
     info.status === "satisfied"
       ? `Wait satisfied: ${info.label}`
-      : info.status === "exited"
-        ? `Wait exited: ${info.label}`
-        : `Wait timed out: ${info.label}`;
-  const meta = [`Status: ${info.status}`, `Elapsed: ${formatElapsed(info.elapsedMs)}`, `Checks: ${info.checks}`];
+      : info.status === "matched"
+        ? `Wait matched: ${info.label}`
+        : info.status === "exited"
+          ? `Wait exited: ${info.label}`
+          : info.status === "elapsed"
+            ? `Wait completed: ${info.label}`
+            : `Wait timed out: ${info.label}`;
+  const meta = [`Status: ${info.status}`, `Elapsed: ${formatElapsed(info.elapsedMs)}`];
+  if (info.checks !== undefined) meta.push(`Checks: ${info.checks}`);
+  if (info.durationMs !== undefined) meta.push(`Duration: ${formatElapsed(info.durationMs)}`);
   if (info.exitCode !== undefined && info.exitCode !== null) meta.push(`Exit code: ${info.exitCode}`);
   if (info.pid !== undefined) meta.push(`PID: ${info.pid}`);
+  if (info.pidAlive !== undefined) meta.push(`Process: ${info.pidAlive ? "still running" : "exited"}`);
   const lines = [title, meta.join(" | ")];
   if (info.output.trim().length > 0) {
     const header = info.logPath ? `Log tail (${info.logPath}):` : "Last output:";
@@ -462,18 +550,19 @@ export function waitTool(options: WaitToolOptions = {}): CypherTool<WaitParams, 
     name: "wait",
     label: "Wait",
     description:
-      "Wait synchronously in a single tool call until a shell command satisfies a condition (`exit_zero`, `exit_nonzero`, `output_match`, or `output_not_match`) or a background process (`pid`) exits, streaming live progress on one line.",
-    promptSnippet: "Wait synchronously for a command condition or background process (pid) to finish",
+      "Wait synchronously in a single tool call until a shell command satisfies a condition (`exit_zero`, `exit_nonzero`, `output_match`, or `output_not_match`), a background process (`pid`) exits or matches a regex in `log_path`, or a fixed `duration` (seconds) elapses, streaming live progress on one line.",
+    promptSnippet: "Wait synchronously for a command condition, background process (pid/log_path), or fixed duration",
     promptGuidelines: [
-      "Prefer `wait` over writing `for`/`while` + `sleep` loops in `bash` or issuing repeated polling `bash` calls whenever waiting for CI runs, builds, tests, deployments, background jobs, or external readiness conditions.",
-      "Always give `wait` a concise semantic `label` (e.g. \"PR #186 CI\", \"cargo test\", \"dev server :8080\"); it is shown directly in the single-line transcript chip.",
-      "In `command` mode, permissions and sandboxing match `bash` and are approved once before polling begins (pass `escalate` only when the check command needs access outside the sandbox). In `pid` mode, `log_path` is optional and follows read file permissions.",
+      "Prefer `wait` over writing `for`/`while` + `sleep` loops or `sleep N` commands in `bash`, and over issuing repeated polling `bash` calls, whenever waiting for CI runs, builds, tests, deployments, background jobs, cluster/training jobs, cooldown delays, or external readiness conditions.",
+      "Always give `wait` a concise semantic `label` (e.g. \"PR #186 CI\", \"cargo test\", \"dev server :8080\", \"Cooldown before recheck\"); it is shown directly in the single-line transcript chip.",
+      "In `command` mode, permissions and sandboxing match `bash` and are approved once before polling begins (pass `escalate` only when the check command needs access outside the sandbox). In `pid` mode, `log_path` is optional (follows read file permissions) and may pair with `match` to return as soon as the log matches even if the process stays running. In `duration` mode, wait for a fixed delay without running a shell command.",
     ],
     parameters: WAIT_PARAMETERS,
     async handler(rawParams, { signal, progress, toolUseId: id, chat }) {
       const validated = validateWaitParams(rawParams, {
         minIntervalS: options.minIntervalS,
         minTimeoutS: options.minTimeoutS,
+        minDurationS: options.minDurationS,
       });
       if (!validated.ok) {
         return { content: [{ type: "text", text: validated.error }], isError: true };
@@ -485,10 +574,82 @@ export function waitTool(options: WaitToolOptions = {}): CypherTool<WaitParams, 
         progress({ content: [{ type: "text", text: formatProgress(validated.label, elapsedMs, checks, snippet) }] });
       };
 
+      if (validated.mode === "duration") {
+        const emitDuration = (elapsedMs: number) => {
+          if (!progress) return;
+          progress({ content: [{ type: "text", text: formatDurationProgress(validated.label, elapsedMs, validated.durationMs) }] });
+        };
+        return runDurationWait(validated, { signal, emitDuration, sleep, now });
+      }
       if (validated.mode === "pid") {
         return runPidWait(validated, { id, signal, chat, emitProgress, isAlive, sleep, now });
       }
       return runCommandWait(validated, { id, signal, chat, emitProgress, runCommand, sleep, now });
+    },
+  };
+}
+
+async function runDurationWait(
+  spec: Extract<ValidatedWait, { ok: true; mode: "duration" }>,
+  ctx: {
+    signal?: AbortSignal;
+    emitDuration: (elapsedMs: number) => void;
+    sleep: (ms: number, signal?: AbortSignal) => Promise<boolean>;
+    now: () => number;
+  },
+): Promise<ToolResult> {
+  const { signal, emitDuration, sleep, now } = ctx;
+  const startedAt = now();
+  const deadline = startedAt + spec.durationMs;
+
+  if (signal?.aborted) {
+    return {
+      content: [{ type: "text", text: `Wait aborted: ${spec.label} (after 0s / ${formatElapsed(spec.durationMs)})` }],
+      isError: true,
+    };
+  }
+
+  emitDuration(0);
+  while (true) {
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) break;
+    const slept = await sleep(Math.min(spec.tickMs, remainingMs), signal);
+    if (!slept) {
+      const elapsedMs = now() - startedAt;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Wait aborted: ${spec.label} (after ${formatElapsed(elapsedMs)} / ${formatElapsed(spec.durationMs)})`,
+          },
+        ],
+        isError: true,
+      };
+    }
+    const elapsedMs = Math.min(spec.durationMs, now() - startedAt);
+    if (deadline - now() > 0) emitDuration(elapsedMs);
+  }
+
+  const elapsedMs = now() - startedAt;
+  return {
+    content: [
+      {
+        type: "text",
+        text: buildFinalText({
+          status: "elapsed",
+          label: spec.label,
+          elapsedMs,
+          durationMs: spec.durationMs,
+          output: "",
+          truncated: false,
+        }),
+      },
+    ],
+    structuredContent: {
+      status: "elapsed",
+      label: spec.label,
+      elapsed_seconds: Math.round(elapsedMs / 1000),
+      duration_seconds: Math.round(spec.durationMs / 1000),
     },
   };
 }
@@ -569,6 +730,41 @@ async function runPidWait(
       throw error;
     }
     const elapsedMs = now() - startedAt;
+
+    if (spec.regex && spec.regex.test(lastLog)) {
+      const { text: tail, truncated } = truncateOutput(lastLog);
+      return withRecord(
+        {
+          content: [
+            {
+              type: "text",
+              text: buildFinalText({
+                status: "matched",
+                label: spec.label,
+                elapsedMs,
+                checks,
+                pid: spec.pid,
+                pidAlive: alive,
+                logPath: spec.logPath,
+                output: tail,
+                truncated,
+              }),
+            },
+          ],
+          structuredContent: {
+            status: "matched",
+            label: spec.label,
+            elapsed_seconds: Math.round(elapsedMs / 1000),
+            checks,
+            pid: spec.pid,
+            pid_alive: alive,
+            ...(spec.logPath ? { log_path: spec.logPath } : {}),
+            ...(tail ? { output: tail, truncated } : {}),
+          },
+        },
+        authRecord,
+      );
+    }
 
     if (!alive) {
       const { text: tail, truncated } = truncateOutput(lastLog);

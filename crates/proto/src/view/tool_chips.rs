@@ -932,10 +932,21 @@ pub fn is_wait_tool(call: &crate::ToolCall) -> bool {
     super::tool_display(call).row == Some("wait")
 }
 
+fn is_valid_wait_duration_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 24
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b's' | b'm' | b'h' | b' '))
+}
+
 /// Compact, privacy-safe right-hand live progress text for an in-flight `wait`
-/// chip (`"<elapsed> · check #<N>"`), parsed from `pi-runtime/tools/wait.ts`'s
-/// `Waiting · <label> · <elapsed> (check #<N>)` progress header. Arbitrary
-/// output lines (which follow on subsequent lines) never enter the chip header.
+/// chip:
+/// - command/pid mode: `Waiting · <label> · <elapsed> (check #<N>)` → `"<elapsed> · check #<N>"`
+/// - duration mode: `Waiting · <label> · <elapsed> / <total>` → `"<elapsed> / <total>"`
+///
+/// Arbitrary output lines (which follow on subsequent lines) never enter the
+/// chip header.
 pub fn wait_live_progress(raw: &str) -> Option<String> {
     let head = raw.lines().next()?.trim();
     if head.len() > 240 {
@@ -943,21 +954,24 @@ pub fn wait_live_progress(raw: &str) -> Option<String> {
     }
     let rest = head.strip_prefix("Waiting · ")?;
     let (_, status) = rest.rsplit_once(" · ")?;
-    let (elapsed, check_part) = status.split_once(" (check #")?;
-    let check_digits = check_part.strip_suffix(')')?;
-    if elapsed.is_empty()
-        || elapsed.len() > 24
-        || !elapsed
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b's' | b'm' | b'h' | b' '))
+    if let Some((elapsed, check_part)) = status.split_once(" (check #") {
+        let check_digits = check_part.strip_suffix(')')?;
+        if !is_valid_wait_duration_token(elapsed) {
+            return None;
+        }
+        let checks: u64 = check_digits.parse().ok()?;
+        if checks == 0 {
+            return None;
+        }
+        return Some(format!("{elapsed} · check #{checks}"));
+    }
+    if let Some((elapsed, total)) = status.split_once(" / ")
+        && is_valid_wait_duration_token(elapsed)
+        && is_valid_wait_duration_token(total)
     {
-        return None;
+        return Some(format!("{elapsed} / {total}"));
     }
-    let checks: u64 = check_digits.parse().ok()?;
-    if checks == 0 {
-        return None;
-    }
-    Some(format!("{elapsed} · check #{checks}"))
+    None
 }
 
 #[cfg(test)]
@@ -1770,6 +1784,18 @@ mod tests {
         assert_eq!(
             wait_live_progress("Waiting · a · b · 12s (check #1)"),
             Some("12s · check #1".to_string())
+        );
+        assert_eq!(
+            wait_live_progress("Waiting · Slurm job · 1h 5m 10s (check #40)"),
+            Some("1h 5m 10s · check #40".to_string())
+        );
+        assert_eq!(
+            wait_live_progress("Waiting · Cooldown · 15s / 30s"),
+            Some("15s / 30s".to_string())
+        );
+        assert_eq!(
+            wait_live_progress("Waiting · Cooldown · 15s / secret"),
+            None
         );
         assert_eq!(wait_live_progress("random stdout line"), None);
         assert_eq!(wait_live_progress("Waiting · x · 12s (check #0)"), None);

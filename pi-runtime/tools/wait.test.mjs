@@ -100,13 +100,37 @@ test("wait validation rejects missing, conflicting, out-of-range, and invalid re
   assert.equal(validateWaitParams({ label: "ci", command: "true", until: "output_match", match: "[unclosed" }).ok, false);
   assert.equal(validateWaitParams({ label: "ci", command: "true", until: "exit_zero", match: "foo" }).ok, false);
   assert.equal(validateWaitParams({ label: "ci", command: "true", interval: 1 }).ok, false);
-  assert.equal(validateWaitParams({ label: "ci", command: "true", interval: 121 }).ok, false);
+  assert.equal(validateWaitParams({ label: "ci", command: "true", interval: 301 }).ok, false);
   assert.equal(validateWaitParams({ label: "ci", command: "true", timeout: 4 }).ok, false);
-  assert.equal(validateWaitParams({ label: "ci", command: "true", timeout: 1801 }).ok, false);
+  assert.equal(validateWaitParams({ label: "ci", command: "true", timeout: 7201 }).ok, false);
   assert.equal(validateWaitParams({ label: "ci", pid: 0 }).ok, false);
   assert.equal(validateWaitParams({ label: "ci", pid: 1.5 }).ok, false);
   assert.equal(validateWaitParams({ label: "ci", pid: 42, until: "exit_zero" }).ok, false);
   assert.equal(validateWaitParams({ label: "ci", pid: 42, escalate: { label: "x", reason: "y" } }).ok, false);
+  assert.equal(validateWaitParams({ label: "ci", pid: 42, match: "READY" }).ok, false, "pid match requires log_path");
+  assert.equal(validateWaitParams({ label: "ci", pid: 42, log_path: "a.log", match: "[bad" }).ok, false);
+  assert.equal(validateWaitParams({ label: "delay", duration: 0 }).ok, false);
+  assert.equal(validateWaitParams({ label: "delay", duration: 7201 }).ok, false);
+  assert.equal(validateWaitParams({ label: "delay", duration: 10, command: "true" }).ok, false);
+  assert.equal(validateWaitParams({ label: "delay", duration: 10, pid: 42 }).ok, false);
+  assert.equal(validateWaitParams({ label: "delay", duration: 10, timeout: 60 }).ok, false);
+  assert.equal(validateWaitParams({ label: "delay", duration: 10, match: "x" }).ok, false);
+
+  const okLong = validateWaitParams({ label: "slurm", command: "squeue -j 1", interval: 300, timeout: 7200 });
+  assert.equal(okLong.ok, true);
+  assert.equal(okLong.intervalMs, 300_000);
+  assert.equal(okLong.timeoutMs, 7_200_000);
+
+  const okPidMatch = validateWaitParams({ label: "dev server", pid: 4242, log_path: "dev.log", match: "Listening on" });
+  assert.equal(okPidMatch.ok, true);
+  assert.equal(okPidMatch.mode, "pid");
+  assert.ok(okPidMatch.regex instanceof RegExp);
+
+  const okDuration = validateWaitParams({ label: "cooldown", duration: 30 });
+  assert.equal(okDuration.ok, true);
+  assert.equal(okDuration.mode, "duration");
+  assert.equal(okDuration.durationMs, 30_000);
+  assert.equal(formatElapsed(3_665_000), "1h 1m 5s");
 
   const okCmd = validateWaitParams({ label: "PR #186 CI", command: "gh pr checks 186", until: "output_match", match: "pass" });
   assert.equal(okCmd.ok, true);
@@ -340,4 +364,80 @@ test("command mode consumes predecided Antigravity PreToolUse decision without r
   assert.equal(calls.decide, 0, "predecided command is not re-checked");
   assert.equal(res.details?.cypherPermissions?.outcome, "outside");
   assert.match(res.content[0].text, /Ran outside the sandbox/);
+});
+
+test("duration mode counts down with live progress and supports abort", async () => {
+  let fakeNow = 0;
+  const progressUpdates = [];
+  const { chat, calls } = stubChat({ enforcing: true });
+  const tool = waitTool({
+    minDurationS: 0.01,
+    minIntervalS: 0.01,
+    now: () => fakeNow,
+    sleep: async (ms, signal) => {
+      if (signal?.aborted) return false;
+      fakeNow += ms;
+      return true;
+    },
+  });
+  const res = await tool.handler(
+    { label: "cooldown", duration: 30, interval: 10 },
+    { toolUseId: "dur1", chat, progress: (u) => progressUpdates.push(u.content[0].text) },
+  );
+  assert.equal(res.isError, undefined);
+  assert.equal(calls.decide, 0);
+  assert.equal(calls.authorize, 0);
+  assert.equal(res.structuredContent.status, "elapsed");
+  assert.equal(res.structuredContent.duration_seconds, 30);
+  assert.match(res.content[0].text, /Wait completed: cooldown/);
+  assert.ok(progressUpdates.includes("Waiting · cooldown · 0s / 30s"));
+  assert.ok(progressUpdates.includes("Waiting · cooldown · 10s / 30s"));
+  assert.ok(progressUpdates.includes("Waiting · cooldown · 20s / 30s"));
+
+  const ac = new AbortController();
+  const abortTool = waitTool({
+    sleep: async (_ms, signal) =>
+      new Promise((resolvePromise) => {
+        signal?.addEventListener("abort", () => resolvePromise(false), { once: true });
+      }),
+  });
+  const pending = abortTool.handler({ label: "abort delay", duration: 60 }, { toolUseId: "dur2", chat, signal: ac.signal });
+  setTimeout(() => ac.abort(), 10);
+  const aborted = await pending;
+  assert.equal(aborted.isError, true);
+  assert.match(aborted.content[0].text, /Wait aborted: abort delay/);
+});
+
+test("pid mode with log_path and match returns early while process stays alive", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cypher-wait-match-"));
+  const logFile = join(dir, "dev.log");
+  try {
+    writeFileSync(logFile, "booting...\n");
+    let ticks = 0;
+    const { chat, calls } = stubChat({ cwd: dir, enforcing: true, authorizeOk: true });
+    const tool = waitTool({
+      minIntervalS: 0.01,
+      minTimeoutS: 1,
+      isAlive: () => true,
+      sleep: async () => {
+        ticks++;
+        if (ticks === 2) writeFileSync(logFile, "booting...\nListening on http://127.0.0.1:8787\n");
+        return true;
+      },
+    });
+    const res = await tool.handler(
+      { label: "wrangler dev", pid: 4242, log_path: logFile, match: "Listening on http://127\\.0\\.0\\.1:8787", interval: 0.01, timeout: 10 },
+      { toolUseId: "pid-match-1", chat },
+    );
+    assert.equal(res.isError, undefined);
+    assert.equal(calls.authorize, 1);
+    assert.equal(res.structuredContent.status, "matched");
+    assert.equal(res.structuredContent.pid_alive, true);
+    assert.equal(res.structuredContent.checks, 3);
+    assert.match(res.content[0].text, /Wait matched: wrangler dev/);
+    assert.match(res.content[0].text, /Process: still running/);
+    assert.match(res.content[0].text, /Listening on http:\/\/127\.0\.0\.1:8787/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

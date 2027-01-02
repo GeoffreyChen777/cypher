@@ -170,6 +170,13 @@ final class ToolCatalogueTests: XCTestCase {
         XCTAssertEqual(
             RenderToolCall.parseWaitLiveProgress("Waiting · a · b · 12s (check #1)"),
             "12s · check #1")
+        XCTAssertEqual(
+            RenderToolCall.parseWaitLiveProgress("Waiting · Slurm job · 1h 5m 10s (check #40)"),
+            "1h 5m 10s · check #40")
+        XCTAssertEqual(
+            RenderToolCall.parseWaitLiveProgress("Waiting · Cooldown · 15s / 30s"),
+            "15s / 30s")
+        XCTAssertNil(RenderToolCall.parseWaitLiveProgress("Waiting · Cooldown · 15s / secret"))
         XCTAssertNil(RenderToolCall.parseWaitLiveProgress("random stdout"))
         XCTAssertNil(RenderToolCall.parseWaitLiveProgress("Waiting · x · 12s (check #0)"))
         XCTAssertNil(RenderToolCall.parseWaitLiveProgress("Waiting · x · secret_token (check #2)"))

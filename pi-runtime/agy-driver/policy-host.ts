@@ -524,9 +524,12 @@ export class AgyPolicy extends ClaudePolicy {
   private async cypherWait(input: Input, host: RequestHost): Promise<Decision> {
     const command = typeof input.command === "string" && input.command.trim().length > 0 ? input.command : undefined;
     const hasPid = typeof input.pid === "number" && Number.isInteger(input.pid) && input.pid > 0;
+    const hasDuration = input.duration !== undefined;
     const callId = host.toolCallId ?? "";
-    // Let the tool handler report mutually-exclusive or missing-target validation errors cleanly.
-    if ((command && hasPid) || (!command && !hasPid)) return { ok: true };
+    // Let the tool handler report mutually-exclusive or missing-target validation errors cleanly,
+    // and let pure `duration` countdowns run without shell/file permission checks.
+    const modeCount = Number(Boolean(command)) + Number(hasPid) + Number(hasDuration);
+    if (modeCount !== 1 || hasDuration) return { ok: true };
     const st = this.init.permissions();
     await st.syncLevel();
     if (command) {

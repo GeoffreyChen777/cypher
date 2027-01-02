@@ -27,6 +27,17 @@ extension RenderToolCall {
         return Self.parseWaitLiveProgress(progress)
     }
 
+    private static func isValidWaitDurationToken(_ token: String) -> Bool {
+        !token.isEmpty && token.utf8.count <= 24
+            && token.utf8.allSatisfy { b in
+                (b >= 0x30 && b <= 0x39)
+                    || b == UInt8(ascii: "s")
+                    || b == UInt8(ascii: "m")
+                    || b == UInt8(ascii: "h")
+                    || b == UInt8(ascii: " ")
+            }
+    }
+
     static func parseWaitLiveProgress(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let firstLine =
@@ -38,20 +49,22 @@ extension RenderToolCall {
         let rest = firstLine.dropFirst(prefix.count)
         guard let sep = rest.range(of: " · ", options: .backwards) else { return nil }
         let status = rest[sep.upperBound...]
-        guard let checkSep = status.range(of: " (check #"), status.hasSuffix(")") else { return nil }
-        let elapsed = String(status[..<checkSep.lowerBound])
-        let checkDigits = String(status[checkSep.upperBound..<status.index(before: status.endIndex)])
-        guard !elapsed.isEmpty, elapsed.utf8.count <= 24,
-            elapsed.utf8.allSatisfy({ b in
-                (b >= 0x30 && b <= 0x39)
-                    || b == UInt8(ascii: "s")
-                    || b == UInt8(ascii: "m")
-                    || b == UInt8(ascii: "h")
-                    || b == UInt8(ascii: " ")
-            }),
-            let checks = UInt64(checkDigits), checks > 0
-        else { return nil }
-        return "\(elapsed) · check #\(checks)"
+        if let checkSep = status.range(of: " (check #"), status.hasSuffix(")") {
+            let elapsed = String(status[..<checkSep.lowerBound])
+            let checkDigits = String(status[checkSep.upperBound..<status.index(before: status.endIndex)])
+            guard isValidWaitDurationToken(elapsed), let checks = UInt64(checkDigits), checks > 0 else {
+                return nil
+            }
+            return "\(elapsed) · check #\(checks)"
+        }
+        if let slashSep = status.range(of: " / ") {
+            let elapsed = String(status[..<slashSep.lowerBound])
+            let total = String(status[slashSep.upperBound...])
+            if isValidWaitDurationToken(elapsed), isValidWaitDurationToken(total) {
+                return "\(elapsed) / \(total)"
+            }
+        }
+        return nil
     }
 
     /// The script of a codemode call, when the transcript kept it.
