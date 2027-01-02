@@ -330,7 +330,7 @@ struct WorkspaceSidebarBoard: View {
                         },
                         onNewTopic: { confirmNewTopicBotId = bot.id },
                         onArchiveTopic: { chatId in
-                            actions.run {
+                            actions.runConcurrent {
                                 _ = try await model.archiveWorkspaceTopic(botId: bot.id, chatId: chatId)
                             }
                         },
@@ -1351,23 +1351,26 @@ private struct SidebarTopicsCard: View {
     private static let rowHorizontalPad: CGFloat = 8
 
     var body: some View {
-        let allOpen = data.allOpenTopics(of: bot.id)
+        let allOpen = model.visibleAllOpenTopics(of: bot.id)
         // `openTopics` only consults `primaryChat` when capping above
         // `openTopicsSoftCap`; skipping that read at or below the cap keeps
         // even this card's body out of topic-switch invalidations.
         let primaryForCap: String? =
             allOpen.count > openTopicsSoftCap ? model.focusedTopicChatId(for: bot) : nil
-        let topics = data.openTopics(of: bot, primaryChat: primaryForCap, tree: tree)
+        let topics = model.visibleOpenTopics(of: bot, primaryChat: primaryForCap, tree: tree)
         let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
 
-        // Legacy workspaces without `botSegments` rows still surface their primary chat.
+        // Legacy workspaces without `botSegments` rows still surface their primary chat
+        // unless that topic is currently being optimistically archived.
         let displayedTopics: [BotSegment] =
             topics.isEmpty
-            ? [
-                BotSegment(
-                    id: bot.chatId, botId: bot.id, chatId: bot.chatId, seq: 1, state: .open, reason: .first,
-                    openedAt: bot.createdAt, title: data.botChat(bot)?.displayTitle ?? bot.name)
-            ]
+            ? (model.isTopicArchiving(bot.chatId)
+                ? []
+                : [
+                    BotSegment(
+                        id: bot.chatId, botId: bot.id, chatId: bot.chatId, seq: 1, state: .open, reason: .first,
+                        openedAt: bot.createdAt, title: data.botChat(bot)?.displayTitle ?? bot.name)
+                ])
             : topics
 
         return VStack(alignment: .leading, spacing: 2) {
@@ -1431,10 +1434,14 @@ private struct SidebarTopicsCard: View {
                         }
                     }
                     .padding(.bottom, 6)
+                    .animation(Motion.fadeQuick, value: displayedTopics.map(\.chatId))
                 }
             }
         }
         .sidebarFocusedCardPlate(card: .topics, botId: bot.id, drawn: drawn, shell: shell)
+        .onChange(of: data.historyVersion) { _, _ in
+            model.pruneSettledArchivingTopics()
+        }
     }
 
     private func selectTopic(_ chatId: String) {

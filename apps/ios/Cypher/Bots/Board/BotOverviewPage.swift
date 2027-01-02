@@ -106,6 +106,9 @@ struct BotOverviewPage: View {
             Text("Open a new parallel topic in this workspace.")
         }
         .botActionAlert(actions)
+        .onChange(of: data.historyVersion) { _, _ in
+            model.pruneSettledArchivingTopics()
+        }
     }
 
     private var tabBar: some View {
@@ -228,15 +231,17 @@ struct BotOverviewPage: View {
 
     private func activeTopics(_ data: any WorkspaceData, _ bot: Bot, tree: ChatTree) -> some View {
         let focusedChatId = model.focusedTopicChatId(for: bot)
-        let topics = data.openTopics(of: bot, primaryChat: focusedChatId, tree: tree)
+        let topics = model.visibleOpenTopics(of: bot, primaryChat: focusedChatId, tree: tree)
         let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
         let displayedTopics: [BotSegment] =
             topics.isEmpty
-            ? [
-                BotSegment(
-                    id: bot.chatId, botId: bot.id, chatId: bot.chatId, seq: 1, state: .open, reason: .first,
-                    openedAt: bot.createdAt, title: data.botChat(bot)?.displayTitle ?? bot.name)
-            ]
+            ? (model.isTopicArchiving(bot.chatId)
+                ? []
+                : [
+                    BotSegment(
+                        id: bot.chatId, botId: bot.id, chatId: bot.chatId, seq: 1, state: .open, reason: .first,
+                        openedAt: bot.createdAt, title: data.botChat(bot)?.displayTitle ?? bot.name)
+                ])
             : topics
         let now = nowMs()
 
@@ -263,7 +268,7 @@ struct BotOverviewPage: View {
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     if !topics.isEmpty {
                         Button("Archive", systemImage: "archivebox") {
-                            actions.run {
+                            actions.runConcurrent {
                                 _ = try await model.archiveWorkspaceTopic(botId: bot.id, chatId: segment.chatId)
                             }
                         }
@@ -294,6 +299,7 @@ struct BotOverviewPage: View {
             }
         }
         .groupedRowStyle()
+        .animation(Motion.fadeQuick, value: displayedTopics.map(\.chatId))
     }
 
     private func topicRowLabel(

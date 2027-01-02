@@ -46,11 +46,20 @@ pub(super) use items::panel_markdown_parse_count;
 pub(super) use kept::KEPT_BOARD_SLOTS;
 pub(super) use panel::{BotPanelPane, PanelItem};
 #[cfg(test)]
+pub(super) use parts::CallError;
+#[cfg(test)]
 pub(super) use topics::project_two_zone_sidebar;
 
 /// Hosts older than this answer `CreateBot` with an unknown-method error, so
 /// the dialog does not offer them.
 const BOTS_MIN_VERSION: (u64, u64, u64) = (0, 4, 0);
+
+#[cfg(test)]
+pub(super) type DeferredBoardCall = (
+    String,
+    serde_json::Value,
+    Box<dyn FnOnce(&mut Shell, Result<serde_json::Value, parts::CallError>, &mut Context<Shell>)>,
+);
 
 /// The Botboard's own UI state. Everything it shows comes from the main
 /// state; this holds only what the board has open.
@@ -235,6 +244,14 @@ pub(super) struct BoardUi {
     /// live engine is attached.
     #[cfg(test)]
     pub(super) call_replies: std::collections::VecDeque<Result<serde_json::Value, String>>,
+    /// Tests: when true, [`Shell::board_call`] holds calls in `deferred_calls`
+    /// instead of resolving synchronously so tests can inspect in-flight state.
+    #[cfg(test)]
+    pub(super) defer_board_calls: bool,
+    /// Tests: in-flight [`Shell::board_call`] continuations held while
+    /// `defer_board_calls` is enabled.
+    #[cfg(test)]
+    pub(super) deferred_calls: std::collections::VecDeque<DeferredBoardCall>,
 }
 
 impl BoardUi {
@@ -540,17 +557,46 @@ impl Shell {
             .and_then(|slot| slot.tab.chat_id())
     }
 
+    /// Whether `chat_id` is currently optimistically archived locally (in
+    /// flight or awaiting `bot_records.segments` convergence).
+    pub(super) fn is_topic_archiving(&self, chat_id: &str) -> bool {
+        self.board.topics.archiving.contains_key(chat_id)
+    }
+
+    /// Whether `bot_id` is currently waiting on a replacement topic after
+    /// optimistically archiving its last open topic.
+    pub(super) fn is_archiving_last_topic(&self, bot_id: &str) -> bool {
+        self.board
+            .topics
+            .archiving
+            .values()
+            .any(|entry| entry.bot_id == bot_id && entry.was_last_open)
+    }
+
     /// The focused open topic chat id for `bot_id`: this window's focused
-    /// open topic if still open (or awaited), else `bot.chat_id`.
+    /// open topic if still open (or awaited) and not optimistically archived,
+    /// else `bot.chat_id` (or the best remaining non-archiving open topic).
     pub(super) fn focused_topic_chat(&self, bot_id: &str, cx: &App) -> Option<String> {
         let state = self.state.read(cx);
         let bot = state.bots.iter().find(|b| b.id == bot_id)?;
         if let Some(focused) = self.board.focused_topics.get(bot_id)
+            && !self.is_topic_archiving(focused)
             && (is_open_workspace_topic(state, bot_id, focused) || self.chat_expected(focused))
         {
             return Some(focused.clone());
         }
-        Some(bot.chat_id.clone())
+        if !self.is_topic_archiving(&bot.chat_id) {
+            return Some(bot.chat_id.clone());
+        }
+        let excluded: std::collections::HashSet<&str> = self
+            .board
+            .topics
+            .archiving
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let remaining = topics::remaining_open_topics(state, bot_id, &excluded);
+        topics::pick_next_open_topic(state, &remaining)
     }
 
     /// Keep the Botboard on a bot that exists and its slot on that bot's
@@ -565,11 +611,35 @@ impl Shell {
         if self.is_project_window() {
             return;
         }
+        // Auto-prune completed optimistic archive entries once synced segments
+        // (and legacy `bot.chat_id`) reflect that the topic is no longer open.
+        if !self.board.topics.archiving.is_empty() {
+            let state = self.state.read(cx);
+            self.board.topics.archiving.retain(|chat_id, entry| {
+                if entry.in_flight {
+                    return true;
+                }
+                let seg_still_open =
+                    cypher_proto::all_open_topics(&state.bot_records.segments, &entry.bot_id)
+                        .into_iter()
+                        .any(|s| s.chat_id == *chat_id);
+                let legacy_still_primary = state
+                    .bot_records
+                    .segments
+                    .iter()
+                    .all(|s| s.bot_id != entry.bot_id || s.is_range())
+                    && state
+                        .bots
+                        .iter()
+                        .any(|b| b.id == entry.bot_id && b.chat_id == *chat_id);
+                seg_still_open || legacy_still_primary
+            });
+        }
         self.prune_kept_board_slots(cx);
         // The slot of a bot or topic created moments ago, whose rows may trail.
         let pending = self
             .board_chat()
-            .filter(|chat_id| self.chat_expected(chat_id))
+            .filter(|chat_id| self.chat_expected(chat_id) && !self.is_topic_archiving(chat_id))
             .map(str::to_string);
         let (current, bot_primary, wanted, listed) = {
             let state = self.state.read(cx);
@@ -581,28 +651,43 @@ impl Shell {
             let bot = current_bot(&state.bots, saved);
             let current = bot.map(|b| b.id.clone());
             let bot_primary = bot.map(|b| b.chat_id.clone());
-            let wanted = bot.map(|b| {
+            let wanted = bot.and_then(|b| {
                 let last_primary = self.board.last_bot_primary.get(&b.id).map(String::as_str);
                 let primary_moved = last_primary.is_some_and(|prev| prev != b.chat_id);
                 let focused = self.board.focused_topics.get(&b.id);
+                let primary_archiving = self.is_topic_archiving(&b.chat_id);
                 if primary_moved
+                    && !primary_archiving
                     && focused.is_none_or(|f| {
                         Some(f.as_str()) == last_primary
+                            || self.is_topic_archiving(f)
                             || !is_open_workspace_topic(state, &b.id, f)
                     })
                 {
-                    b.chat_id.clone()
+                    Some(b.chat_id.clone())
                 } else if let Some(focused) = focused
+                    && !self.is_topic_archiving(focused)
                     && (is_open_workspace_topic(state, &b.id, focused)
                         || self.chat_expected(focused))
                 {
-                    focused.clone()
-                } else if let Some(next) =
-                    focused.and_then(|f| rolled_over_open_successor(state, &b.id, f))
+                    Some(focused.clone())
+                } else if let Some(next) = focused
+                    .and_then(|f| rolled_over_open_successor(state, &b.id, f))
+                    .filter(|next| !self.is_topic_archiving(next))
                 {
-                    next
+                    Some(next)
+                } else if !primary_archiving {
+                    Some(b.chat_id.clone())
                 } else {
-                    b.chat_id.clone()
+                    let excluded: std::collections::HashSet<&str> = self
+                        .board
+                        .topics
+                        .archiving
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    let remaining = topics::remaining_open_topics(state, &b.id, &excluded);
+                    topics::pick_next_open_topic(state, &remaining)
                 }
             });
             // A bot or topic row can land before its chat row; the slot waits for it
@@ -797,9 +882,13 @@ impl Shell {
         // archives while a right-column Detail Panel owns the right slot.
         if let (Some(bot_id), Some(parked)) = (bot_id, self.board.beside_parked.clone()) {
             let state = self.state.read(cx);
-            if is_open_workspace_topic(state, bot_id, &parked) {
+            if self.is_topic_archiving(&parked) {
+                self.board.beside_parked = None;
+            } else if is_open_workspace_topic(state, bot_id, &parked) {
                 // Still open.
-            } else if let Some(next) = rolled_over_open_successor(state, bot_id, &parked) {
+            } else if let Some(next) = rolled_over_open_successor(state, bot_id, &parked)
+                .filter(|next| !self.is_topic_archiving(next))
+            {
                 self.board.beside_parked = Some(next);
             } else if !self.chat_expected(&parked) {
                 self.board.beside_parked = None;
@@ -815,11 +904,15 @@ impl Shell {
         let valid_beside = if self.botboard() {
             bot_id.and_then(|bot_id| {
                 let beside = self.board.beside_topic.as_deref()?;
+                if self.is_topic_archiving(beside) {
+                    return None;
+                }
                 let state = self.state.read(cx);
                 let resolved = if is_open_workspace_topic(state, bot_id, beside) {
                     beside.to_string()
                 } else {
-                    rolled_over_open_successor(state, bot_id, beside)?
+                    rolled_over_open_successor(state, bot_id, beside)
+                        .filter(|next| !self.is_topic_archiving(next))?
                 };
                 if Some(resolved.as_str()) == primary_chat {
                     return None;

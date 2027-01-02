@@ -2170,6 +2170,79 @@ impl SessionsEngine {
         Ok(true)
     }
 
+    /// Non-blocking cancel/quiesce trigger for archiving a topic: immediately
+    /// releases any active desktop lock, signals cancellation/interrupt and
+    /// unparks pending questions for a live or parked run on `chat_id`, and
+    /// returns its `run_id` so the caller can await teardown off the RPC hot
+    /// path via [`Self::wait_until_quiesced`].
+    pub fn begin_stop_and_quiesce(&self, chat_id: &str) -> Option<String> {
+        let active = self.session_status(chat_id).is_some_and(|s| {
+            matches!(
+                s.status,
+                SessionStatus::Working | SessionStatus::AwaitingInput
+            )
+        });
+        if active {
+            self.inner
+                .release_desktop_lock(chat_id, crate::computer_use::ReleaseReason::TurnInterrupted);
+        }
+        let target = lock(&self.inner.runs).get(chat_id).map(|h| {
+            (
+                h.run_id.clone(),
+                h.interrupt_token.clone(),
+                h.cancel.clone(),
+                h.pending_inputs.clone(),
+            )
+        });
+        let (run_id, token, cancel, pending) = target?;
+        if active {
+            // Preserve `interrupt`'s strict ordering: engine cancel watch first,
+            // then unpark pending questions, then harness-level cancel token.
+            let _ = cancel.send(true);
+            let parked: Vec<_> = lock(&pending).drain().map(|(_, tx)| tx).collect();
+            for tx in parked {
+                let _ = tx.send(Vec::new());
+            }
+            token.cancel();
+        } else {
+            // Parked idle run: preserve `quiesce_idle_for_fork`'s clean teardown
+            // order so the parked run exits as Idle without stamping `aborted`.
+            token.cancel();
+            let _ = cancel.send(true);
+            let parked: Vec<_> = lock(&pending).drain().map(|(_, tx)| tx).collect();
+            for tx in parked {
+                let _ = tx.send(Vec::new());
+            }
+        }
+        Some(run_id)
+    }
+
+    /// Bounded wait for a run previously signalled by
+    /// [`Self::begin_stop_and_quiesce`] (or any currently attached run on
+    /// `chat_id`) to finish tearing down.
+    pub async fn wait_until_quiesced(&self, chat_id: &str, run_id: Option<&str>) {
+        let target_run_id = match run_id {
+            Some(id) => Some(id.to_string()),
+            None => lock(&self.inner.runs)
+                .get(chat_id)
+                .map(|h| h.run_id.clone()),
+        };
+        let Some(run_id) = target_run_id else {
+            return;
+        };
+        for _ in 0..500 {
+            if !self.is_live(chat_id, &run_id) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tracing::debug!(
+            chat = %chat_id,
+            run = %run_id,
+            "archiving topic: run did not quiesce in time"
+        );
+    }
+
     /// Resolve a pending `request_input` question set. Returns `false` when no such
     /// request is pending (unknown id, or the run already settled).
     pub fn respond_input(

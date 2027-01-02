@@ -351,7 +351,8 @@ impl Bots {
         bot: &Bot,
         rows: &[BotSegment],
         now: i64,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Vec<(String, String)>, EngineError> {
+        let mut newly_closed_unsealed = Vec::new();
         let open_ids: Vec<String> = p::all_open_topics(rows, &bot.id)
             .into_iter()
             .map(|s| s.chat_id.clone())
@@ -411,10 +412,15 @@ impl Bots {
             if reason == SegmentReason::Idle && !remaining.is_empty() {
                 // Other open topics remain: auto-archive this idle topic cleanly
                 // without creating a new empty replacement topic.
-                self.close_open_topic_without_replacement(
+                let (_, _, did_close) = self.close_open_topic_without_replacement(
                     &live_bot, &current, &remaining, now, true,
-                )
-                .await?;
+                )?;
+                if did_close
+                    && !lock(&self.inner.topics.sealing).contains(&current.id)
+                    && lock(&self.inner.topics.seal_tried).insert(current.id.clone())
+                {
+                    newly_closed_unsealed.push((current.id.clone(), current.chat_id.clone()));
+                }
             } else {
                 // Oversized topics (`Size`), explicit `/topic` requests (`Owner`),
                 // and idle auto-archive of the sole remaining open topic roll over
@@ -426,7 +432,7 @@ impl Bots {
                     .await?;
             }
         }
-        Ok(())
+        Ok(newly_closed_unsealed)
     }
 
     /// Whether `reason` is blocked from closing `chat_id` by live or
@@ -691,7 +697,7 @@ impl Bots {
             self.fault_after(fault(5))?;
         }
         if progress.step < 6 {
-            if let Some(seq) = doc_host.seal_checkpoint(&progress.from).await {
+            if let Some(seq) = self.seal_topic_checkpoint(&progress.from).await {
                 self.note_seal_checkpoint(&progress, seq)?;
             }
             doc_host.release_commands(&progress.from);
@@ -991,9 +997,13 @@ impl Bots {
         self.continue_roll(bot, progress, now).await
     }
 
-    /// Closed topics whose seal checkpoint never landed (the Edge was away):
-    /// try once per engine run.
-    pub(super) async fn retry_seals(&self, rows: &[BotSegment]) {
+    /// Collect closed topics whose seal checkpoint never landed (excluding any
+    /// currently sealing in a background archive finisher) and mark them tried
+    /// once per engine run.
+    pub(super) fn unsealed_candidates(&self, rows: &[BotSegment]) -> Vec<(String, String)> {
+        let sealing = lock(&self.inner.topics.sealing);
+        let mut tried = lock(&self.inner.topics.seal_tried);
+        let mut out = Vec::new();
         for row in rows {
             let unsealed = row.state == SegmentState::Closed
                 && row
@@ -1001,21 +1011,35 @@ impl Bots {
                     .as_ref()
                     .is_some_and(|s| s.checkpoint_seq.is_none())
                 && !row.is_range();
-            if !unsealed || !lock(&self.inner.topics.seal_tried).insert(row.id.clone()) {
+            if !unsealed || sealing.contains(&row.id) || !tried.insert(row.id.clone()) {
                 continue;
             }
-            if let Some(seq) = self.inner.doc_host.seal_checkpoint(&row.chat_id).await {
-                let mut row = row.clone();
-                if let Some(seal) = row.seal.as_mut() {
-                    seal.checkpoint_seq = Some(seq);
-                }
-                if let Err(err) = self.inner.workspace.put_record(
+            out.push((row.id.clone(), row.chat_id.clone()));
+        }
+        out
+    }
+
+    /// Perform network checkpoint uploads for `candidates` outside `topics.run`,
+    /// recording `seal.checkpoint_seq` only if the segment still exists and has
+    /// not been sealed yet.
+    pub(super) async fn retry_seals_unlocked(&self, candidates: Vec<(String, String)>) {
+        for (row_id, chat_id) in candidates {
+            if let Some(seq) = self.seal_topic_checkpoint(&chat_id).await {
+                let wrote = self.inner.workspace.update_record_with::<BotSegment>(
                     p::KIND_BOT_SEGMENTS,
-                    &row.id,
-                    &row,
-                    Fields::Only(&["seal"]),
-                ) {
-                    tracing::warn!(topic = %row.id, error = %err, "topics: seal not recorded");
+                    &row_id,
+                    |current| {
+                        let mut next = current.clone();
+                        let seal = next.seal.as_mut()?;
+                        if seal.checkpoint_seq.is_some() {
+                            return None;
+                        }
+                        seal.checkpoint_seq = Some(seq);
+                        Some((next, Fields::Only(&["seal"])))
+                    },
+                );
+                if let Err(err) = wrote {
+                    tracing::warn!(topic = %row_id, error = %err, "topics: seal not recorded");
                 }
             }
         }
@@ -1967,7 +1991,6 @@ mod tests {
             "roll() post-hold recheck must abort Size rollover when active children exist"
         );
         bots.close_open_topic_without_replacement(&bot, &seg_t1, &[&seg_t2], now_ms, true)
-            .await
             .unwrap();
         assert_eq!(
             segment(&workspace, "t1").unwrap().state,

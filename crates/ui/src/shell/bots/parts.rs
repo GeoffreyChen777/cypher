@@ -377,6 +377,12 @@ impl Shell {
         #[cfg(test)]
         {
             self.board.calls.push((method.to_string(), params.clone()));
+            if self.board.defer_board_calls {
+                self.board
+                    .deferred_calls
+                    .push_back((method.to_string(), params, Box::new(done)));
+                return;
+            }
             if let Some(reply) = self.board.call_replies.pop_front() {
                 return done(self, reply.map_err(CallError::Failed), cx);
             }
@@ -606,7 +612,7 @@ impl Shell {
 /// An engine call's failure, told apart where the UI says something
 /// different for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum CallError {
+pub(in crate::shell) enum CallError {
     /// The engine does not know the method (an older or unfinished host).
     Unknown,
     Failed(String),

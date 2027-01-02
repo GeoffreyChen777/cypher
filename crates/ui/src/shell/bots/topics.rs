@@ -113,6 +113,7 @@ pub(in crate::shell) struct TwoZoneProjection {
 ///   with stable palette indices and shallow 2-level child spines).
 /// - Lower Zone: standing global **Routines** (never duplicating topic-scoped
 ///   routines of open topics), **Projects**, and **Connections**.
+#[cfg(test)]
 pub(in crate::shell) fn project_two_zone_sidebar(
     state: &crate::state::AppState,
     bot: &Bot,
@@ -120,15 +121,48 @@ pub(in crate::shell) fn project_two_zone_sidebar(
     beside_chat: Option<&str>,
     now: chrono::DateTime<Utc>,
 ) -> TwoZoneProjection {
+    project_two_zone_sidebar_with_archived(
+        state,
+        bot,
+        focused_chat,
+        beside_chat,
+        &std::collections::HashSet::new(),
+        now,
+    )
+}
+
+/// Same as [`project_two_zone_sidebar`], excluding any topic chat ids in
+/// `archived` (optimistically archived locally while waiting on RPC/sync).
+pub(in crate::shell) fn project_two_zone_sidebar_with_archived(
+    state: &crate::state::AppState,
+    bot: &Bot,
+    focused_chat: &str,
+    beside_chat: Option<&str>,
+    archived: &std::collections::HashSet<&str>,
+    now: chrono::DateTime<Utc>,
+) -> TwoZoneProjection {
     let records = &state.bot_records;
     let tree = state.chat_tree();
     let asking = |chat_id: &str| super::chat_asking(state, &tree, chat_id, now);
 
-    let all_open = all_open_topics(&records.segments, &bot.id);
+    let filtered_segments: Vec<BotSegment>;
+    let segments_slice: &[BotSegment] = if archived.is_empty() {
+        &records.segments
+    } else {
+        filtered_segments = records
+            .segments
+            .iter()
+            .filter(|s| !archived.contains(s.chat_id.as_str()))
+            .cloned()
+            .collect();
+        &filtered_segments
+    };
+
+    let all_open = all_open_topics(segments_slice, &bot.id);
     #[cfg(test)]
     let colours = open_topic_colours(&all_open);
     let primary_for_order = (!focused_chat.is_empty()).then_some(focused_chat);
-    let visible = open_topics(&records.segments, &bot.id, primary_for_order, |cid| {
+    let visible = open_topics(segments_slice, &bot.id, primary_for_order, |cid| {
         Some(topic_activity(state, cid, now))
     });
 
@@ -168,9 +202,12 @@ pub(in crate::shell) fn project_two_zone_sidebar(
 
     // Legacy / freshly created workspace without segment rows yet: show its
     // primary chat as a single open topic so live Work and scoped routines stay
-    // reachable on its 2-level spine.
+    // reachable on its 2-level spine (unless optimistically archived).
     let mut open_topic_ids: Vec<String> = all_open.iter().map(|s| s.chat_id.clone()).collect();
-    if visible_rows.is_empty() && !bot.chat_id.is_empty() {
+    if visible_rows.is_empty()
+        && !bot.chat_id.is_empty()
+        && !archived.contains(bot.chat_id.as_str())
+    {
         let act = topic_activity(state, &bot.chat_id, now);
         let indicator = state
             .chats
@@ -396,6 +433,66 @@ pub(super) fn rollover(
         .then(|| (bound_chat.to_string(), wanted_chat.to_string()))
 }
 
+/// Remaining open topics of `bot_id` excluding `excluded`.
+pub(super) fn remaining_open_topics<'a>(
+    state: &'a crate::state::AppState,
+    bot_id: &str,
+    excluded: &std::collections::HashSet<&str>,
+) -> Vec<&'a BotSegment> {
+    all_open_topics(&state.bot_records.segments, bot_id)
+        .into_iter()
+        .filter(|seg| !excluded.contains(seg.chat_id.as_str()))
+        .collect()
+}
+
+/// Pick the best remaining open topic with the exact same priority as the host
+/// engine's `pick_next_primary`: most recently active first, breaking ties by
+/// highest `seq`, then lowest `id`.
+pub(super) fn pick_next_open_topic(
+    state: &crate::state::AppState,
+    remaining: &[&BotSegment],
+) -> Option<String> {
+    remaining
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            let activity = |seg: &BotSegment| {
+                state
+                    .chats
+                    .iter()
+                    .find(|c| c.id == seg.chat_id)
+                    .and_then(|c| c.last_message_at)
+                    .map(|t| t.timestamp_millis())
+                    .unwrap_or_else(|| seg.last_at.unwrap_or(seg.opened_at))
+            };
+            activity(a)
+                .cmp(&activity(b))
+                .then_with(|| a.seq.cmp(&b.seq))
+                .then_with(|| b.id.cmp(&a.id))
+        })
+        .map(|seg| seg.chat_id.clone())
+}
+
+/// Optimistic local archive record for a topic whose `ArchiveWorkspaceTopic`
+/// RPC is in flight or succeeded before `state.bot_records.segments` converged.
+#[derive(Debug, Clone)]
+pub(super) struct OptimisticArchive {
+    pub(super) bot_id: String,
+    /// Previous focused chat id when this topic was focused at archive time.
+    pub(super) prev_focused: Option<String>,
+    /// The chat id we optimistically switched focus to (used to avoid
+    /// clobbering a manual switch if rollback runs after an RPC error).
+    pub(super) optimistic_focused: Option<String>,
+    /// Previous `beside_topic` if this topic was open beside.
+    pub(super) prev_beside: Option<String>,
+    /// Previous `beside_parked` if this topic was parked beside.
+    pub(super) prev_beside_parked: Option<String>,
+    /// True until the `ArchiveWorkspaceTopic` RPC returns.
+    pub(super) in_flight: bool,
+    /// True when archiving this topic left zero remaining open topics.
+    pub(super) was_last_open: bool,
+}
+
 /// The topic pages' own state on the board.
 #[derive(Default)]
 pub(in crate::shell) struct TopicsUi {
@@ -406,6 +503,10 @@ pub(in crate::shell) struct TopicsUi {
     /// The topic panels' transcripts' events (a plan card's Details…), by
     /// chat id.
     peek_events: std::collections::HashMap<String, Subscription>,
+    /// Optimistically archived topics, keyed by `chat_id`. Kept until either
+    /// RPC failure (immediate rollback) or `state.bot_records.segments`
+    /// converges to non-`Open` (auto-pruned in `sync_board`).
+    pub(super) archiving: std::collections::HashMap<String, OptimisticArchive>,
 }
 
 impl Shell {
@@ -570,18 +671,98 @@ impl Shell {
         );
     }
 
-    /// Archive (close) one open topic via `ArchiveWorkspaceTopic` without
-    /// disturbing sibling open topics; refreshes focused topic and promoted
-    /// standing routines cleanly when the host replies.
+    /// Archive (close) one open topic via `ArchiveWorkspaceTopic` with
+    /// immediate optimistic UI updates (0ms sidebar hide, beside cleanup, and
+    /// host-priority focus switch) and clean rollback on RPC error.
     pub(in crate::shell) fn archive_workspace_topic_ui(
         &mut self,
         bot_id: &str,
         chat_id: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.board.topics.archiving.contains_key(chat_id) {
+            return;
+        }
         let Some(bot) = self.bot_row(bot_id, cx) else {
             return;
         };
+
+        // Snapshot local UI state for rollback before mutating optimistically.
+        let was_focused = self.focused_topic_chat(&bot.id, cx).as_deref() == Some(chat_id);
+        let prev_focused = was_focused.then(|| chat_id.to_string());
+        let prev_beside =
+            (self.board.beside_topic.as_deref() == Some(chat_id)).then(|| chat_id.to_string());
+        let prev_beside_parked =
+            (self.board.beside_parked.as_deref() == Some(chat_id)).then(|| chat_id.to_string());
+
+        if prev_beside.is_some() {
+            self.board.beside_topic = None;
+            self.board.beside_focused = false;
+        }
+        if prev_beside_parked.is_some() {
+            self.board.beside_parked = None;
+        }
+
+        let (next_primary, remaining_count) = {
+            let state = self.state.read(cx);
+            let mut excluded: std::collections::HashSet<&str> = self
+                .board
+                .topics
+                .archiving
+                .keys()
+                .map(String::as_str)
+                .collect();
+            excluded.insert(chat_id);
+            let remaining = remaining_open_topics(state, &bot.id, &excluded);
+            let count = remaining.len();
+            let next = pick_next_open_topic(state, &remaining);
+            (next, count)
+        };
+        let was_last_open = remaining_count == 0;
+
+        let optimistic_focused = if was_focused {
+            if let Some(ref next) = next_primary {
+                self.board
+                    .focused_topics
+                    .insert(bot.id.clone(), next.clone());
+                self.board.beside_focused = false;
+                Some(next.clone())
+            } else {
+                // Archiving the last open topic: clear focus so sync_board
+                // transitions to the quiet placeholder while waiting on the
+                // host's replacement topic without flashing back.
+                self.board.focused_topics.remove(&bot.id);
+                self.board.beside_focused = false;
+                None
+            }
+        } else {
+            None
+        };
+
+        self.board.topics.archiving.insert(
+            chat_id.to_string(),
+            OptimisticArchive {
+                bot_id: bot.id.clone(),
+                prev_focused,
+                optimistic_focused: optimistic_focused.clone(),
+                prev_beside,
+                prev_beside_parked,
+                in_flight: true,
+                was_last_open,
+            },
+        );
+        if !OpenTopicsCap::of(remaining_count).exceeded
+            && self
+                .board
+                .soft_cap_notice
+                .as_ref()
+                .is_some_and(|(b, _)| b == &bot.id)
+        {
+            self.board.soft_cap_notice = None;
+        }
+        self.sync_board(cx);
+        cx.notify();
+
         let req = ArchiveWorkspaceTopicRequest {
             bot_id: bot.id.clone(),
             chat_id: chat_id.to_string(),
@@ -596,64 +777,115 @@ impl Shell {
             );
         }
         let target_bot_id = bot.id.clone();
+        let archived_chat_id = chat_id.to_string();
         self.board_call(
             methods::ARCHIVE_WORKSPACE_TOPIC,
             params,
             cx,
-            move |this, result, cx| match result {
-                Ok(value) => match serde_json::from_value::<ArchiveWorkspaceTopicReply>(value) {
-                    Ok(reply) => {
-                        if this.board.beside_topic.as_deref() == Some(reply.closed_chat_id.as_str())
-                        {
-                            this.board.beside_topic = None;
-                            this.board.beside_focused = false;
+            move |this, result, cx| {
+                let rollback = |this: &mut Shell, message: String, cx: &mut Context<Shell>| {
+                    if let Some(entry) = this.board.topics.archiving.remove(&archived_chat_id) {
+                        if let Some(prev) = entry.prev_focused {
+                            let cur_focus = this.board.focused_topics.get(&entry.bot_id).cloned();
+                            let unchanged = cur_focus == entry.optimistic_focused
+                                || (entry.was_last_open && cur_focus.is_none());
+                            if unchanged {
+                                this.board.focused_topics.insert(entry.bot_id.clone(), prev);
+                            }
                         }
-                        if this.board.beside_parked.as_deref()
-                            == Some(reply.closed_chat_id.as_str())
-                        {
-                            this.board.beside_parked = None;
-                        }
-                        if this
-                            .board
-                            .focused_topics
-                            .get(&target_bot_id)
-                            .map(String::as_str)
-                            == Some(reply.closed_chat_id.as_str())
-                            && let Some(primary) = reply.primary_chat_id
-                        {
-                            this.expect_chat(&primary);
-                            this.board
-                                .focused_topics
-                                .insert(target_bot_id.clone(), primary);
-                        }
-                        let remaining_open = cypher_proto::all_open_topics(
-                            &this.state.read(cx).bot_records.segments,
-                            &target_bot_id,
-                        )
-                        .iter()
-                        .filter(|seg| seg.chat_id != reply.closed_chat_id)
-                        .count();
-                        if !OpenTopicsCap::of(remaining_open).exceeded
+                        if let Some(prev_beside) = entry.prev_beside
+                            && this.board.beside_topic.is_none()
                             && this
                                 .board
-                                .soft_cap_notice
-                                .as_ref()
-                                .is_some_and(|(b, _)| b == &target_bot_id)
+                                .focused_topics
+                                .get(&entry.bot_id)
+                                .map(String::as_str)
+                                != Some(prev_beside.as_str())
                         {
-                            this.board.soft_cap_notice = None;
+                            this.board.beside_topic = Some(prev_beside);
                         }
-                        this.sync_board(cx);
-                        cx.notify();
+                        if let Some(prev_parked) = entry.prev_beside_parked
+                            && this.board.beside_parked.is_none()
+                        {
+                            this.board.beside_parked = Some(prev_parked);
+                        }
+                    }
+                    this.sidebar.notice = Some(message.into());
+                    this.sync_board(cx);
+                    cx.notify();
+                };
+                match result {
+                    Ok(value) => {
+                        match serde_json::from_value::<ArchiveWorkspaceTopicReply>(value) {
+                            Ok(reply) => {
+                                // Keep filtering `archived_chat_id` until synced
+                                // `bot_records.segments` confirms non-`Open` (pruned
+                                // automatically in `sync_board`) to prevent flash-back.
+                                if let Some(entry) =
+                                    this.board.topics.archiving.get_mut(&archived_chat_id)
+                                {
+                                    entry.in_flight = false;
+                                }
+                                if this.board.beside_topic.as_deref()
+                                    == Some(reply.closed_chat_id.as_str())
+                                {
+                                    this.board.beside_topic = None;
+                                    this.board.beside_focused = false;
+                                }
+                                if this.board.beside_parked.as_deref()
+                                    == Some(reply.closed_chat_id.as_str())
+                                {
+                                    this.board.beside_parked = None;
+                                }
+                                if let Some(primary) = reply.primary_chat_id
+                                    && !this.board.topics.archiving.contains_key(&primary)
+                                {
+                                    let cur = this
+                                        .board
+                                        .focused_topics
+                                        .get(&target_bot_id)
+                                        .map(String::as_str);
+                                    let should_adopt = was_last_open
+                                        || cur.is_none()
+                                        || cur == Some(reply.closed_chat_id.as_str())
+                                        || (was_focused && cur == optimistic_focused.as_deref());
+                                    if should_adopt {
+                                        this.expect_chat(&primary);
+                                        this.board
+                                            .focused_topics
+                                            .insert(target_bot_id.clone(), primary);
+                                    }
+                                }
+                                let remaining_open = cypher_proto::all_open_topics(
+                                    &this.state.read(cx).bot_records.segments,
+                                    &target_bot_id,
+                                )
+                                .iter()
+                                .filter(|seg| {
+                                    seg.chat_id != reply.closed_chat_id
+                                        && !this.board.topics.archiving.contains_key(&seg.chat_id)
+                                })
+                                .count();
+                                if !OpenTopicsCap::of(remaining_open).exceeded
+                                    && this
+                                        .board
+                                        .soft_cap_notice
+                                        .as_ref()
+                                        .is_some_and(|(b, _)| b == &target_bot_id)
+                                {
+                                    this.board.soft_cap_notice = None;
+                                }
+                                this.sync_board(cx);
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                rollback(this, format!("Couldn't read archive reply: {err}"), cx);
+                            }
+                        }
                     }
                     Err(err) => {
-                        this.sidebar.notice =
-                            Some(format!("Couldn't read archive reply: {err}").into());
-                        cx.notify();
+                        rollback(this, err.to_string(), cx);
                     }
-                },
-                Err(err) => {
-                    this.sidebar.notice = Some(err.to_string().into());
-                    cx.notify();
                 }
             },
         );

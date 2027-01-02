@@ -8,7 +8,7 @@ use cypher_doc::{
 use cypher_proto::{
     self as p, ActivityKind, Bot, BotChat, BotOrigin, BotPost, BotRoutine, BotSegment, BotThread,
     Chat, ChatConfig, HarnessId, RunOutcome, SandboxLevel, SegmentReason, SegmentSeal,
-    SegmentState, SessionChoice, SessionStatus, SummaryState,
+    SegmentState, SessionChoice, SummaryState,
 };
 
 use super::rollover::{TAIL_MAX, new_topic_chat};
@@ -267,76 +267,111 @@ impl Bots {
     /// routines to standing workspace routines, and maintain a valid
     /// `Bot.chatId` (advancing to a remaining open topic or opening a fresh
     /// topic if archiving the last open one).
+    ///
+    /// Hot-path decoupling: only instantaneous state transitions (write-lease
+    /// release, non-blocking cancel/quiesce signal, atomic registry `Closed`
+    /// commit + routine promotion + `Bot.chatId` update) execute before
+    /// returning `ArchiveWorkspaceTopicReply`. Bounded subprocess teardown,
+    /// SQLite snapshot flush, and remote `seal_checkpoint` upload run in a
+    /// background task after releasing `topics.run`.
     pub async fn archive_workspace_topic(
         &self,
         req: p::ArchiveWorkspaceTopicRequest,
     ) -> Result<p::ArchiveWorkspaceTopicReply, EngineError> {
-        let _run = self.inner.topics.run.lock().await;
-        let ws = &self.inner.workspace;
-        let bot = ws
-            .bot(&req.bot_id)?
-            .ok_or_else(|| EngineError::Other("No such workspace.".into()))?;
-        if bot.host_device_id != self.device_id() {
-            return Err(EngineError::Other(
-                "Topics can only be archived on the workspace's host device.".into(),
-            ));
-        }
+        let (bot_id, closed_chat_id, primary_chat_id, promoted_routine_ids, stopping_run_id) = {
+            let _run = self.inner.topics.run.lock().await;
+            let ws = &self.inner.workspace;
+            let bot = ws
+                .bot(&req.bot_id)?
+                .ok_or_else(|| EngineError::Other("No such workspace.".into()))?;
+            if bot.host_device_id != self.device_id() {
+                return Err(EngineError::Other(
+                    "Topics can only be archived on the workspace's host device.".into(),
+                ));
+            }
 
-        let now = p::now_ms();
-        let mut rows = segments(ws, &bot.id);
-        if rows.is_empty() && bot.chat_id == req.chat_id && ws.chat(&req.chat_id)?.is_some() {
-            let first = Bots::first_row(&bot);
-            ws.put_record(p::KIND_BOT_SEGMENTS, &first.id, &first, Fields::All)?;
-            rows.push(first);
-        }
+            let now = p::now_ms();
+            let mut rows = segments(ws, &bot.id);
+            if rows.is_empty() && bot.chat_id == req.chat_id && ws.chat(&req.chat_id)?.is_some() {
+                let first = Bots::first_row(&bot);
+                ws.put_record(p::KIND_BOT_SEGMENTS, &first.id, &first, Fields::All)?;
+                rows.push(first);
+            }
 
-        let target = rows
-            .iter()
-            .find(|s| s.id == req.chat_id && !s.is_range())
-            .cloned()
-            .ok_or_else(|| {
-                EngineError::Other(format!("No topic {} in this workspace.", req.chat_id))
-            })?;
-        if target.state != SegmentState::Open {
-            return Err(EngineError::Other(
-                "This topic is already closing or archived.".into(),
-            ));
-        }
+            let target = rows
+                .iter()
+                .find(|s| s.id == req.chat_id && !s.is_range())
+                .cloned()
+                .ok_or_else(|| {
+                    EngineError::Other(format!("No topic {} in this workspace.", req.chat_id))
+                })?;
+            if target.state != SegmentState::Open {
+                return Err(EngineError::Other(
+                    "This topic is already closing or archived.".into(),
+                ));
+            }
 
-        let remaining: Vec<BotSegment> = p::all_open_topics(&rows, &bot.id)
-            .into_iter()
-            .filter(|s| s.chat_id != req.chat_id)
-            .cloned()
-            .collect();
+            let remaining: Vec<BotSegment> = p::all_open_topics(&rows, &bot.id)
+                .into_iter()
+                .filter(|s| s.chat_id != req.chat_id)
+                .cloned()
+                .collect();
 
-        // Release any active direct-work checkout leases held by this topic and
-        // drop any queued `/topic` rollover request for it.
-        self.release_write_leases(&req.chat_id);
-        lock(&self.inner.topics.requests).remove(&req.chat_id);
+            // Release any active direct-work checkout leases held by this topic,
+            // drop any queued `/topic` rollover request, and immediately issue
+            // a non-blocking cancel/quiesce signal to any live or parked run.
+            self.release_write_leases(&req.chat_id);
+            lock(&self.inner.topics.requests).remove(&req.chat_id);
+            let stopping_run_id = self.begin_stop_and_quiesce_topic(&req.chat_id);
 
-        // Stop any live turn and quiesce any parked process for this topic only.
-        self.stop_and_quiesce_topic(&req.chat_id).await;
+            // Reserve sealing so a concurrent `retry_seals` won't duplicate the
+            // checkpoint upload while the background finisher runs.
+            lock(&self.inner.topics.sealing).insert(target.id.clone());
 
-        let (primary_chat_id, promoted_routine_ids) = if !remaining.is_empty() {
-            let remaining_refs: Vec<&BotSegment> = remaining.iter().collect();
-            self.close_open_topic_without_replacement(&bot, &target, &remaining_refs, now, false)
-                .await?
-        } else {
-            self.archive_last_open_topic(&bot, &target, &rows, now)
-                .await?
+            let close_result = if !remaining.is_empty() {
+                let remaining_refs: Vec<&BotSegment> = remaining.iter().collect();
+                self.close_open_topic_without_replacement(
+                    &bot,
+                    &target,
+                    &remaining_refs,
+                    now,
+                    false,
+                )
+                .map(|(primary, promoted, _closed)| (primary, promoted))
+            } else {
+                self.archive_last_open_topic(&bot, &target, &rows, now)
+            };
+            let (primary_chat_id, promoted_routine_ids) = match close_result {
+                Ok(res) => res,
+                Err(err) => {
+                    lock(&self.inner.topics.sealing).remove(&target.id);
+                    return Err(err);
+                }
+            };
+
+            (
+                bot.id,
+                req.chat_id,
+                primary_chat_id,
+                promoted_routine_ids,
+                stopping_run_id,
+            )
         };
 
-        ws.flush();
+        // Run SQLite snapshot flush, bounded subprocess teardown wait, and
+        // checkpoint sealing in the background after releasing `topics.run`.
+        self.spawn_archive_finisher(closed_chat_id.clone(), stopping_run_id);
+
         self.wake_topics();
         tracing::info!(
-            bot = %bot.id,
-            closed = %req.chat_id,
+            bot = %bot_id,
+            closed = %closed_chat_id,
             primary = %primary_chat_id,
             promoted = promoted_routine_ids.len(),
             "workspace topic archived"
         );
         Ok(p::ArchiveWorkspaceTopicReply {
-            closed_chat_id: req.chat_id,
+            closed_chat_id,
             promoted_routine_ids,
             primary_chat_id: Some(primary_chat_id),
         })
@@ -374,20 +409,23 @@ impl Bots {
     /// Close `target` (`Open -> Closing -> Closed`), promote its active
     /// topic-scoped routines to standing workspace routines, and advance
     /// `Bot.chatId` to one of `remaining` if `bot.chat_id == target.chat_id`.
-    /// Does NOT open a replacement empty topic.
+    /// Does NOT open a replacement empty topic, and leaves `seal.checkpoint_seq`
+    /// as `None` so callers seal asynchronously outside `topics.run`.
+    ///
+    /// Returns `(primary_chat_id, promoted_routine_ids, did_close)`.
     ///
     /// When `auto_idle` is true (automatic idle archival from `roll_if_due`),
     /// re-checks `facts` and `topic_has_protected_children` after holding
     /// commands to guard against TOCTOU races; manual `ArchiveWorkspaceTopic`
     /// passes `auto_idle = false`.
-    pub(super) async fn close_open_topic_without_replacement(
+    pub(super) fn close_open_topic_without_replacement(
         &self,
         bot: &Bot,
         target: &BotSegment,
         remaining: &[&BotSegment],
         now: i64,
         auto_idle: bool,
-    ) -> Result<(String, Vec<String>), EngineError> {
+    ) -> Result<(String, Vec<String>, bool), EngineError> {
         let ws = &self.inner.workspace;
         let doc_host = &self.inner.doc_host;
         let from = target.chat_id.clone();
@@ -402,12 +440,12 @@ impl Bots {
 
         if auto_idle {
             if !doc_host.hold_commands(&from) {
-                return Ok((bot.chat_id.clone(), Vec::new()));
+                return Ok((bot.chat_id.clone(), Vec::new(), false));
             }
         } else {
             doc_host.hold_commands(&from);
         }
-        let result: Result<Option<Vec<String>>, EngineError> = async {
+        let result: Result<Option<Vec<String>>, EngineError> = (|| {
             let facts = self.facts(&from, None)?;
             if auto_idle
                 && (facts.running
@@ -462,28 +500,21 @@ impl Bots {
             })?;
 
             let promoted_ids = self.log_promoted_routines(bot, target, &to_promote);
-            if let Some(seq) = doc_host.seal_checkpoint(&from).await
-                && let Some(mut row) = super::segment(ws, &closed.id)
-                && let Some(seal) = row.seal.as_mut()
-            {
-                seal.checkpoint_seq = Some(seq);
-                ws.put_record(p::KIND_BOT_SEGMENTS, &row.id, &row, Fields::Only(&["seal"]))?;
-            }
             self.release_write_leases(&from);
             Ok(Some(promoted_ids))
-        }
-        .await;
+        })();
         doc_host.release_commands(&from);
         match result? {
-            Some(promoted_ids) => Ok((next_primary, promoted_ids)),
-            None => Ok((bot.chat_id.clone(), Vec::new())),
+            Some(promoted_ids) => Ok((next_primary, promoted_ids, true)),
+            None => Ok((bot.chat_id.clone(), Vec::new(), false)),
         }
     }
 
     /// Archive the LAST open topic of `bot`: close `target` cleanly, promote
     /// its active topic-scoped routines, and automatically open a fresh open
-    /// topic so `Bot.chatId` always points at a valid open topic.
-    async fn archive_last_open_topic(
+    /// topic so `Bot.chatId` always points at a valid open topic. Leaves
+    /// `seal.checkpoint_seq` as `None` so sealing runs off the RPC hot path.
+    fn archive_last_open_topic(
         &self,
         bot: &Bot,
         target: &BotSegment,
@@ -497,7 +528,7 @@ impl Bots {
         let fresh_id = new_id();
 
         doc_host.hold_commands(&from);
-        let result: Result<Vec<String>, EngineError> = async {
+        let result: Result<Vec<String>, EngineError> = (|| {
             let mut closing = target.clone();
             closing.state = SegmentState::Closing;
             closing.next = Some(fresh_id.clone());
@@ -586,17 +617,9 @@ impl Bots {
             self.seed_topic_grants(&from, &fresh_id);
 
             let promoted_ids = self.log_promoted_routines(bot, target, &to_promote);
-            if let Some(seq) = doc_host.seal_checkpoint(&from).await
-                && let Some(mut row) = super::segment(ws, &closed.id)
-                && let Some(seal) = row.seal.as_mut()
-            {
-                seal.checkpoint_seq = Some(seq);
-                ws.put_record(p::KIND_BOT_SEGMENTS, &row.id, &row, Fields::Only(&["seal"]))?;
-            }
             self.release_write_leases(&from);
             Ok(promoted_ids)
-        }
-        .await;
+        })();
         doc_host.release_commands(&from);
         let promoted_ids = result?;
         Ok((fresh_id, promoted_ids))
@@ -678,23 +701,84 @@ impl Bots {
             .map(|seg| seg.chat_id.clone())
     }
 
-    /// Stop an active turn (if any) and quiesce a parked process for `chat_id`.
-    async fn stop_and_quiesce_topic(&self, chat_id: &str) {
-        let Some(sessions) = self.inner.doc_host.sessions() else {
-            return;
-        };
-        let active = sessions.session_status(chat_id).is_some_and(|s| {
-            matches!(
-                s.status,
-                SessionStatus::Working | SessionStatus::AwaitingInput
-            )
+    /// Issue an immediate non-blocking cancel/quiesce signal to any live or
+    /// parked run on `chat_id`, returning its `run_id` for background teardown.
+    fn begin_stop_and_quiesce_topic(&self, chat_id: &str) -> Option<String> {
+        let sessions = self.inner.doc_host.sessions()?;
+        sessions.begin_stop_and_quiesce(chat_id)
+    }
+
+    /// Background archive finisher: runs after `archive_workspace_topic` has
+    /// committed `Closed` and released `topics.run`:
+    /// 1. Flushes the registry snapshot to SQLite on a blocking thread.
+    /// 2. Waits boundedly for any signalled live/parked run to finish tearing down.
+    /// 3. Posts `seal_checkpoint` and writes `seal.checkpoint_seq` if still unset.
+    fn spawn_archive_finisher(&self, chat_id: String, stopping_run_id: Option<String>) {
+        struct SealingGuard {
+            bots: Bots,
+            chat_id: String,
+        }
+        impl Drop for SealingGuard {
+            fn drop(&mut self) {
+                lock(&self.bots.inner.topics.sealing).remove(&self.chat_id);
+            }
+        }
+
+        let bots = self.clone();
+        let cancel = self.hosts_cancelled();
+        tokio::spawn(async move {
+            let _guard = SealingGuard {
+                bots: bots.clone(),
+                chat_id: chat_id.clone(),
+            };
+            // Persist the Closed registry commit off the async worker thread.
+            let ws_flush = bots.inner.workspace.clone();
+            let _ = tokio::task::spawn_blocking(move || ws_flush.flush()).await;
+
+            // Wait for any interrupted/parked run to settle before sealing the
+            // checkpoint so the final snapshot captures any aborted Done entry.
+            if let Some(sessions) = bots.inner.doc_host.sessions() {
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    () = sessions.wait_until_quiesced(&chat_id, stopping_run_id.as_deref()) => {}
+                }
+            }
+            bots.release_write_leases(&chat_id);
+
+            let sealed_seq = tokio::select! {
+                () = cancel.cancelled() => return,
+                seq = bots.seal_topic_checkpoint(&chat_id) => seq,
+            };
+            if let Some(seq) = sealed_seq {
+                let wrote = bots.inner.workspace.update_record_with::<BotSegment>(
+                    p::KIND_BOT_SEGMENTS,
+                    &chat_id,
+                    |current| {
+                        let mut next = current.clone();
+                        let seal = next.seal.as_mut()?;
+                        if seal.checkpoint_seq.is_some() {
+                            return None;
+                        }
+                        seal.checkpoint_seq = Some(seq);
+                        Some((next, Fields::Only(&["seal"])))
+                    },
+                );
+                match wrote {
+                    Ok(true) => {
+                        let ws_flush = bots.inner.workspace.clone();
+                        let _ = tokio::task::spawn_blocking(move || ws_flush.flush()).await;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            topic = %chat_id,
+                            error = %err,
+                            "topics: background seal not recorded"
+                        );
+                    }
+                }
+            }
         });
-        if active && let Err(err) = sessions.interrupt(chat_id).await {
-            tracing::debug!(chat = %chat_id, error = %err, "archiving topic: interrupt skipped");
-        }
-        if let Err(err) = sessions.quiesce_idle_for_fork(chat_id).await {
-            tracing::debug!(chat = %chat_id, error = %err, "archiving topic: quiesce skipped");
-        }
     }
 
     /// Seed workspace permission grants and persisted session-scoped read-root

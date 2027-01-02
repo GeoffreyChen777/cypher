@@ -235,17 +235,23 @@ impl Shell {
 
         let entries: Vec<SidebarEntry> = match bot {
             Some(ref bot) => {
-                let focused_chat = self
-                    .focused_topic_chat(&bot.id, cx)
-                    .unwrap_or_else(|| bot.chat_id.clone());
+                let focused_chat = self.focused_topic_chat(&bot.id, cx).unwrap_or_default();
                 let beside_chat = self.board.beside_topic.clone();
+                let archived_ids: std::collections::HashSet<&str> = self
+                    .board
+                    .topics
+                    .archiving
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
                 let projection = {
                     let state = self.state.read(cx);
-                    super::topics::project_two_zone_sidebar(
+                    super::topics::project_two_zone_sidebar_with_archived(
                         state,
                         bot,
                         &focused_chat,
                         beside_chat.as_deref(),
+                        &archived_ids,
                         Utc::now(),
                     )
                 };
@@ -289,6 +295,7 @@ impl Shell {
                 .map(|b| {
                     cypher_proto::all_open_topics(&state.bot_records.segments, &b.id)
                         .into_iter()
+                        .filter(|s| !self.is_topic_archiving(&s.chat_id))
                         .map(|s| s.chat_id.clone())
                         .collect()
                 })
@@ -817,6 +824,7 @@ impl Shell {
                     .map(|b| {
                         cypher_proto::all_open_topics(&state.bot_records.segments, &b.id)
                             .into_iter()
+                            .filter(|s| !self.is_topic_archiving(&s.chat_id))
                             .map(|s| s.chat_id.clone())
                             .collect()
                     })

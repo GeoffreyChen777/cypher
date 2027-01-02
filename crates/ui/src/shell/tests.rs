@@ -5716,6 +5716,325 @@ fn archive_topic_promotes_scoped_routine_from_spine_to_lower_zone(cx: &mut gpui:
     );
 }
 
+/// Clicking Archive immediately hides the topic and switches focus to the
+/// highest-priority remaining open topic BEFORE the RPC returns; after the RPC
+/// succeeds (before `bot_records.segments` syncs `Closed`) the row stays hidden
+/// with zero flash-back, and auto-cleans once segments converge.
+#[gpui::test]
+fn archive_topic_optimistic_hide_focus_switch_and_no_flashback_until_synced(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t2".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Primary", None),
+                parallel_segment("t2", 2, "open", "Current Topic", None),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-topic-t1").is_some());
+    assert!(vcx.debug_bounds("bot-topic-t2").is_some());
+
+    // Defer board_call replies so we can inspect true in-flight UI state.
+    shell.update(vcx, |shell, cx| {
+        shell.board.defer_board_calls = true;
+        shell.archive_workspace_topic_ui("bob", "t2", cx);
+        // Duplicate click while in-flight is ignored.
+        shell.archive_workspace_topic_ui("bob", "t2", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Immediately before RPC returns: t2 is hidden, focus switched to t1, and
+    // only one ArchiveWorkspaceTopic RPC was sent.
+    assert!(
+        vcx.debug_bounds("bot-topic-t2").is_none(),
+        "t2 must disappear immediately before RPC returns"
+    );
+    assert!(vcx.debug_bounds("bot-topic-t1").is_some());
+    shell.read_with(vcx, |shell, cx| {
+        assert_eq!(shell.focused_topic_chat("bob", cx).as_deref(), Some("t1"));
+        assert_eq!(shell.board_chat(), Some("t1"));
+        assert_eq!(shell.board.deferred_calls.len(), 1);
+    });
+
+    // Resolve RPC with Ok(reply), WITHOUT updating bot_records.segments yet.
+    shell.update(vcx, |shell, cx| {
+        let (method, params, done) = shell
+            .board
+            .deferred_calls
+            .pop_front()
+            .expect("deferred archive call");
+        assert_eq!(method, methods::ARCHIVE_WORKSPACE_TOPIC);
+        assert_eq!(params["chatId"], "t2");
+        let reply = serde_json::to_value(cypher_proto::ArchiveWorkspaceTopicReply {
+            closed_chat_id: "t2".into(),
+            promoted_routine_ids: vec![],
+            primary_chat_id: Some("t1".into()),
+        })
+        .unwrap();
+        done(shell, Ok(reply), cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Still hidden (no flash-back!) while bot_records.segments lags behind.
+    assert!(
+        vcx.debug_bounds("bot-topic-t2").is_none(),
+        "t2 must NOT flash back between RPC reply and segment sync"
+    );
+    shell.read_with(vcx, |shell, _| {
+        assert!(shell.is_topic_archiving("t2"));
+    });
+
+    // Once bot_records.segments syncs t2 as Closed, optimistic state auto-cleans.
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t1".into();
+        s.apply_bots(vec![bob]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Primary", None),
+                parallel_segment("t2", 2, "closed", "Current Topic", None),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-topic-t2").is_none());
+    shell.read_with(vcx, |shell, _| {
+        assert!(
+            !shell.is_topic_archiving("t2"),
+            "optimistic entry must be pruned once segments converge to Closed"
+        );
+    });
+}
+
+/// When `ArchiveWorkspaceTopic` returns an error, Desktop rolls back the
+/// optimistic hide, restores focus and beside split (if the user hasn't
+/// manually switched away), and displays an error notice.
+#[gpui::test]
+fn archive_topic_optimistic_rollback_on_rpc_error(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t2".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+            topic_chat("t3", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Topic 1", None),
+                parallel_segment("t2", 2, "open", "Topic 2", None),
+                parallel_segment("t3", 3, "open", "Topic 3", None),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Open t3 beside t2, then archive focused t2 with deferred RPC.
+    shell.update(vcx, |shell, cx| {
+        shell.open_topic_beside("bob", "t3", cx);
+        shell.board.defer_board_calls = true;
+        shell.archive_workspace_topic_ui("bob", "t2", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-topic-t2").is_none());
+    shell.read_with(vcx, |shell, cx| {
+        // t3 has higher seq than t1, so host-priority switch picks t3.
+        assert_eq!(shell.focused_topic_chat("bob", cx).as_deref(), Some("t3"));
+    });
+
+    // Fail the RPC -> t2 reappears, focus restores to t2, notice is set.
+    shell.update(vcx, |shell, cx| {
+        let (_, _, done) = shell
+            .board
+            .deferred_calls
+            .pop_front()
+            .expect("deferred archive call");
+        done(
+            shell,
+            Err(super::bots::CallError::Failed("Host offline".into())),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("bot-topic-t2").is_some(),
+        "failed archive must restore t2 in sidebar"
+    );
+    shell.read_with(vcx, |shell, cx| {
+        assert!(!shell.is_topic_archiving("t2"));
+        assert_eq!(shell.focused_topic_chat("bob", cx).as_deref(), Some("t2"));
+        assert!(
+            shell
+                .sidebar
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Host offline")),
+            "sidebar notice should surface archive failure: {:?}",
+            shell.sidebar.notice
+        );
+    });
+}
+
+/// Rapidly archiving multiple topics back-to-back works without blocking,
+/// keeps focus on the remaining open topic even when replies arrive out of
+/// order, and archiving the final open topic adopts the host's replacement.
+#[gpui::test]
+fn archive_topic_rapid_consecutive_archives_and_last_topic_replacement(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t3".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+            topic_chat("t3", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Topic 1", None),
+                parallel_segment("t2", 2, "open", "Topic 2", None),
+                parallel_segment("t3", 3, "open", "Topic 3", None),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Rapidly archive t3, then immediately t2 while both RPCs are still in flight.
+    shell.update(vcx, |shell, cx| {
+        shell.board.defer_board_calls = true;
+        shell.archive_workspace_topic_ui("bob", "t3", cx);
+        shell.archive_workspace_topic_ui("bob", "t2", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-topic-t3").is_none());
+    assert!(vcx.debug_bounds("bot-topic-t2").is_none());
+    assert!(vcx.debug_bounds("bot-topic-t1").is_some());
+    shell.read_with(vcx, |shell, cx| {
+        assert_eq!(shell.focused_topic_chat("bob", cx).as_deref(), Some("t1"));
+        assert_eq!(shell.board.deferred_calls.len(), 2);
+    });
+
+    // Complete first RPC (t3 -> primary t2): MUST NOT bounce focus back to t2
+    // because t2 is already optimistically archiving!
+    shell.update(vcx, |shell, cx| {
+        let (_, _, done_t3) = shell.board.deferred_calls.pop_front().unwrap();
+        let reply_t3 = serde_json::to_value(cypher_proto::ArchiveWorkspaceTopicReply {
+            closed_chat_id: "t3".into(),
+            promoted_routine_ids: vec![],
+            primary_chat_id: Some("t2".into()),
+        })
+        .unwrap();
+        done_t3(shell, Ok(reply_t3), cx);
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |shell, cx| {
+        assert_eq!(
+            shell.focused_topic_chat("bob", cx).as_deref(),
+            Some("t1"),
+            "stale primary t2 from earlier RPC must not override active focus t1"
+        );
+    });
+
+    // Complete second RPC (t2 -> primary t1).
+    shell.update(vcx, |shell, cx| {
+        let (_, _, done_t2) = shell.board.deferred_calls.pop_front().unwrap();
+        let reply_t2 = serde_json::to_value(cypher_proto::ArchiveWorkspaceTopicReply {
+            closed_chat_id: "t2".into(),
+            promoted_routine_ids: vec![],
+            primary_chat_id: Some("t1".into()),
+        })
+        .unwrap();
+        done_t2(shell, Ok(reply_t2), cx);
+    });
+    vcx.run_until_parked();
+
+    // Now archive the LAST remaining open topic (t1): shows transition placeholder,
+    // then immediately adopts replacement `t4` when the RPC replies.
+    shell.update(vcx, |shell, cx| {
+        shell.archive_workspace_topic_ui("bob", "t1", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-topic-t1").is_none());
+    assert!(
+        vcx.debug_bounds("botboard-archiving-last-topic").is_some(),
+        "archiving last open topic should render clean transition placeholder"
+    );
+
+    shell.update(vcx, |shell, cx| {
+        let (_, _, done_t1) = shell.board.deferred_calls.pop_front().unwrap();
+        let reply_t1 = serde_json::to_value(cypher_proto::ArchiveWorkspaceTopicReply {
+            closed_chat_id: "t1".into(),
+            promoted_routine_ids: vec![],
+            primary_chat_id: Some("t4".into()),
+        })
+        .unwrap();
+        done_t1(shell, Ok(reply_t1), cx);
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |shell, cx| {
+        assert_eq!(shell.focused_topic_chat("bob", cx).as_deref(), Some("t4"));
+        assert!(shell.chat_expected("t4"));
+    });
+}
+
 /// Instant Topic switching preserves per-Topic draft text via `kept.rs` and
 /// dispatches `FocusWorkspaceTopic` so `Bot.chatId` stays synced.
 #[gpui::test]
