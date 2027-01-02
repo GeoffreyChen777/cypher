@@ -842,12 +842,34 @@ impl Shell {
     }
 
     /// No conversation to show: the empty state once the bots frame says
-    /// there are none, else nothing while it loads.
+    /// there are none, a quiet transition when archiving the last open topic,
+    /// else nothing while it loads.
     fn render_board_placeholder(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let empty = {
+        let (empty, archiving_last) = {
             let state = self.state.read(cx);
-            state.bots_synced && state.bots.is_empty()
+            let current = current_bot(&state.bots, self.settings.botboard_bot.as_deref());
+            let archiving_last = current.is_some_and(|bot| self.is_archiving_last_topic(&bot.id));
+            (state.bots_synced && state.bots.is_empty(), archiving_last)
         };
+        if archiving_last {
+            return div()
+                .id("botboard-archiving-last-topic")
+                .debug_selector(|| "botboard-archiving-last-topic".into())
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from("Starting a new topic…")),
+                )
+                .into_any_element();
+        }
         if !empty {
             return div().size_full().into_any_element();
         }

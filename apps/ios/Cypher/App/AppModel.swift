@@ -138,6 +138,10 @@ final class AppModel {
     @ObservationIgnored private var commandCatalogCache: [String: RemoteCommandCatalog] = [:]
     /// Non-blocking soft-cap notice returned by `OpenWorkspaceTopic`, by botId.
     var topicSoftCapNoticeByBot: [String: String] = [:]
+    /// Optimistically archived topics keyed by `chatId`. Kept from tap until
+    /// either the RPC fails (immediate rollback) or `botRecords.segments`
+    /// converges to non-`.open` (preventing flash-back).
+    var archivingTopics: [String: OptimisticTopicArchive] = [:]
     /// Returned drafts already put into a composer (`takeReturnedDraft`), by
     /// chat id and notice time.
     @ObservationIgnored var returnedDrafts: Set<String> = []

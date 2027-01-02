@@ -3295,3 +3295,273 @@ async fn open_workspace_topic_routes_cross_runtime_from_antigravity_primary() {
 
     core.shutdown().await;
 }
+
+// ── 9. Archive Topic Hot-Path Decoupling & Lock Granularity ──────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_topic_returns_immediately_while_seal_and_held_turn_settle_in_background() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(true, false).await;
+    let topic_1 = bot.chat_id.clone();
+    let topic_2 = rig
+        .open_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: Some("Slow Teardown Topic".into()),
+            ..Default::default()
+        })
+        .await
+        .chat_id;
+
+    // Attach an active topic-scoped routine on Topic 2 to verify immediate promotion.
+    let routine = BotRoutine {
+        id: "r-hotpath-promo".into(),
+        bot_id: bot.id.clone(),
+        name: "Hotpath Watcher".into(),
+        prompt: "Check".into(),
+        target: p::RoutineTarget::Workspace,
+        model: None,
+        thinking: None,
+        fast: None,
+        schedule: p::Schedule::Interval { minutes: 60 },
+        enabled: true,
+        write_notes: false,
+        work_directly: false,
+        topic_chat_id: Some(topic_2.clone()),
+        created_at: 1,
+        updated_at: 1,
+        run_requested_at: None,
+        run_note: None,
+        last_seen_run_at: None,
+        thread_chat_id: None,
+        manual_chat_id: None,
+        worktree_path: None,
+        last_run: None,
+        next_run_at: None,
+    };
+    mutate(
+        &rig.core,
+        serde_json::json!({ "op": "saveBotRoutine", "routine": routine }),
+    )
+    .await;
+
+    // Start a live held turn in Topic 2 so `archive_workspace_topic` must issue
+    // a non-blocking cancel signal rather than stalling synchronously.
+    rig.send(&topic_2, "slow turn in topic 2 [hold]");
+    wait_for(
+        || support::status(&rig.core, &topic_2) == Some(SessionStatus::Working),
+        "topic 2 working",
+    )
+    .await;
+
+    // Install a seal_checkpoint hook that stays blocked until explicitly released.
+    let seal_started = Arc::new(tokio::sync::Notify::new());
+    let seal_release = Arc::new(tokio::sync::Notify::new());
+    let seal_started_hook = seal_started.clone();
+    let seal_release_hook = seal_release.clone();
+    let expected_topic_2 = topic_2.clone();
+    rig.core
+        .bots
+        .set_seal_checkpoint_hook(Some(Arc::new(move |chat_id| {
+            let seal_started = seal_started_hook.clone();
+            let seal_release = seal_release_hook.clone();
+            let expected = expected_topic_2.clone();
+            Box::pin(async move {
+                if chat_id == expected {
+                    seal_started.notify_one();
+                    seal_release.notified().await;
+                    Some(77)
+                } else {
+                    None
+                }
+            })
+        })));
+
+    // Archive Topic 2: MUST return promptly while seal_checkpoint is still blocked.
+    let t0 = std::time::Instant::now();
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rig.archive_topic(&bot.id, &topic_2),
+    )
+    .await
+    .expect("ArchiveWorkspaceTopic must not block on slow seal_checkpoint or held teardown");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "expected fast ArchiveWorkspaceTopic hot path, took {elapsed:?}"
+    );
+
+    // Immediate invariants on RPC return: Closed state, Bot.chatId updated,
+    // routine promoted, and checkpoint_seq still None until background seal lands.
+    assert_eq!(reply.closed_chat_id, topic_2);
+    assert_eq!(reply.primary_chat_id.as_deref(), Some(topic_1.as_str()));
+    assert_eq!(
+        reply.promoted_routine_ids,
+        vec!["r-hotpath-promo".to_string()]
+    );
+    assert_eq!(rig.bot(&bot.id).chat_id, topic_1);
+    assert_eq!(rig.routine("r-hotpath-promo").topic_chat_id, None);
+    let seg_now = rig.segment(&topic_2).expect("closed segment");
+    assert_eq!(seg_now.state, SegmentState::Closed);
+    assert_eq!(
+        seg_now.seal.as_ref().and_then(|s| s.checkpoint_seq),
+        None,
+        "checkpoint_seq should remain None while background seal is still in flight"
+    );
+
+    // A message sent to the archived topic right after RPC return must forward
+    // immediately to the new primary (`topic_1`).
+    rig.send(&topic_2, "follow-up after instant archive");
+    wait_for(
+        || {
+            rig.seen.lock().unwrap().iter().any(|s| {
+                s.chat_id == topic_1 && s.prompt.contains("follow-up after instant archive")
+            })
+        },
+        "message sent to archived topic forwarded to new primary",
+    )
+    .await;
+
+    // Wait for the held turn to finish cancelling and background seal to start,
+    // then release the seal hook and verify `checkpoint_seq` converges to Some(77).
+    rig.release_held(&topic_2);
+    tokio::time::timeout(std::time::Duration::from_secs(3), seal_started.notified())
+        .await
+        .expect("background finisher should invoke seal_checkpoint after quiesce");
+    seal_release.notify_one();
+
+    wait_for(
+        || {
+            rig.segment(&topic_2)
+                .and_then(|s| s.seal)
+                .and_then(|seal| seal.checkpoint_seq)
+                == Some(77)
+        },
+        "background seal recorded checkpoint_seq = 77",
+    )
+    .await;
+
+    rig.core.bots.set_seal_checkpoint_hook(None);
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn topics_tick_slow_retry_seal_does_not_block_manual_archive_topic() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false, false).await;
+    let topic_1 = bot.chat_id.clone();
+    let topic_2 = rig
+        .open_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: Some("Manual Archive Target".into()),
+            ..Default::default()
+        })
+        .await
+        .chat_id;
+    let topic_3 = rig
+        .open_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: Some("Previously Closed Unsealed".into()),
+            ..Default::default()
+        })
+        .await
+        .chat_id;
+
+    // Seed an already-closed unsealed segment (`topic_3`) directly so
+    // `topics_tick_at` will pick it up in `retry_seals_unlocked`.
+    let mut closed_3 = rig.segment(&topic_3).expect("topic_3 segment");
+    closed_3.state = SegmentState::Closed;
+    closed_3.closed_at = Some(p::now_ms());
+    closed_3.summary_state = p::SummaryState::Done;
+    closed_3.seal = Some(p::SegmentSeal {
+        version: "v3".into(),
+        checkpoint_seq: None,
+        bytes: 10,
+        at: p::now_ms(),
+    });
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_SEGMENTS,
+            &closed_3.id,
+            &closed_3,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.focus_topic(&bot.id, &topic_2).await;
+
+    let tick_seal_started = Arc::new(tokio::sync::Notify::new());
+    let tick_seal_release = Arc::new(tokio::sync::Notify::new());
+    let t_started = tick_seal_started.clone();
+    let t_release = tick_seal_release.clone();
+    let topic_3_id = topic_3.clone();
+    let topic_2_id = topic_2.clone();
+    rig.core
+        .bots
+        .set_seal_checkpoint_hook(Some(Arc::new(move |chat_id| {
+            let started = t_started.clone();
+            let release = t_release.clone();
+            let t3 = topic_3_id.clone();
+            let t2 = topic_2_id.clone();
+            Box::pin(async move {
+                if chat_id == t3 {
+                    started.notify_one();
+                    release.notified().await;
+                    Some(33)
+                } else if chat_id == t2 {
+                    Some(22)
+                } else {
+                    None
+                }
+            })
+        })));
+
+    // Launch `topics_tick_at` in the background; it will block in `retry_seals_unlocked` for topic_3.
+    let bots_for_tick = rig.core.bots.clone();
+    let tick_handle = tokio::spawn(async move {
+        bots_for_tick.topics_tick_at(p::now_ms()).await;
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tick_seal_started.notified(),
+    )
+    .await
+    .expect("topics_tick_at should enter retry_seals_unlocked for topic_3");
+
+    // While `topics_tick_at` is blocked in network `seal_checkpoint`, manual
+    // `ArchiveWorkspaceTopic` for `topic_2` MUST NOT block on `topics.run`!
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rig.archive_topic(&bot.id, &topic_2),
+    )
+    .await
+    .expect("manual ArchiveWorkspaceTopic must not wait on topics_tick_at network seal");
+    assert_eq!(reply.closed_chat_id, topic_2);
+    assert_eq!(reply.primary_chat_id.as_deref(), Some(topic_1.as_str()));
+    assert_eq!(rig.bot(&bot.id).chat_id, topic_1);
+
+    // Release the tick's blocked seal and verify both seals land cleanly.
+    tick_seal_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), tick_handle)
+        .await
+        .expect("topics_tick_at finishes cleanly")
+        .unwrap();
+
+    wait_for(
+        || {
+            rig.segment(&topic_3)
+                .and_then(|s| s.seal)
+                .and_then(|seal| seal.checkpoint_seq)
+                == Some(33)
+                && rig
+                    .segment(&topic_2)
+                    .and_then(|s| s.seal)
+                    .and_then(|seal| seal.checkpoint_seq)
+                    == Some(22)
+        },
+        "both topic_3 and topic_2 seals converged",
+    )
+    .await;
+
+    rig.core.bots.set_seal_checkpoint_hook(None);
+    rig.core.shutdown().await;
+}

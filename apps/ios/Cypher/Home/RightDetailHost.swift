@@ -221,7 +221,7 @@ struct RightDetailHost: View {
         let activeBot = model.bot(id: activeBotId)
         let activeFocusedChatId = activeBot.map { model.focusedTopicChatId(for: $0) }
         let isOpenTopicOfActiveBot =
-            model.data?.allOpenTopics(of: activeBotId).contains(where: { $0.chatId == chatId }) == true
+            model.visibleAllOpenTopics(of: activeBotId).contains(where: { $0.chatId == chatId })
         let action = TabletChatOpenAction.resolve(
             chat: chat,
             chatId: chatId,

@@ -16,6 +16,9 @@ final class DemoDataset {
     }
     @ObservationIgnored private var cachedChatTree: ChatTree?
     @ObservationIgnored private var topicLeadVersionCounter: UInt64 = 1
+    /// Test hook allowing unit tests to suspend, inspect, or fail
+    /// `archiveWorkspaceTopic(botId:chatId:)` without mutating `botRecords`.
+    @ObservationIgnored var archiveTopicHook: (@MainActor (String, String) async throws -> ArchiveWorkspaceTopicReply)?
     /// Monotonic version bumped ONLY when `botRecords.segments` or
     /// `botRecords.work` change, isolating History views from unrelated churn.
     private(set) var historyVersion: UInt64 = 1

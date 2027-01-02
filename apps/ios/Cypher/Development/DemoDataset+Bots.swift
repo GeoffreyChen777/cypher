@@ -447,6 +447,9 @@ extension DemoDataset {
     }
 
     func archiveWorkspaceTopic(botId: String, chatId: String) async throws -> ArchiveWorkspaceTopicReply {
+        if let archiveTopicHook {
+            return try await archiveTopicHook(botId, chatId)
+        }
         guard let botIx = bots.firstIndex(where: { $0.id == botId }) else {
             throw BotActionError.missing("workspace")
         }

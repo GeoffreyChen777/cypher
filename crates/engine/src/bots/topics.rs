@@ -108,14 +108,22 @@ pub(super) struct OwnerRequest {
 /// The host's in-memory topic state.
 #[derive(Default)]
 pub(super) struct TopicsState {
-    /// One tick (rollover, migration, pass) at a time.
+    /// Serializes topic lifecycle mutations (open, archive, rollover,
+    /// migration) without being held across slow network I/O or close passes.
     pub run: tokio::sync::Mutex<()>,
+    /// Serializes background close passes (`tend_passes`) independently of
+    /// [`Self::run`] so slow doc syncs or pass-chat teardown never block manual
+    /// topic open/archive RPCs.
+    pub passes_run: tokio::sync::Mutex<()>,
     pub wake: Notify,
     /// `/topic` requests by topic chat id.
     pub requests: Mutex<HashMap<String, OwnerRequest>>,
     pub fault: Mutex<Option<TopicFault>>,
     /// A doc's size by its version (chat id → (version, bytes)).
     pub sizes: Mutex<HashMap<String, (String, u64)>>,
+    /// Closed topics whose seal checkpoint is currently running in a background
+    /// archive finisher (skipped by `retry_seals` to avoid duplicate uploads).
+    pub sealing: Mutex<HashSet<String>>,
     /// Closed topics whose seal checkpoint was retried in this run.
     pub seal_tried: Mutex<HashSet<String>>,
     /// One digest file update at a time.
@@ -125,10 +133,20 @@ pub(super) struct TopicsState {
     /// Tests: runs inside a failed close pass's settling, after it read the
     /// topic row and before it writes it ([`Bots::set_topic_pass_failed_hook`]).
     pub pass_failed_hook: Mutex<Option<PassFailedHook>>,
+    /// Tests: intercepts `seal_checkpoint` calls to test slow or blocked
+    /// background checkpoint uploads deterministically.
+    pub seal_checkpoint_hook: Mutex<Option<SealCheckpointHook>>,
 }
 
 /// What [`TopicsState::pass_failed_hook`] runs, given the topic's id.
 pub type PassFailedHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Test hook replacing [`crate::host::doc_host::DocHost::seal_checkpoint`].
+pub type SealCheckpointHook = std::sync::Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<u64>> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl Bots {
     /// `<store>/topics`: progress files, digests, grants seeds.
@@ -179,27 +197,48 @@ impl Bots {
 
     /// One look at every workspace this device hosts, at `now` (epoch ms).
     pub async fn topics_tick_at(&self, now: i64) {
-        let _one = self.inner.topics.run.lock().await;
-        let workspace = &self.inner.workspace;
-        let bots: Vec<Bot> = workspace
-            .read_bots()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|bot| bot.host_device_id == workspace.device_id())
-            .collect();
-        for bot in &bots {
-            if let Err(err) = self.tend_topics(bot, now).await {
-                if err.to_string() == rollover::FAULT {
-                    return;
+        let bots: Vec<Bot> = {
+            let workspace = &self.inner.workspace;
+            workspace
+                .read_bots()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|bot| bot.host_device_id == workspace.device_id())
+                .collect()
+        };
+        let mut unsealed: Vec<(String, String)> = Vec::new();
+        let mut faulted = false;
+        {
+            let _one = self.inner.topics.run.lock().await;
+            for bot in &bots {
+                match self.tend_topics(bot, now).await {
+                    Ok(candidates) => unsealed.extend(candidates),
+                    Err(err) => {
+                        if err.to_string() == rollover::FAULT {
+                            faulted = true;
+                            break;
+                        }
+                        tracing::warn!(bot = %bot.id, error = %err, "topics: tending failed");
+                    }
                 }
-                tracing::warn!(bot = %bot.id, error = %err, "topics: tending failed");
+                self.retire_decisions(&bot.id);
             }
-            self.retire_decisions(&bot.id);
+            if !faulted {
+                self.sweep_topic_orphans();
+            }
         }
+        if faulted {
+            return;
+        }
+        // Perform network checkpoint sealing outside `topics.run` so slow Edge
+        // uploads never stall manual `ArchiveWorkspaceTopic` / `OpenWorkspaceTopic`.
+        self.retry_seals_unlocked(unsealed).await;
+        // Close passes touch only already-closed segments and are serialized by
+        // `passes_run`, so `ensure_topic_doc` and `drop_pass_chat` never hold
+        // `topics.run`.
         if let Err(err) = self.tend_passes(now).await {
             tracing::warn!(error = %err, "topics: close pass failed");
         }
-        self.sweep_topic_orphans();
     }
 
     /// Tests: stop the next rollover or migration after a step.
@@ -215,6 +254,21 @@ impl Bots {
     #[doc(hidden)]
     pub fn set_topic_pass_failed_hook(&self, hook: Option<PassFailedHook>) {
         *lock(&self.inner.topics.pass_failed_hook) = hook;
+    }
+
+    /// Tests: intercept `seal_checkpoint` calls for closed topics.
+    #[doc(hidden)]
+    pub fn set_seal_checkpoint_hook(&self, hook: Option<SealCheckpointHook>) {
+        *lock(&self.inner.topics.seal_checkpoint_hook) = hook;
+    }
+
+    /// Seal a closed topic's doc checkpoint (delegating to test hook when set).
+    pub(super) async fn seal_topic_checkpoint(&self, chat_id: &str) -> Option<u64> {
+        let hook = lock(&self.inner.topics.seal_checkpoint_hook).clone();
+        if let Some(hook) = hook {
+            return hook(chat_id.to_string()).await;
+        }
+        self.inner.doc_host.seal_checkpoint(chat_id).await
     }
 
     /// Tests: keep the host loop from looking by itself (explicit ticks
@@ -233,26 +287,32 @@ impl Bots {
     }
 
     /// One workspace: finish what a killed engine left, give the chat its
-    /// first row (or cut it into topics), then roll over when due.
-    async fn tend_topics(&self, bot: &Bot, now: i64) -> Result<(), EngineError> {
+    /// first row (or cut it into topics), then roll over when due. Returns any
+    /// unsealed closed `(segment_id, chat_id)` pairs to seal outside
+    /// `topics.run`.
+    async fn tend_topics(&self, bot: &Bot, now: i64) -> Result<Vec<(String, String)>, EngineError> {
         if let Some(progress) = self.read_progress(&bot.id) {
-            return self.resume(bot, progress, now).await;
+            self.resume(bot, progress, now).await?;
+            return Ok(Vec::new());
         }
         let rows = segments(&self.inner.workspace, &bot.id);
         if let Some(closing) = rows.iter().find(|s| s.state == p::SegmentState::Closing) {
-            return self.resume_from_rows(bot, closing.clone(), now).await;
+            self.resume_from_rows(bot, closing.clone(), now).await?;
+            return Ok(Vec::new());
         }
         let Some(chat) = self.inner.workspace.chat(&bot.chat_id)? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         if chat.device_id != self.device_id() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if !rows.iter().any(|s| s.id == bot.chat_id) {
-            return self.first_topic(bot, &chat, &rows, now).await;
+            self.first_topic(bot, &chat, &rows, now).await?;
+            return Ok(Vec::new());
         }
-        self.retry_seals(&rows).await;
-        self.roll_if_due(bot, &rows, now).await
+        let mut unsealed = self.unsealed_candidates(&rows);
+        unsealed.extend(self.roll_if_due(bot, &rows, now).await?);
+        Ok(unsealed)
     }
 
     /// The `/topic` command in `chat_id` (docs/design/workspace-segments.md

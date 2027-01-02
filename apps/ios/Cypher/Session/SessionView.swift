@@ -1013,7 +1013,7 @@ struct SessionView: View {
     private func workspaceToolbar(_ chat: Chat, bot: Bot) -> some ToolbarContent {
         ToolbarItem(placement: .principal) {
             let topicContext = model.data?.topicContext(chatId: chat.id, botId: bot.id)
-            let openCount = model.data?.allOpenTopics(of: bot.id).count ?? 0
+            let openCount = model.visibleAllOpenTopics(of: bot.id).count
             WorkspaceTitle(
                 bot: bot, device: model.deviceName(bot.hostDeviceId),
                 encryption: model.headerEncryptionBadge(for: chat),
@@ -1104,7 +1104,7 @@ struct SessionView: View {
     /// workspaces to the center canvas. On phones, pushes onto this path.
     private func openChat(_ id: String) {
         if let bot = workspaceBot,
-            model.data?.allOpenTopics(of: bot.id).contains(where: { $0.chatId == id }) == true
+            model.visibleAllOpenTopics(of: bot.id).contains(where: { $0.chatId == id })
         {
             model.selectWorkspaceTopic(botId: bot.id, chatId: id)
             boardSheet = nil

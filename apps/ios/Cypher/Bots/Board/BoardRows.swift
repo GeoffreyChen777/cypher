@@ -298,6 +298,19 @@ final class BotActionRunner {
             }
         }
     }
+
+    /// Run an optimistic action concurrently without blocking on `busy` so rapid
+    /// sequential actions (e.g. archiving multiple topics) are never dropped,
+    /// while still surfacing errors through the standard alert.
+    func runConcurrent(_ action: @escaping @MainActor () async throws -> Void) {
+        Task {
+            do {
+                try await action()
+            } catch {
+                self.error = (error as? BotActionError)?.message ?? error.localizedDescription
+            }
+        }
+    }
 }
 
 extension View {

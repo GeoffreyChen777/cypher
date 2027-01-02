@@ -1392,7 +1392,7 @@ private struct WorkspaceTopicPreloadBridge: View {
 
     private var preloadKey: String {
         guard let botId else { return "" }
-        let openIds = model.data?.allOpenTopics(of: botId).map(\.chatId).sorted() ?? []
+        let openIds = model.visibleAllOpenTopics(of: botId).map(\.chatId).sorted()
         return "\(botId)|\(openIds.joined(separator: ","))"
     }
 

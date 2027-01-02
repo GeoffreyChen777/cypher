@@ -293,7 +293,7 @@ extension AppModel {
     }
 
     private func openTopicChatsToWarm(for bot: Bot, in data: any WorkspaceData) -> [Chat] {
-        let openTopics = data.openTopics(of: bot, primaryChat: focusedTopicChatId(for: bot))
+        let openTopics = visibleOpenTopics(of: bot, primaryChat: focusedTopicChatId(for: bot))
         var chats: [Chat] = []
         var seen: Set<String> = []
         for topic in openTopics.prefix(openTopicsSoftCap) {

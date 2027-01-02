@@ -108,7 +108,10 @@ impl Bots {
     }
 
     /// Settle the running pass, else start the next one that's due.
+    /// Serialized by `topics.passes_run` (not `topics.run`) so slow doc syncs
+    /// or pass-chat interrupts never block manual topic open/archive RPCs.
     pub(super) async fn tend_passes(&self, now: i64) -> Result<(), EngineError> {
+        let _passes = self.inner.topics.passes_run.lock().await;
         let ws = &self.inner.workspace;
         let me = ws.device_id().to_string();
         let rows: Vec<BotSegment> = ws
