@@ -163,5 +163,41 @@ final class ToolCatalogueTests: XCTestCase {
         XCTAssertEqual(waitCall.chipDetail, "PR #186 CI")
         XCTAssertEqual(waitCall.chipSymbol, "hourglass")
         XCTAssertFalse(waitCall.chipDetailIsCode)
+        XCTAssertTrue(waitCall.isWaitTool)
+        XCTAssertEqual(
+            RenderToolCall.parseWaitLiveProgress("Waiting · PR #186 CI · 1m 20s (check #8)\nbuild pending"),
+            "1m 20s · check #8")
+        XCTAssertEqual(
+            RenderToolCall.parseWaitLiveProgress("Waiting · a · b · 12s (check #1)"),
+            "12s · check #1")
+        XCTAssertNil(RenderToolCall.parseWaitLiveProgress("random stdout"))
+        XCTAssertNil(RenderToolCall.parseWaitLiveProgress("Waiting · x · 12s (check #0)"))
+        XCTAssertNil(RenderToolCall.parseWaitLiveProgress("Waiting · x · secret_token (check #2)"))
+
+        var liveWait = waitCall
+        liveWait.progress = "Waiting · PR #186 CI · 10s (check #1)\npending"
+        let liveItem = ToolItem(id: "w1", call: liveWait, isError: false, resolved: false)
+        XCTAssertEqual(liveItem.liveProgress, "10s · check #1")
+        let doneItem = ToolItem(id: "w1", call: liveWait, isError: false, resolved: true)
+        XCTAssertNil(doneItem.liveProgress)
+
+        var liveWait2 = waitCall
+        liveWait2.progress = "Waiting · PR #186 CI · 20s (check #2)\nrunning"
+        let rowsFor = { (call: RenderToolCall, status: MessageStatus, resolved: Bool) -> [TranscriptRow] in
+            let entry = MessageEntry.fixture(
+                "m1",
+                parts: [.tool(id: "w1", call: call, isError: false, resolved: resolved)],
+                status: status)
+            return buildRows([entry])
+        }
+        let rows1 = rowsFor(liveWait, .streaming, false)
+        let rows2 = rowsFor(liveWait2, .streaming, false)
+        XCTAssertNotEqual(rows1.first?.version, rows2.first?.version)
+        let abortedRows = rowsFor(liveWait2, .aborted, false)
+        if case .toolGroup(let tools, _) = abortedRows.first?.kind {
+            XCTAssertNil(tools.first?.liveProgress)
+        } else {
+            XCTFail("expected toolGroup row")
+        }
     }
 }

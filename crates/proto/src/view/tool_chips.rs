@@ -926,6 +926,40 @@ pub(super) fn capitalize_joined(segments: &[String]) -> String {
     summary
 }
 
+/// Whether a tool call resolves to the `wait` catalogue row (bare `wait`,
+/// `mcp__cypher__wait`, `mcp_cypher_wait`, or `mcp_cypher-antigravity_cypher_wait`).
+pub fn is_wait_tool(call: &crate::ToolCall) -> bool {
+    super::tool_display(call).row == Some("wait")
+}
+
+/// Compact, privacy-safe right-hand live progress text for an in-flight `wait`
+/// chip (`"<elapsed> · check #<N>"`), parsed from `pi-runtime/tools/wait.ts`'s
+/// `Waiting · <label> · <elapsed> (check #<N>)` progress header. Arbitrary
+/// output lines (which follow on subsequent lines) never enter the chip header.
+pub fn wait_live_progress(raw: &str) -> Option<String> {
+    let head = raw.lines().next()?.trim();
+    if head.len() > 240 {
+        return None;
+    }
+    let rest = head.strip_prefix("Waiting · ")?;
+    let (_, status) = rest.rsplit_once(" · ")?;
+    let (elapsed, check_part) = status.split_once(" (check #")?;
+    let check_digits = check_part.strip_suffix(')')?;
+    if elapsed.is_empty()
+        || elapsed.len() > 24
+        || !elapsed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b's' | b'm' | b'h' | b' '))
+    {
+        return None;
+    }
+    let checks: u64 = check_digits.parse().ok()?;
+    if checks == 0 {
+        return None;
+    }
+    Some(format!("{elapsed} · check #{checks}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1719,6 +1753,29 @@ mod tests {
         assert_eq!(
             tool_group_summary(&[(bare, false), (plugin_prefixed, false)]),
             "Waited 2 times"
+        );
+        assert!(is_wait_tool(&bot_call("wait", serde_json::json!({}))));
+        assert!(is_wait_tool(&bot_call(
+            "mcp_cypher-antigravity_cypher_wait",
+            serde_json::json!({})
+        )));
+        assert!(!is_wait_tool(&ToolCall::Exec {
+            command: "sleep 5".into()
+        }));
+
+        assert_eq!(
+            wait_live_progress("Waiting · PR #186 CI · 1m 20s (check #8)\nbuild pending"),
+            Some("1m 20s · check #8".to_string())
+        );
+        assert_eq!(
+            wait_live_progress("Waiting · a · b · 12s (check #1)"),
+            Some("12s · check #1".to_string())
+        );
+        assert_eq!(wait_live_progress("random stdout line"), None);
+        assert_eq!(wait_live_progress("Waiting · x · 12s (check #0)"), None);
+        assert_eq!(
+            wait_live_progress("Waiting · x · secret_token (check #2)"),
+            None
         );
     }
 }

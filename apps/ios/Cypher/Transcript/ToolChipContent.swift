@@ -17,6 +17,42 @@ extension RenderToolCall {
 
     var isScript: Bool { tag == "unknown" && string("name") == Self.codemodeTool }
     var isToolSearch: Bool { tag == "unknown" && string("name") == Self.toolSearchTool }
+    var isWaitTool: Bool { toolDisplay.row == "wait" }
+
+    /// Compact, privacy-safe right-hand live progress text for an in-flight
+    /// `wait` chip (`"<elapsed> · check #<N>"`), matching `tool_chips.rs`
+    /// `wait_live_progress`.
+    var waitLiveProgress: String? {
+        guard isWaitTool else { return nil }
+        return Self.parseWaitLiveProgress(progress)
+    }
+
+    static func parseWaitLiveProgress(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let firstLine =
+            raw.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        guard !firstLine.isEmpty, firstLine.utf8.count <= 240 else { return nil }
+        let prefix = "Waiting · "
+        guard firstLine.hasPrefix(prefix) else { return nil }
+        let rest = firstLine.dropFirst(prefix.count)
+        guard let sep = rest.range(of: " · ", options: .backwards) else { return nil }
+        let status = rest[sep.upperBound...]
+        guard let checkSep = status.range(of: " (check #"), status.hasSuffix(")") else { return nil }
+        let elapsed = String(status[..<checkSep.lowerBound])
+        let checkDigits = String(status[checkSep.upperBound..<status.index(before: status.endIndex)])
+        guard !elapsed.isEmpty, elapsed.utf8.count <= 24,
+            elapsed.utf8.allSatisfy({ b in
+                (b >= 0x30 && b <= 0x39)
+                    || b == UInt8(ascii: "s")
+                    || b == UInt8(ascii: "m")
+                    || b == UInt8(ascii: "h")
+                    || b == UInt8(ascii: " ")
+            }),
+            let checks = UInt64(checkDigits), checks > 0
+        else { return nil }
+        return "\(elapsed) · check #\(checks)"
+    }
 
     /// The script of a codemode call, when the transcript kept it.
     var script: String? { isScript ? (inputString("code") ?? string("code")) : nil }

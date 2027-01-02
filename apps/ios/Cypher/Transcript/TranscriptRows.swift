@@ -114,6 +114,12 @@ struct ToolItem: Hashable {
         ToolSummary.row(permission?.outcome)?.held ?? false
     }
 
+    /// Compact live progress text shown on the right of a collapsed in-flight
+    /// `wait` chip (cleared once the tool resolves).
+    var liveProgress: String? {
+        resolved ? nil : call.waitLiveProgress
+    }
+
     var status: ToolStatus {
         if held { return .held }
         if isError { return .failed }
@@ -702,9 +708,13 @@ enum TranscriptRowBuilder {
                 // Nothing is appended until the group flushes, so the run's
                 // rows start here.
                 openRun(partId)
+                var itemCall = call
+                if !streaming, itemCall.isWaitTool {
+                    itemCall.progress = nil
+                }
                 pendingTools.append(
                     ToolItem(
-                        id: partId, call: call, isError: failed, resolved: resolved,
+                        id: partId, call: itemCall, isError: failed, resolved: resolved,
                         permission: fold.permission(id: partId, call: call, isError: isError, resolved: resolved),
                         blockedFirst: fold.retries.contains(partId)))
                 if ix == lastPartIx { flushTools(lastIx: ix) }
@@ -1133,6 +1143,17 @@ enum TranscriptRowBuilder {
                     hash ^= UInt64(byte)
                     hash = hash &* 0x100_0000_01b3
                 }
+            }
+            if let liveProgress = tool.liveProgress {
+                hash ^= 1
+                hash = hash &* 0x100_0000_01b3
+                for byte in liveProgress.utf8 {
+                    hash ^= UInt64(byte)
+                    hash = hash &* 0x100_0000_01b3
+                }
+            } else {
+                hash ^= 0
+                hash = hash &* 0x100_0000_01b3
             }
         }
         return hash << 3
