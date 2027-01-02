@@ -129,16 +129,6 @@ pub fn tools_for(marker: &cypher_proto::BotChat, bot: Option<&Bot>) -> Vec<Strin
             .chain(network::network_tools(marker, bot))
             .chain(owner_chat.into_iter().flatten().copied())
             .chain(asks)
-            // Decisions (docs/design/workspace-segments.md §6): the
-            // workspace's own chat only.
-            .chain(
-                marker
-                    .is_owner_chat()
-                    .then_some(cypher_proto::BOT_DECISION_TOOLS.as_slice())
-                    .into_iter()
-                    .flatten()
-                    .copied(),
-            )
         {
             if !tools.iter().any(|t| t == tool) {
                 tools.push(tool.to_string());
@@ -386,6 +376,43 @@ mod tests {
                 .iter()
                 .any(|t| OWNER_CHAT_TOOLS.contains(&t.as_str()))
         );
+    }
+
+    #[test]
+    fn retired_decision_tools_are_never_offered() {
+        let bot = bot_row();
+        for marker in [
+            BotChat::owner("b1"),
+            BotChat::thread(
+                "b1",
+                BotOrigin::Owner,
+                BotThread::Work {
+                    work_id: "w1".into(),
+                },
+            ),
+            BotChat::thread(
+                "b1",
+                BotOrigin::Routine,
+                BotThread::Routine {
+                    routine_id: "r1".into(),
+                },
+            ),
+            BotChat::thread(
+                "b1",
+                BotOrigin::Peer,
+                BotThread::Peer {
+                    connection_id: "cn".into(),
+                },
+            ),
+        ] {
+            let tools = tools_for(&marker, Some(&bot));
+            for retired in cypher_proto::BOT_DECISION_TOOLS {
+                assert!(
+                    !tools.iter().any(|t| t == retired),
+                    "retired tool {retired} must not be exposed to {marker:?}: {tools:?}"
+                );
+            }
+        }
     }
 
     #[test]

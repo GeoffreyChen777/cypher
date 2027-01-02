@@ -160,7 +160,7 @@ enum WorkspaceBoardCard: String, CaseIterable, Hashable, Sendable {
         isScopedRoutine: (String) -> Bool = { _ in false }
     ) -> WorkspaceBoardCard? {
         switch page {
-        case .overview, .decisions, .memory, .memoryFile:
+        case .overview, .memory, .memoryFile:
             return nil
         case .topic, .history:
             return .history

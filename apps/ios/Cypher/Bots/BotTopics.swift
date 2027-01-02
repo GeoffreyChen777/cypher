@@ -804,9 +804,8 @@ enum TopicDates {
     }
 }
 
-/// An earlier topic's card, as drawn: at rest its date and title, two lines
-/// of its summary and the owner's decisions themselves; expanded, the whole
-/// summary, each decision's words and the forensic detail line.
+/// An earlier topic's card, as drawn: at rest its date and title and two lines
+/// of its summary; expanded, the whole summary and the forensic detail line.
 struct TopicCardModel: Hashable, Identifiable, Sendable {
     var segment: BotSegment
     /// The topic's span, as the history search lists it.
@@ -815,19 +814,13 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
     var size: String?
     /// The card's one date: "5 Dec", "5 Dec 2025" in another year.
     var date: String
-    /// "14 messages · 23:20–23:40 · 1 decision": the expanded card's line.
+    /// "14 messages · 23:20–23:40": the expanded card's line.
     var detail: String
-    /// The topic's active decisions, oldest first — all of them.
-    var decisionRows: [TopicDecision]
     /// Non-empty trimmed summary, computed once on init.
     var summary: String?
     /// Whether the card's own text reads as Chinese (`topicTextIsChinese` of
-    /// its title, summary and decisions), computed once on init.
+    /// its title and summary), computed once on init.
     var chinese: Bool
-    /// A resting card's last line: "5 decisions · open to read", "5 项决定 ·
-    /// 展开查看"; nil with no decisions (bot_topics.rs `topic_card_count_line`).
-    /// The decisions themselves are the open card's.
-    var countLine: String?
 
     var id: String { segment.id }
     var title: String { segment.cardTitle }
@@ -835,8 +828,6 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
     /// What it says in place of a summary it doesn't have yet.
     var summaryNote: String? { segment.summaryNote }
     var fallback: Bool { segment.summaryState == .fallback }
-    /// How many decisions the topic stands for.
-    var decisions: Int { decisionRows.count }
 
     /// The summary as the resting card's abstract, on a card whose lines
     /// hold `cols` columns (`TopicLimits.abstractCols(width:fontPx:)`), and
@@ -856,17 +847,7 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
     }
 
     init(
-        _ segment: BotSegment, decisions: [TopicDecision], now: Int64 = TopicDates.now,
-        zone: TimeZone = .current
-    ) {
-        let filtered = Topics.cardDecisions(decisions, of: segment.botId, segmentId: segment.id)
-        self.init(segment, cardDecisions: filtered, now: now, zone: zone)
-    }
-
-    /// Builds a card from decisions already filtered and ordered for
-    /// `(segment.botId, segment.id)` (used by `Topics.lead` in O(S + D)).
-    init(
-        _ segment: BotSegment, cardDecisions: [TopicDecision], now: Int64 = TopicDates.now,
+        _ segment: BotSegment, now: Int64 = TopicDates.now,
         zone: TimeZone = .current
     ) {
         self.segment = segment
@@ -874,13 +855,10 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
             first: segment.firstAt ?? segment.openedAt, last: segment.lastAt ?? segment.closedAt, zone: zone)
         size = topicMessagesLabel(segment.entries)
         date = TopicDates.card(at: segment.firstAt ?? segment.openedAt, now: now, zone: zone)
-        decisionRows = cardDecisions
-        detail = topicCardDetail(segment, decisions: cardDecisions.count, zone: zone)
+        detail = topicCardDetail(segment, decisions: 0, zone: zone)
         summary = segment.summary.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-        let all = ([segment.cardTitle, segment.summary ?? ""] + cardDecisions.map(\.shownText)).joined(separator: "\n")
-        let isChinese = topicTextIsChinese(all)
-        chinese = isChinese
-        countLine = topicCardCountLine(cardDecisions.count, chinese: isChinese)
+        let all = [segment.cardTitle, segment.summary ?? ""].joined(separator: "\n")
+        chinese = topicTextIsChinese(all)
     }
 }
 
@@ -910,11 +888,11 @@ enum TopicLeadItem: Hashable, Identifiable, Sendable {
 }
 
 extension Topics {
-    /// The timeline without its current transcript, as models (O(S + D)).
+    /// The timeline without its current transcript, as models.
     /// `currentPost` is the current doc's opening post (time and reason),
     /// which names the last divider while its row is on its way.
     static func lead(
-        botId: String, chatId: String, segments all: [BotSegment], decisions: [TopicDecision],
+        botId: String, chatId: String, segments all: [BotSegment],
         currentPost: (at: Int64, reason: SegmentReason)? = nil, zone: TimeZone = .current,
         now: Int64 = TopicDates.now
     ) -> [TopicLeadItem] {
@@ -934,14 +912,6 @@ extension Topics {
             return fallbackPrevious
         }
 
-        var decisionsBySegment: [String: [TopicDecision]] = [:]
-        for decision in decisions where decision.botId == botId && decision.isActive {
-            decisionsBySegment[decision.segmentId, default: []].append(decision)
-        }
-        for key in decisionsBySegment.keys {
-            decisionsBySegment[key]?.sort { $0.at != $1.at ? $0.at < $1.at : $0.id < $1.id }
-        }
-
         var items: [TopicLeadItem] = []
         items.reserveCapacity(cards.count * 2)
         for (index, card) in cards.enumerated() {
@@ -952,8 +922,7 @@ extension Topics {
                             id: card.id, botId: botId, row: card, previous: previous(card.id),
                             currentPost: nil, zone: zone)))
             }
-            let cardDecisions = decisionsBySegment[card.id] ?? []
-            items.append(.card(TopicCardModel(card, cardDecisions: cardDecisions, now: now, zone: zone)))
+            items.append(.card(TopicCardModel(card, now: now, zone: zone)))
         }
         let currentRow = indexById[chatId].map { mine[$0] }
         items.append(
@@ -969,7 +938,7 @@ extension Topics {
     /// switching between open parallel topics appends only the single trailing
     /// divider in O(1).
     static func archivedLeadPrefix(
-        botId: String, segments all: [BotSegment], decisions: [TopicDecision],
+        botId: String, segments all: [BotSegment],
         zone: TimeZone = .current, now: Int64 = TopicDates.now
     ) -> (mine: [BotSegment], indexById: [String: Int], archivedIds: Set<String>, items: [TopicLeadItem]) {
         let mine = segments(all, of: botId)
@@ -979,13 +948,6 @@ extension Topics {
         var indexById: [String: Int] = Dictionary(minimumCapacity: mine.count)
         for (index, segment) in mine.enumerated() where indexById[segment.id] == nil {
             indexById[segment.id] = index
-        }
-        var decisionsBySegment: [String: [TopicDecision]] = [:]
-        for decision in decisions where decision.botId == botId && decision.isActive {
-            decisionsBySegment[decision.segmentId, default: []].append(decision)
-        }
-        for key in decisionsBySegment.keys {
-            decisionsBySegment[key]?.sort { $0.at != $1.at ? $0.at < $1.at : $0.id < $1.id }
         }
 
         var items: [TopicLeadItem] = []
@@ -1001,8 +963,7 @@ extension Topics {
                             id: card.id, botId: botId, row: card, previous: prev,
                             currentPost: nil, zone: zone)))
             }
-            let cardDecisions = decisionsBySegment[card.id] ?? []
-            items.append(.card(TopicCardModel(card, cardDecisions: cardDecisions, now: now, zone: zone)))
+            items.append(.card(TopicCardModel(card, now: now, zone: zone)))
         }
         return (mine, indexById, archivedIds, items)
     }
@@ -1284,43 +1245,5 @@ struct TopicHitGroup: Hashable, Identifiable, Sendable {
             let text = "\(segment.title ?? "") \(segment.summary ?? "")".lowercased()
             return words.allSatisfy { text.contains($0) }
         }.reversed()
-    }
-}
-
-// MARK: - Decisions page
-
-/// What the Decisions page lists: active decisions newest first (each with
-/// the ones it replaced), and the undone ones, latest undo first.
-struct DecisionsPageModel: Hashable, Sendable {
-    struct Item: Hashable, Identifiable, Sendable {
-        var decision: TopicDecision
-        var replaced: [TopicDecision]
-        var id: String { decision.id }
-    }
-
-    var active: [Item]
-    var undone: [TopicDecision]
-
-    init(_ decisions: [TopicDecision], botId: String, segmentId: String? = nil) {
-        let inScope = { (d: TopicDecision) in segmentId == nil || d.segmentId == segmentId }
-        active = Topics.activeDecisions(decisions, of: botId).filter(inScope).map { decision in
-            Item(
-                decision: decision,
-                replaced: decisions.filter { $0.botId == botId && $0.supersededBy == decision.id })
-        }
-        undone = decisions.filter { $0.botId == botId && $0.undoneAt != nil && inScope($0) }
-            .sorted { ($0.undoneAt ?? 0, $1.id) > ($1.undoneAt ?? 0, $0.id) }
-    }
-
-    var isEmpty: Bool { active.isEmpty && undone.isEmpty }
-
-    /// Why an edit can't go, nil when it can: 1–300 characters.
-    static func editError(_ text: String) -> String? {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty { return "A decision needs some words. Undo it instead." }
-        if text.count > TopicLimits.decisionTextMax {
-            return "Keep it under \(TopicLimits.decisionTextMax) characters."
-        }
-        return nil
     }
 }

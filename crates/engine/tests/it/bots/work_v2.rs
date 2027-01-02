@@ -614,7 +614,8 @@ async fn delegate_work_full_lifecycle_worktree_completion_and_topic_notice() {
     );
 
     // Verify the worker run received NO BotRunEnv (zero workspace tools) and its prompt
-    // included (a) task brief, (b) active Decisions, and (c) bounded topic context up to m-3.
+    // included (a) task brief and (b) bounded topic context up to m-3, without injecting
+    // retired workspace Decisions.
     let (worker_req, worker_bot_env) = {
         let runs = rig.runs.lock().unwrap();
         runs.iter()
@@ -634,9 +635,16 @@ async fn delegate_work_full_lifecycle_worktree_completion_and_topic_notice() {
         worker_req.prompt
     );
     assert!(
-        worker_req
+        !worker_req
             .prompt
             .contains("Always use banker's rounding for invoice cents"),
+        "retired workspace decisions must not be injected into delegate brief: {}",
+        worker_req.prompt
+    );
+    assert!(
+        !worker_req
+            .prompt
+            .contains("Relevant active workspace decisions"),
         "{}",
         worker_req.prompt
     );
@@ -1778,7 +1786,11 @@ async fn orchestrate_context_anchor_and_read_history_isolation() {
         "{brief_prompt}"
     );
     assert!(
-        brief_prompt.contains("Keep dual-write enabled for 48 hours"),
+        !brief_prompt.contains("Keep dual-write enabled for 48 hours"),
+        "retired workspace decisions must not be injected into plan brief: {brief_prompt}"
+    );
+    assert!(
+        !brief_prompt.contains("Active workspace decisions"),
         "{brief_prompt}"
     );
     assert!(

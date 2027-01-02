@@ -68,6 +68,40 @@ pub struct Memory {
     inner: Arc<Inner>,
 }
 
+/// Weak handle to [`Memory`] stored on [`Bots`] so topic digests and Turn 1
+/// recall can read visible memory stores without forming an `Arc` cycle.
+#[derive(Clone)]
+pub(crate) struct WeakMemory(std::sync::Weak<Inner>);
+
+impl WeakMemory {
+    pub(crate) fn upgrade(&self) -> Option<Memory> {
+        self.0.upgrade().map(|inner| Memory { inner })
+    }
+}
+
+/// Snapshot of one visible store's `/MEMORY.md` for cross-topic incremental sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MemoryIndexState {
+    /// Virtual path, e.g. `"/workspace/MEMORY.md"`.
+    pub display_path: String,
+    /// Content fingerprint (SHA-256 hex), empty when absent or blank.
+    pub fingerprint: String,
+    /// Latest non-undone change summary on `/MEMORY.md`, if recorded.
+    pub change_summary: Option<String>,
+}
+
+/// One non-`MEMORY.md` file in a store visible to a workspace topic, used by
+/// Turn 1 local relevance recall.
+#[derive(Debug, Clone)]
+pub(crate) struct MemorySubfile {
+    /// Full virtual path, e.g. `"/workspace/testing.md"`.
+    pub display_path: String,
+    /// File text.
+    pub text: String,
+    /// Epoch ms when last updated.
+    pub updated_at: i64,
+}
+
 struct Inner {
     workspace: WorkspaceHost,
     doc_host: DocHost,
@@ -122,7 +156,7 @@ struct Planned {
 impl Memory {
     pub fn new(workspace: WorkspaceHost, doc_host: DocHost, bots: Bots, root: PathBuf) -> Self {
         let user_key = user_key(workspace.org_id(), workspace.user_id());
-        Self {
+        let memory = Self {
             inner: Arc::new(Inner {
                 workspace,
                 doc_host,
@@ -138,7 +172,72 @@ impl Memory {
                 cancel: Default::default(),
                 tasks: Default::default(),
             }),
+        };
+        memory.inner.bots.attach_memory(memory.downgrade());
+        memory
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakMemory {
+        WeakMemory(Arc::downgrade(&self.inner))
+    }
+
+    /// Snapshot every visible non-archive store's `/MEMORY.md` for a workspace
+    /// owner topic (used by digest open-time capture and per-turn incremental
+    /// change detection).
+    pub(crate) fn workspace_index_states(&self, bot: &cypher_proto::Bot) -> Vec<MemoryIndexState> {
+        self.workspace_roots(bot)
+            .into_iter()
+            .map(|root| {
+                let display_path = format!("{}{}", root.path, MEMORY_INDEX);
+                let store_id = self.store_id(&root.scope);
+                let (fingerprint, change_summary) = match self.open(&store_id).ok().flatten() {
+                    Some(handle) => {
+                        let store = StoreDoc::new(handle.doc().doc());
+                        let text = store.file(MEMORY_INDEX).map(|f| f.text).unwrap_or_default();
+                        let fingerprint = if text.trim().is_empty() {
+                            String::new()
+                        } else {
+                            text_fingerprint(&text)
+                        };
+                        let summary = store
+                            .changes()
+                            .into_iter()
+                            .find(|c| !c.undone && c.path == MEMORY_INDEX)
+                            .map(|c| c.summary.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        (fingerprint, summary)
+                    }
+                    None => (String::new(), None),
+                };
+                MemoryIndexState {
+                    display_path,
+                    fingerprint,
+                    change_summary,
+                }
+            })
+            .collect()
+    }
+
+    /// Read all non-`MEMORY.md` files across non-archive stores visible to a
+    /// workspace owner topic (used by Turn 1 high-threshold local recall).
+    pub(crate) fn workspace_subfiles(&self, bot: &cypher_proto::Bot) -> Vec<MemorySubfile> {
+        let mut out = Vec::new();
+        for root in self.workspace_roots(bot) {
+            let Ok(files) = self.read_files(&root) else {
+                continue;
+            };
+            for file in files {
+                if file.path == MEMORY_INDEX || file.text.trim().is_empty() {
+                    continue;
+                }
+                out.push(MemorySubfile {
+                    display_path: format!("{}{}", root.path, file.path),
+                    text: file.text,
+                    updated_at: file.updated_at,
+                });
+            }
         }
+        out
     }
 
     /// The installed Pi Runtime, for subagent profiles' `memory:`.
@@ -1574,6 +1673,18 @@ fn line_summary(old: &str, new: &str) -> String {
         (a, r) if a == r => format!("Changed {}", n(a, "")),
         (a, r) => format!("Added {}, removed {r}", n(a, "")),
     }
+}
+
+fn text_fingerprint(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Files listed in prompts and views: path and size.

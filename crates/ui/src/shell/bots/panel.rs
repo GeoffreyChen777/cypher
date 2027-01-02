@@ -51,8 +51,6 @@ pub(in crate::shell) enum PanelItem {
     Topic(String),
     /// The search over every topic of the workspace chat.
     History,
-    /// What the owner decided; `Some` narrows it to one topic's.
-    Decisions(Option<String>),
 }
 
 impl PanelItem {
@@ -72,11 +70,7 @@ impl PanelItem {
     pub(in crate::shell) fn is_global_sheet(&self) -> bool {
         matches!(
             self,
-            Self::History
-                | Self::Decisions(_)
-                | Self::Activity
-                | Self::Connection(_)
-                | Self::Invite
+            Self::History | Self::Activity | Self::Connection(_) | Self::Invite
         )
     }
 }
@@ -220,9 +214,6 @@ impl Shell {
             _ => self.board.peeks.clear(),
         }
         self.prune_topic_peeks();
-        if !matches!(self.board.panel, Some(PanelItem::Decisions(_))) {
-            self.board.topics.decisions.editing = None;
-        }
         if !matches!(self.board.panel, Some(PanelItem::Review(_))) {
             self.board.review = None;
         }
@@ -383,9 +374,9 @@ impl Shell {
         self.sync_panel_session(cx);
     }
 
-    /// Centered wide Workspace sheet for global views (`History`, `Decisions`,
-    /// `Activity`, `Connections` / `Invite`), floating cleanly above the
-    /// Botboard without disturbing open Topic splits or per-Topic docks.
+    /// Centered wide Workspace sheet for global views (`History`, `Activity`,
+    /// `Connections` / `Invite`), floating cleanly above the Botboard without
+    /// disturbing open Topic splits or per-Topic docks.
     pub(super) fn render_workspace_sheet(
         &mut self,
         viewport: gpui::Size<Pixels>,
@@ -475,15 +466,6 @@ impl Shell {
         )
         .on_click(cx.listener(|this, _, _, cx| this.open_history(cx)));
 
-        let decisions_tab = tab_btn(
-            "bot-sheet-tab-decisions",
-            icons::FLAG,
-            "Decisions",
-            matches!(item, PanelItem::Decisions(_)),
-            theme,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.show_panel(PanelItem::Decisions(None), cx)));
-
         let activity_tab = tab_btn(
             "bot-sheet-tab-activity",
             icons::PULSE,
@@ -534,7 +516,6 @@ impl Shell {
             .items_center()
             .gap(px(3.0))
             .child(history_tab)
-            .child(decisions_tab)
             .child(activity_tab)
             .child(connections_tab)
             .child(
@@ -728,9 +709,6 @@ impl Shell {
                 self.render_topic_panel(&bot, segment_id, &theme, cx)?
             }
             PanelItem::History => self.render_history_panel(&bot, &theme, window, cx)?,
-            PanelItem::Decisions(segment) => {
-                self.render_decisions_panel(&bot, segment.as_deref(), &theme, window, cx)?
-            }
         };
         let card_bg = crate::appearance::chat_style::panel_background(
             crate::appearance::chat_style::settings(cx),

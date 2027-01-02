@@ -30,7 +30,7 @@ final class TopicCardSnapshotTests: XCTestCase {
         segment.title = title
         segment.summary = summary
         segment.summaryState = fallback ? .fallback : .done
-        return TopicCardModel(segment, decisions: decisions, now: 1_765_497_600_000, zone: TimeZone(identifier: "UTC")!)
+        return TopicCardModel(segment, now: 1_765_497_600_000, zone: TimeZone(identifier: "UTC")!)
     }
 
     func testRenderCards() throws {

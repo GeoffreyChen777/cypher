@@ -250,7 +250,6 @@ async fn a_workspace_thread_starts_with_the_same_tools_on_claude_as_on_pi() {
                     &cypher_proto::BOT_NETWORK_TOOLS[..],
                     &["codemode", "tool_search", "web_search", "url_context"],
                     &["ask_user"],
-                    &cypher_proto::BOT_DECISION_TOOLS[..],
                 ]
                 .concat()
                 .iter()

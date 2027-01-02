@@ -65,16 +65,14 @@ pub(in crate::shell) fn side_toggle(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::shell) enum WorkspaceToolbarAction {
     History,
-    Decisions,
     Memory,
     Activity,
     Pause,
     Settings,
 }
 
-const WORKSPACE_TOOLBAR_ACTIONS: [WorkspaceToolbarAction; 6] = [
+const WORKSPACE_TOOLBAR_ACTIONS: [WorkspaceToolbarAction; 5] = [
     WorkspaceToolbarAction::History,
-    WorkspaceToolbarAction::Decisions,
     WorkspaceToolbarAction::Memory,
     WorkspaceToolbarAction::Activity,
     WorkspaceToolbarAction::Pause,
@@ -85,7 +83,6 @@ impl WorkspaceToolbarAction {
     fn button_id(self) -> &'static str {
         match self {
             Self::History => "bot-header-history",
-            Self::Decisions => "bot-header-decisions",
             Self::Memory => "bot-header-memory",
             Self::Activity => "bot-header-activity",
             Self::Pause => "bot-header-pause",
@@ -96,7 +93,6 @@ impl WorkspaceToolbarAction {
     fn menu_id(self) -> &'static str {
         match self {
             Self::History => "bot-toolbar-menu-history",
-            Self::Decisions => "bot-toolbar-menu-decisions",
             Self::Memory => "bot-toolbar-menu-memory",
             Self::Activity => "bot-toolbar-menu-activity",
             Self::Pause => "bot-toolbar-menu-pause",
@@ -107,7 +103,6 @@ impl WorkspaceToolbarAction {
     fn glyph(self, paused: bool) -> &'static str {
         match self {
             Self::History => icons::MAGNIFER,
-            Self::Decisions => icons::FLAG,
             Self::Memory => icons::BOOK,
             Self::Activity => icons::PULSE,
             Self::Pause => {
@@ -124,7 +119,6 @@ impl WorkspaceToolbarAction {
     fn tooltip(self, paused: bool) -> &'static str {
         match self {
             Self::History => "Search this workspace's history (⇧⌘F)",
-            Self::Decisions => "Decisions: what you settled",
             Self::Memory => "Workspace memory",
             Self::Activity => "Activity: everything it did",
             Self::Pause => {
@@ -141,7 +135,6 @@ impl WorkspaceToolbarAction {
     fn menu_label(self, paused: bool) -> &'static str {
         match self {
             Self::History => "History",
-            Self::Decisions => "Decisions",
             Self::Memory => "Memory",
             Self::Activity => "Activity",
             Self::Pause => {
@@ -158,7 +151,6 @@ impl WorkspaceToolbarAction {
     fn is_active(self, panel: Option<&PanelItem>, paused: bool) -> bool {
         match self {
             Self::History => matches!(panel, Some(PanelItem::History)),
-            Self::Decisions => matches!(panel, Some(PanelItem::Decisions(_))),
             Self::Memory => false,
             Self::Activity => matches!(panel, Some(PanelItem::Activity)),
             Self::Pause => paused,
@@ -749,7 +741,6 @@ impl Shell {
             matches!(
                 a,
                 WorkspaceToolbarAction::History
-                    | WorkspaceToolbarAction::Decisions
                     | WorkspaceToolbarAction::Memory
                     | WorkspaceToolbarAction::Activity
             )
@@ -829,9 +820,6 @@ impl Shell {
     ) {
         match action {
             WorkspaceToolbarAction::History => self.open_history(cx),
-            WorkspaceToolbarAction::Decisions => {
-                self.open_panel(PanelItem::Decisions(None), cx);
-            }
             WorkspaceToolbarAction::Memory => self.open_memory_settings(
                 cypher_proto::MemoryScope::Workspace {
                     bot_id: bot_id.to_string(),

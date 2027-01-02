@@ -7,7 +7,7 @@
 //   2-level child spine (live/unread Work & topic-scoped Routines).
 // - `工作区底座` (Lower Zone): standing Routines (subtle neutral unread dot),
 //   Projects, Connections, Shortcuts, History (archived Topics w/ executed Work
-//   + Work filter), Decisions, Activity, and Memory.
+//   + Work filter), Activity, and Memory.
 
 import SwiftUI
 
@@ -67,10 +67,6 @@ struct BotOverviewPage: View {
                 shortcutsSection(data, bot)
                 historySection(data, bot)
                 Section {
-                    NavigationLink(value: BotPage.decisions(segmentId: nil)) {
-                        BoardRow(title: "Decisions") { BoardGlyph(symbol: "checkmark.seal") }
-                    }
-                    .accessibilityIdentifier("board-decisions")
                     NavigationLink(value: BotPage.activity) {
                         BoardRow(title: "Activity") { BoardGlyph(symbol: "waveform.path.ecg") }
                     }

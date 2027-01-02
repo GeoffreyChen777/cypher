@@ -161,10 +161,7 @@ pub(super) fn card_of(
         PanelItem::NewRoutine => "schedule",
         // Global Workspace views open from the sidebar header toolbar into the
         // centered sheet, so no sidebar card floats under them.
-        PanelItem::Activity
-        | PanelItem::Topic(_)
-        | PanelItem::History
-        | PanelItem::Decisions(_) => "chat",
+        PanelItem::Activity | PanelItem::Topic(_) | PanelItem::History => "chat",
         PanelItem::Connection(_) | PanelItem::Invite => "network",
         PanelItem::Thread(chat_id) => match thread_kind(chat_id) {
             Some(
@@ -204,8 +201,8 @@ impl Shell {
     ///   top-level card.
     /// - Subtle `zone-div` hairline.
     /// - **Lower Zone (Shared Workspace Base)**: directly visible standing
-    ///   `Routines`, `Projects`, and `Connections` (`History`, `Decisions`,
-    ///   and `Memory` live in the sidebar header Workspace toolbar).
+    ///   `Routines`, `Projects`, and `Connections` (`History` and `Memory`
+    ///   live in the sidebar header Workspace toolbar).
     pub(in crate::shell) fn render_board_sidebar(
         &mut self,
         theme: &Theme,

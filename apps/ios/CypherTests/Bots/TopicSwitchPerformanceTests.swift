@@ -178,7 +178,7 @@ final class TopicSwitchPerformanceTests: XCTestCase {
     // MARK: - Pillar 1: TopicLeadMemo, O(S+D) parity, PreparedTopicAbstract & TopicAbstractCache
 
     func testTopicLeadMemoReusesArchivedPrefixAcrossOpenTopicsAndProvidesO1EquatableContext() throws {
-        let (segments, decisions, openIds) = try makeHeavyTopicFixture(
+        let (segments, _, openIds) = try makeHeavyTopicFixture(
             archivedCount: 55, decisionsPerArchived: 4, openCount: 5)
         let zone = TimeZone(secondsFromGMT: 0)!
         let now: Int64 = 1_760_500_000_000
@@ -189,7 +189,7 @@ final class TopicSwitchPerformanceTests: XCTestCase {
         let expectedDivider1 = try XCTUnwrap(
             Topics.currentDivider(botId: "bot-bench", chatId: openIds[0], segments: segments, zone: zone))
         let first = memo.resolve(
-            botId: "bot-bench", chatId: openIds[0], segments: segments, decisions: decisions,
+            botId: "bot-bench", chatId: openIds[0], segments: segments,
             recordsVersion: 1, zone: zone, now: now)
         XCTAssertEqual(
             first.items, [.divider(expectedDivider1)],
@@ -199,20 +199,18 @@ final class TopicSwitchPerformanceTests: XCTestCase {
 
         // Verify archivedLeadPrefix & precomputed TopicCardModel properties remain intact for History/cards.
         let archivedPrefix = Topics.archivedLeadPrefix(
-            botId: "bot-bench", segments: segments, decisions: decisions, zone: zone, now: now)
+            botId: "bot-bench", segments: segments, zone: zone, now: now)
         let cards = archivedPrefix.items.compactMap { item -> TopicCardModel? in
             if case .card(let card) = item { return card }
             return nil
         }
         XCTAssertEqual(cards.count, 55)
         XCTAssertEqual(cards[0].chinese, false)
-        XCTAssertEqual(cards[0].countLine, "4 decisions · open to read")
         XCTAssertEqual(cards[1].chinese, true)
-        XCTAssertEqual(cards[1].countLine, "4 项决定 · 展开查看")
 
         // Same topic re-evaluated: 0 index rebuilds, 0 lead rebuilds, O(1) equal TopicLeadContext.
         let firstAgain = memo.resolve(
-            botId: "bot-bench", chatId: openIds[0], segments: segments, decisions: decisions,
+            botId: "bot-bench", chatId: openIds[0], segments: segments,
             recordsVersion: 1, zone: zone, now: now)
         XCTAssertEqual(memo.prefixBuilds, 1)
         XCTAssertEqual(memo.leadBuilds, 1)
@@ -227,7 +225,7 @@ final class TopicSwitchPerformanceTests: XCTestCase {
             let expectedDivider = try XCTUnwrap(
                 Topics.currentDivider(botId: "bot-bench", chatId: chatId, segments: segments, zone: zone))
             let got = memo.resolve(
-                botId: "bot-bench", chatId: chatId, segments: segments, decisions: decisions,
+                botId: "bot-bench", chatId: chatId, segments: segments,
                 recordsVersion: 1, zone: zone, now: now)
             XCTAssertEqual(got.items, [.divider(expectedDivider)])
             tokens[chatId] = got.token
@@ -237,7 +235,7 @@ final class TopicSwitchPerformanceTests: XCTestCase {
 
         // Returning to openIds[0] hits the per-chat cache with the exact same cacheToken.
         let returned = memo.resolve(
-            botId: "bot-bench", chatId: openIds[0], segments: segments, decisions: decisions,
+            botId: "bot-bench", chatId: openIds[0], segments: segments,
             recordsVersion: 1, zone: zone, now: now)
         XCTAssertEqual(returned.token, tokens[openIds[0]])
         XCTAssertEqual(memo.prefixBuilds, 1)
@@ -245,7 +243,7 @@ final class TopicSwitchPerformanceTests: XCTestCase {
 
         // Bumping recordsVersion invalidates the prefix and produces a distinct cacheToken.
         let invalidated = memo.resolve(
-            botId: "bot-bench", chatId: openIds[0], segments: segments, decisions: decisions,
+            botId: "bot-bench", chatId: openIds[0], segments: segments,
             recordsVersion: 2, zone: zone, now: now)
         XCTAssertEqual(memo.prefixBuilds, 2)
         XCTAssertNotEqual(invalidated.token, first.token)

@@ -592,6 +592,55 @@ fn the_index_finds_every_word_as_a_substring_within_the_asked_scope() {
 }
 
 #[test]
+fn search_any_supports_chinese_and_english_or_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SearchIndex::new(dir.path().join("bots-index.sqlite"));
+    let chats = [
+        chat("zh", "s1", 3_000),
+        chat("en", "s1", 2_000),
+        chat("other", "s1", 1_000),
+    ];
+    let texts: HashMap<&str, Vec<SessionMessageEntry>> = HashMap::from([
+        (
+            "zh",
+            transcript(&["在计费分支上实现热切 Org 与本地试玩配置"]),
+        ),
+        (
+            "en",
+            transcript(&["RegistryRoom evicts duplicate deviceId connections"]),
+        ),
+        ("other", transcript(&["Unrelated garden notes"])),
+    ]);
+    index
+        .sync(&chats, &HashMap::new(), |id| Ok(texts.get(id).cloned()), 10)
+        .unwrap();
+
+    // Multi-term OR query with both 2-char CJK and 3+ char Latin terms finds matching chats.
+    let zh_hits = index
+        .search_any(
+            &words("计费 热切 nonexistent"),
+            &ids(&["zh", "en", "other"]),
+            50,
+        )
+        .unwrap();
+    assert_eq!(chats_hit(&zh_hits), ["zh"]);
+
+    let en_hits = index
+        .search_any(
+            &words("registryroom deviceid missingterm"),
+            &ids(&["zh", "en", "other"]),
+            50,
+        )
+        .unwrap();
+    assert_eq!(chats_hit(&en_hits), ["en"]);
+    assert!(
+        en_hits.hits[0].score < 0.0,
+        "FTS5 OR hit should carry negative BM25 rank: {:?}",
+        en_hits.hits[0]
+    );
+}
+
+#[test]
 fn the_index_rereads_only_moved_chats_and_drops_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let index = SearchIndex::new(dir.path().join("bots-index.sqlite"));

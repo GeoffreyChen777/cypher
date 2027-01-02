@@ -443,8 +443,14 @@ pub trait TopicsHook: Send + Sync {
     /// Register the new topic `topic_command` agreed to, and wake the host.
     fn topic_requested(&self, chat_id: &str, args: &str, message_id: Option<&str>);
     /// The per-turn block ahead of a Run's prompt in `chat_id` (the message
-    /// `message_id`), when it changed since the last one.
-    fn turn_block(&self, chat_id: &str, message_id: Option<&str>) -> Option<String>;
+    /// `message_id`), when it changed since the last one or carries Turn 1
+    /// local relevance recall for `user_prompt`.
+    fn turn_block(
+        &self,
+        chat_id: &str,
+        message_id: Option<&str>,
+        user_prompt: Option<&str>,
+    ) -> Option<String>;
     /// The frozen block of the system prompt of `chat_id`'s runs.
     fn frozen_block(&self, chat_id: &str) -> Option<String>;
     /// A topic's close pass: its run env.
@@ -1720,7 +1726,9 @@ impl SessionsEngine {
         // without the topics host, where its plans stand.
         if !is_command {
             let block = match self.inner.topics.get() {
-                Some(topics) => topics.turn_block(chat_id, message_id.as_deref()),
+                Some(topics) => {
+                    topics.turn_block(chat_id, message_id.as_deref(), Some(&request.prompt))
+                }
                 None => self.inner.workspace().and_then(|ws| {
                     let chat = ws.chat(chat_id).ok().flatten()?;
                     crate::bots::turn_note(&ws, &chat)

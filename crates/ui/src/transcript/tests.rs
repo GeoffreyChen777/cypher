@@ -3867,3 +3867,124 @@ fn answered_labels_follow_the_shared_cases() {
         );
     }
 }
+
+#[test]
+fn retired_decision_tools_are_silently_hidden_in_transcript_rows() {
+    let decision_part = |id: &str, name: &str, input: serde_json::Value| MessagePart::Tool {
+        id: id.into(),
+        call: ToolCall::Unknown {
+            name: name.into(),
+            input: Some(input),
+        },
+        output: Some("Recorded decision d-1".into()),
+        diff: None,
+        diff_stats: None,
+        output_ref: None,
+        output_bytes: None,
+        diff_ref: None,
+        is_error: false,
+        resolved: true,
+        permission: None,
+        progress: None,
+    };
+
+    // 1. Entry with only retired decision tools yields zero rows and never crashes.
+    let only_decisions = assistant(
+        "m-dec-only",
+        MessageStatus::Complete,
+        vec![
+            decision_part(
+                "t1",
+                "record_decision",
+                serde_json::json!({"decision": "Ship via PR", "quote": "ship via PR"}),
+            ),
+            decision_part("t2", "list_decisions", serde_json::json!({})),
+        ],
+    );
+    assert!(rows_for_entry(&only_decisions, false, &mut parse).is_empty());
+
+    // 2. Mixed with real tools: real tools stay grouped without splitting and
+    //    retired decision tools never appear in chips or summaries.
+    let mixed = assistant(
+        "m-dec-mixed",
+        MessageStatus::Complete,
+        vec![
+            MessagePart::Tool {
+                id: "t-read".into(),
+                call: ToolCall::ReadFile {
+                    path: "README.md".into(),
+                },
+                output: Some("ok".into()),
+                diff: None,
+                diff_stats: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                is_error: false,
+                resolved: true,
+                permission: None,
+                progress: None,
+            },
+            decision_part(
+                "t-rec",
+                "record_decision",
+                serde_json::json!({"decision": "Use Rust", "quote": "use rust"}),
+            ),
+            decision_part(
+                "t-list",
+                "list_decisions",
+                serde_json::json!({"query": "rust"}),
+            ),
+            tool_part("t-exec", "cargo test"),
+        ],
+    );
+    let rows = rows_for_entry(&mixed, false, &mut parse);
+    assert_eq!(rows.len(), 1);
+    let RowKind::ToolGroup { tools, .. } = &rows[0].kind else {
+        panic!("expected single ToolGroup, got row {}", rows[0].id);
+    };
+    assert_eq!(tools.len(), 2);
+    let summary = super::chips::tools_summary(tools, 0);
+    assert!(!summary.to_lowercase().contains("decision"), "{summary}");
+    for tool in tools.iter() {
+        let label = cypher_proto::view::tool_display(&tool.call).label;
+        assert_ne!(label, "Decision recorded");
+        assert_ne!(label, "Checked decisions");
+        assert!(!label.to_lowercase().contains("unknown"));
+    }
+
+    // 3. Mixed with reasoning and prose: thought stays a plain thought (no
+    //    "Recorded a decision" Activity fold) and prose renders cleanly.
+    let with_thought = assistant(
+        "m-dec-thought",
+        MessageStatus::Complete,
+        vec![
+            MessagePart::Reasoning {
+                id: "r1".into(),
+                text: "Checking the request".into(),
+            },
+            decision_part(
+                "t-rec2",
+                "record_decision",
+                serde_json::json!({"decision": "Keep neutral", "quote": "keep neutral"}),
+            ),
+            text_part("p1", "All set."),
+        ],
+    );
+    let rows = rows_for_entry(&with_thought, false, &mut parse);
+    assert!(
+        !rows
+            .iter()
+            .any(|r| matches!(r.kind, RowKind::Activity { .. } | RowKind::ToolGroup { .. })),
+        "retired decision tool must not produce Activity or ToolGroup: {:?}",
+        rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    assert!(
+        rows.iter()
+            .any(|r| matches!(r.kind, RowKind::Thought { .. }))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| matches!(r.kind, RowKind::Markdown { .. }))
+    );
+}

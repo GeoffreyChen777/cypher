@@ -98,7 +98,6 @@ struct NewTopicCanvasData {
     /// rollover so the owner can peek it in the right detail panel.
     prev_archived: Option<(String, String)>,
     archived_count: usize,
-    active_decision_count: usize,
 }
 
 fn new_topic_canvas_data(state: &crate::state::AppState) -> Option<NewTopicCanvasData> {
@@ -180,7 +179,6 @@ fn new_topic_canvas_data(state: &crate::state::AppState) -> Option<NewTopicCanva
         .iter()
         .filter(|s| s.state != cypher_proto::SegmentState::Open)
         .count();
-    let active_decision_count = cypher_proto::active_decisions(&records.decisions, &bot.id).len();
 
     Some(NewTopicCanvasData {
         chat_id: chat_id.to_owned(),
@@ -188,7 +186,6 @@ fn new_topic_canvas_data(state: &crate::state::AppState) -> Option<NewTopicCanva
         split_reason,
         prev_archived,
         archived_count,
-        active_decision_count,
     })
 }
 
@@ -313,14 +310,7 @@ impl Shell {
         };
 
         let digest_open = self.board.new_topic_digest_open.contains(&data.chat_id);
-        let digest_label = if data.active_decision_count > 0 {
-            format!(
-                "What I was handed · {}",
-                cypher_proto::topic_decisions_label(data.active_decision_count)
-            )
-        } else {
-            "What I was handed".to_string()
-        };
+        let digest_label = "What I was handed".to_string();
         let history_label = if data.archived_count > 0 {
             format!("History · {}", data.archived_count)
         } else {

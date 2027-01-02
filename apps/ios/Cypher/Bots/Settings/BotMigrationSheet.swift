@@ -259,7 +259,7 @@ struct BotMigrationSheet: View {
             summaryRow(
                 symbol: "arrow.right.circle",
                 title: "Moves automatically",
-                detail: "Memory, topic history, decisions, shortcuts, routines, and external connections.")
+                detail: "Memory, topic history, shortcuts, routines, and external connections.")
             summaryRow(
                 symbol: "folder",
                 title: "Starts fresh or stays behind",

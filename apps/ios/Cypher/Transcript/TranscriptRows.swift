@@ -650,6 +650,13 @@ enum TranscriptRowBuilder {
                     if ix == lastPartIx { flushTools(lastIx: ix) }
                     continue
                 }
+                // Retired workspace decision tools render nothing and split
+                // nothing so historical chats show zero decision chips or
+                // activity mentions while parsing stays lossless.
+                if call.botToolKind == .recordDecision || call.botToolKind == .listDecisions {
+                    if ix == lastPartIx { flushTools(lastIx: ix) }
+                    continue
+                }
                 // A workspace's plan and a held memory write are cards. A
                 // refused plan call stays a chip.
                 if let kind = call.botToolKind {

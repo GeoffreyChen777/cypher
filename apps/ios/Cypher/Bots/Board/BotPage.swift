@@ -37,9 +37,6 @@ enum BotPage: Hashable, Sendable {
     /// id): what a routine's run wrote, or how a plan ended once its record
     /// is gone.
     case post(entryId: String)
-    /// What the owner decided (docs/design/workspace-segments.md §6.4); a
-    /// topic id narrows it to that topic's.
-    case decisions(segmentId: String?)
     /// An earlier topic's conversation, read-only, landing on `entryId`.
     case topic(String, entryId: String? = nil)
     /// Archived topics & work history search.
@@ -63,8 +60,9 @@ enum BotPage: Hashable, Sendable {
     /// `routine-form[:<id>]`, `projects`, `project:<spaceId>`, `activity`,
     /// `connections`, `connection:<id>`, `exchange:<id>`, `connect`,
     /// `memory[:you|:project:<spaceId>]` (the workspace's own by default),
-    /// `memory-file:<path>` (in the workspace's memory), `post:<entryId>`,
-    /// `decisions[:<topicId>]` and `topic:<topicId>`.
+    /// `memory-file:<path>` (in the workspace's memory), `post:<entryId>`
+    /// and `topic:<topicId>`. Legacy `decisions[:<topicId>]` specs fall back
+    /// silently to `.overview`.
     /// Takes the whole sheet value, `board:` included.
     init?(launchSpec: String, botId: String) {
         guard launchSpec.hasPrefix("board:") else { return nil }
@@ -99,7 +97,8 @@ enum BotPage: Hashable, Sendable {
         case ("post", let id?):
             // An entry id holds no colon of its own, but take the rest anyway.
             self = .post(entryId: rest.map { "\(id):\($0)" } ?? id)
-        case ("decisions", let id): self = .decisions(segmentId: id)
+        // Legacy deep links to the retired Decisions page fall back quietly to overview.
+        case ("decisions", _): self = .overview
         case ("topic", let id?):
             // A legacy range's id holds a colon of its own (`<chatId>:<n>`).
             self = .topic(rest.map { "\(id):\($0)" } ?? id)

@@ -856,6 +856,19 @@ pub fn rows_for_entry(
     )
 }
 
+/// Retired workspace decision tools (`record_decision`, `list_decisions`):
+/// silently omitted from transcript rows so historical chats never render
+/// decision chips or activity summary mentions, while parsing stays lossless.
+fn is_retired_decision_tool(call: &ToolCall) -> bool {
+    matches!(
+        cypher_proto::view::bot_tool_kind(call),
+        Some(
+            cypher_proto::view::BotToolKind::RecordDecision
+                | cypher_proto::view::BotToolKind::ListDecisions
+        )
+    )
+}
+
 /// Build the block rows of one (already continuation-joined) entry.
 ///
 /// `parse` maps `(part_key, text)` to a block tree — the entity supplies
@@ -908,10 +921,12 @@ pub(super) fn entry_rows(
     let mut run: Option<(usize, String)> = None;
 
     for (part_ix, part) in entry.parts.iter().enumerate() {
-        // A blocked attempt folded into its retry, and an answered prompt
-        // filed under its call, render nothing and split nothing.
+        // A blocked attempt folded into its retry, a retired decision tool,
+        // and an answered prompt filed under its call render nothing and split
+        // nothing.
         match part {
             MessagePart::Tool { id, .. } if fold.folded.contains(id) => continue,
+            MessagePart::Tool { call, .. } if is_retired_decision_tool(call) => continue,
             MessagePart::Input { request_id, .. } if fold.filed.contains(request_id) => continue,
             _ => {}
         }

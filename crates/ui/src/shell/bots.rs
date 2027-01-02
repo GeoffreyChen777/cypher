@@ -19,7 +19,6 @@ mod board;
 mod chat;
 mod choice;
 mod column;
-mod decisions;
 mod dialog;
 pub(super) mod history;
 mod items;
@@ -222,8 +221,8 @@ pub(super) struct BoardUi {
     /// check back into Copy.
     copied: Option<String>,
     copied_reset: Option<Task<()>>,
-    /// The workspace chat's topics: the History panel, the Decisions page,
-    /// a jump waiting for an earlier topic to load ([`topics`]).
+    /// The workspace chat's topics: the History panel and a jump waiting for
+    /// an earlier topic to load ([`topics`]).
     topics: topics::TopicsUi,
     /// Non-fatal warnings returned by the most recent `MigrateBot` call:
     /// `(bot_id, warnings)` shown as a dismissible strip under the workspace

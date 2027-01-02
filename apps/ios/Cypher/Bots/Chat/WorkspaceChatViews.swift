@@ -350,13 +350,11 @@ struct NewTopicCanvasInfo: Equatable, Sendable {
     var splitReason: String?
     var previousArchived: BotSegment?
     var archivedCount: Int
-    var activeDecisionCount: Int
 
     static func make(
         botId: String,
         chatId: String,
         segments all: [BotSegment],
-        decisions: [TopicDecision],
         entries: [MessageEntry]
     ) -> NewTopicCanvasInfo {
         let mine = Topics.segments(all, of: botId)
@@ -404,13 +402,11 @@ struct NewTopicCanvasInfo: Equatable, Sendable {
                 nil
             }
         let archivedCount = mine.filter { $0.state != .open }.count
-        let activeDecisionCount = Topics.activeDecisions(decisions, of: botId).count
 
         return NewTopicCanvasInfo(
             splitReason: splitReason,
             previousArchived: previousArchived,
-            archivedCount: archivedCount,
-            activeDecisionCount: activeDecisionCount)
+            archivedCount: archivedCount)
     }
 }
 
@@ -531,10 +527,7 @@ struct NewTopicCanvasView: View {
     }
 
     private var digestLabel: String {
-        if info.activeDecisionCount > 0 {
-            return "What I was handed · \(topicDecisionsLabel(info.activeDecisionCount))"
-        }
-        return "What I was handed"
+        "What I was handed"
     }
 
     private var historyLabel: String {

@@ -585,7 +585,7 @@ async fn online_idle_migration_preserves_assets_updates_memory_store_and_rolls_t
         .core
         .bots
         .topics_link()
-        .turn_block(&reply.new_chat_id, None)
+        .turn_block(&reply.new_chat_id, None, None)
         .expect("first turn block should include tail turns");
     assert!(
         first_turn.contains("Please ship release 0.4.17 tonight."),

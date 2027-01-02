@@ -173,6 +173,8 @@ struct Inner {
     notices: notice::NoticeState,
     /// The workspace chats' topics (docs/design/workspace-segments.md).
     topics: topics::TopicsState,
+    /// Weak link to the memory service (attached by `Memory::new`).
+    memory: std::sync::Mutex<Option<crate::memory::WeakMemory>>,
     /// Serializes concurrent `MigrateBot` requests on this host.
     migrate: tokio::sync::Mutex<()>,
 }
@@ -203,9 +205,22 @@ impl Bots {
                 schedule: Default::default(),
                 notices,
                 topics: Default::default(),
+                memory: Default::default(),
                 migrate: Default::default(),
             }),
         }
+    }
+
+    /// Attach the memory service's weak handle (called by `Memory::new`).
+    pub(crate) fn attach_memory(&self, memory: crate::memory::WeakMemory) {
+        *lock(&self.inner.memory) = Some(memory);
+    }
+
+    /// Upgrade the memory service handle when live.
+    pub(crate) fn memory(&self) -> Option<crate::memory::Memory> {
+        lock(&self.inner.memory)
+            .as_ref()
+            .and_then(crate::memory::WeakMemory::upgrade)
     }
 
     /// Start keeping the search index current (needs a tokio runtime).
@@ -477,7 +492,10 @@ pub fn turn_note(workspace: &WorkspaceHost, chat: &Chat) -> Option<String> {
 
 /// `prompt` with [`turn_note`] ahead of it, unless it already has one.
 pub fn with_turn_note(note: &str, prompt: &str) -> String {
-    if prompt.starts_with(TURN_NOTE_HEAD) || prompt.starts_with(topics::turn_block_head()) {
+    if prompt.starts_with(TURN_NOTE_HEAD)
+        || prompt.starts_with(topics::turn_block_head())
+        || prompt.starts_with(topics::recall_block_head())
+    {
         return prompt.to_string();
     }
     format!("{note}\n\n{prompt}")

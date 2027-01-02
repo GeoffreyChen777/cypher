@@ -114,24 +114,7 @@ extension WorkspaceStore {
         try updateRecord("bots", botId, what: "workspace", ["paused": .bool(paused)])
     }
 
-    // MARK: Topics (docs/design/workspace-segments.md §6.4, §8.4)
-
-    /// The owner's rewording of a decision: its `edit` field, 1–300
-    /// characters (an empty one is an undo, not an edit).
-    func editDecision(decisionId: String, text: String) async throws {
-        if let error = DecisionsPageModel.editError(text) { throw BotActionError(error) }
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        try updateRecord(
-            "botDecisions", decisionId, what: "decision",
-            ["edit": .object(["text": .string(text), "at": .int(nowMs())])])
-    }
-
-    /// Undo a decision, or restore it (`undone: false`): its `undo` field.
-    func undoDecision(decisionId: String, undone: Bool) async throws {
-        try updateRecord(
-            "botDecisions", decisionId, what: "decision",
-            ["undo": .object(["undone": .bool(undone), "at": .int(nowMs())])])
-    }
+    // MARK: Topics (docs/design/workspace-segments.md §8.4)
 
     /// "New topic after" (`Bot.topics`), written on the row like the other
     /// owner settings a phone changes in place.

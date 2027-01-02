@@ -759,18 +759,9 @@ impl Bots {
         config: &ChatConfig,
         cwd: &str,
     ) -> Result<(), EngineError> {
-        let records = self.inner.workspace.read_bot_records();
-        let decisions = p::active_decisions(&records.decisions, &bot.id);
         let excerpt = self.topic_context_excerpt(&work.chat_id, work.context_entry_id.as_deref());
-        let prompt = text::delegate_prompt(
-            bot,
-            work,
-            plan_text,
-            space,
-            worktree,
-            &decisions,
-            excerpt.as_deref(),
-        );
+        let prompt =
+            text::delegate_prompt(bot, work, plan_text, space, worktree, excerpt.as_deref());
         self.inner.doc_host.queue_agent_command(
             session_id,
             SessionCommandPayload::Run {
@@ -1007,8 +998,6 @@ impl Bots {
             .clone()
             .unwrap_or_else(|| BotChat::owner(&bot.id));
         let roots = workspace_roots(ws, bot, &marker);
-        let records = ws.read_bot_records();
-        let decisions = p::active_decisions(&records.decisions, &bot.id);
         let excerpt = self.topic_context_excerpt(&work.chat_id, work.context_entry_id.as_deref());
         let brief = text::brief(
             bot,
@@ -1018,7 +1007,6 @@ impl Bots {
             &ws.read_devices()?,
             self.device_id(),
             &roots,
-            &decisions,
             excerpt.as_deref(),
         );
         let config = thread.config.clone().unwrap_or(p::ChatConfig {

@@ -3884,11 +3884,11 @@ fn a_history_hit_opens_its_topic_at_the_entry(cx: &mut gpui::TestAppContext) {
     });
 }
 
-/// The Decisions page: Edit sends the owner's rewording, an empty one is
-/// refused; Undo and Restore send the owner's undo field; a replaced
-/// decision sits folded under the one that replaced it.
+/// Legacy `botDecisions` rows in `AppState.bot_records.decisions` are decoded
+/// harmlessly for compatibility, but expose zero Decisions UI entries anywhere
+/// on the Workspace board, toolbar, global sheet, or empty New Topic canvas.
 #[gpui::test]
-fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
+fn legacy_decisions_never_surface_in_workspace_ui(cx: &mut gpui::TestAppContext) {
     use bots::PanelItem;
     let (shell, vcx, _) = workspace_board(cx);
     let state = shell.read_with(vcx, |shell, _| shell.state.clone());
@@ -3918,95 +3918,22 @@ fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
         cx.notify();
     });
     vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-base-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-toolbar-menu-decisions").is_none());
+    assert!(vcx.debug_bounds("decision-edit-d1").is_none());
+    assert!(vcx.debug_bounds("decisions-undone").is_none());
+
     shell.update(vcx, |shell, cx| {
-        shell.open_panel(PanelItem::Decisions(None), cx);
+        shell.open_panel(PanelItem::History, cx);
         shell.settle_panel_for_test();
-        shell.board_calls_for_test();
     });
     vcx.update(|window, _| window.refresh());
     vcx.run_until_parked();
-    // The replaced one and the undone one are folded away.
-    assert!(vcx.debug_bounds("decision-edit-d1").is_some());
-    assert!(vcx.debug_bounds("decision-edit-d0").is_none());
-    assert!(vcx.debug_bounds("decision-restore-d2").is_none());
-
-    let click = |key: &'static str, vcx: &mut gpui::VisualTestContext| {
-        let bounds = vcx.debug_bounds(key).unwrap_or_else(|| panic!("no {key}"));
-        vcx.simulate_click(bounds.center(), Default::default());
-        vcx.run_until_parked();
-        vcx.update(|window, _| window.refresh());
-        vcx.run_until_parked();
-    };
-    click("decision-edit-d1", vcx);
-    let (editing, input) = shell
-        .read_with(vcx, |shell, _| shell.decision_edit_for_test())
-        .unwrap();
-    assert_eq!(editing, "d1");
-    assert_eq!(
-        input.read_with(vcx, |i, _| i.text().to_string()),
-        "decision d1"
-    );
-    // The field has the focus (typing goes there, not into the chat's
-    // composer), and Enter saves.
-    assert!(
-        vcx.update(|window, cx| input.focus_handle(cx).is_focused(window)),
-        "Edit focuses the field"
-    );
-    let enter = |vcx: &mut gpui::VisualTestContext| {
-        vcx.simulate_keystrokes("enter");
-        vcx.run_until_parked();
-        vcx.update(|window, _| window.refresh());
-        vcx.run_until_parked();
-    };
-    input.update(vcx, |i, cx| i.set_text("   ", cx));
-    enter(vcx);
-    assert!(
-        shell
-            .read_with(vcx, |shell, _| shell.decision_edit_for_test())
-            .is_some(),
-        "an empty edit is refused and stays open"
-    );
-    input.update(vcx, |i, cx| {
-        i.set_text("Merge when green, then release", cx)
-    });
-    enter(vcx);
-    assert!(
-        shell
-            .read_with(vcx, |shell, _| shell.decision_edit_for_test())
-            .is_none(),
-        "Enter saved and closed the field"
-    );
-    click("decision-undo-d1", vcx);
-    // Restore lives under the folded "Undone"; the replaced one under its
-    // successor.
-    assert!(vcx.debug_bounds("decision-restore-d2").is_none());
-    click("decisions-undone", vcx);
-    click("decision-restore-d2", vcx);
-    click("decision-replaced-d1", vcx);
-    assert!(vcx.debug_bounds("decision-open-d0").is_some());
-    assert!(
-        vcx.debug_bounds("decision-edit-d0").is_none(),
-        "a replaced decision is history: no Edit or Undo"
-    );
-    let calls: Vec<serde_json::Value> = shell.update(vcx, |shell, _| {
-        shell
-            .board_calls_for_test()
-            .into_iter()
-            .filter(|(method, _)| method == cypher_rpc::methods::MUTATE)
-            .map(|(_, params)| params)
-            .collect()
-    });
-    assert_eq!(
-        calls,
-        vec![
-            serde_json::json!({
-                "op": "editBotDecision", "decisionId": "d1",
-                "text": "Merge when green, then release",
-            }),
-            serde_json::json!({"op": "undoBotDecision", "decisionId": "d1", "undone": true}),
-            serde_json::json!({"op": "undoBotDecision", "decisionId": "d2", "undone": false}),
-        ]
-    );
+    assert!(vcx.debug_bounds("bot-sheet-tab-decisions").is_none());
 }
 
 #[gpui::test]
@@ -4163,8 +4090,9 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
         rail_dock.center().y,
     );
 
-    // 2. At default sidebar width (256px), all 6 toolbar actions fold into `…`,
-    //    and redundant bottom sidebar History / Decisions / Memory rows are gone.
+    // 2. At default sidebar width (256px), all 5 toolbar actions fold into `…`,
+    //    and redundant bottom sidebar History / Decisions / Memory rows and the
+    //    retired Decisions entry are gone.
     assert!(vcx.debug_bounds("bot-base-history").is_none());
     assert!(vcx.debug_bounds("bot-base-decisions").is_none());
     assert!(vcx.debug_bounds("bot-base-memory").is_none());
@@ -4172,9 +4100,11 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
         .debug_bounds("bot-toolbar-more")
         .expect("overflow menu trigger at default sidebar width");
     assert!(vcx.debug_bounds("bot-header-history").is_none());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_none());
     vcx.simulate_click(more.center(), Default::default());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("bot-toolbar-menu").is_some());
+    assert!(vcx.debug_bounds("bot-toolbar-menu-decisions").is_none());
     let history_item = vcx
         .debug_bounds("bot-toolbar-menu-history")
         .expect("History item inside overflow menu");
@@ -4188,9 +4118,13 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
         )),
         "clicking History in the overflow menu should open the History sheet"
     );
+    // Global sheet tab bar omits retired Decisions tab.
+    assert!(vcx.debug_bounds("bot-sheet-tab-history").is_some());
+    assert!(vcx.debug_bounds("bot-sheet-tab-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-sheet-tab-memory").is_some());
 
-    // 3. Intermediate width (330px): first two unfold inline without squeezing
-    //    the workspace tag, while the remaining four stay in `…`.
+    // 3. Intermediate width (330px): first two (History, Memory) unfold inline
+    //    without squeezing the workspace tag, while the remaining three stay in `…`.
     shell.update(vcx, |shell, cx| {
         shell.close_panel(cx);
         shell.settings.sidebar_width = 330.0;
@@ -4200,12 +4134,13 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
     vcx.update(|window, _| window.refresh());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("bot-header-history").is_some());
-    assert!(vcx.debug_bounds("bot-header-decisions").is_some());
+    assert!(vcx.debug_bounds("bot-header-memory").is_some());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_none());
     assert!(vcx.debug_bounds("bot-header-settings").is_none());
     assert!(vcx.debug_bounds("bot-toolbar-more").is_some());
 
-    // 4. Max sidebar width (400px): four views unfold inline while Pause and
-    //    Settings stay cleanly in `…` so the workspace tag never truncates.
+    // 4. Max sidebar width (400px): all 5 remaining toolbar actions fit inline
+    //    cleanly with no overflow button needed.
     shell.update(vcx, |shell, cx| {
         shell.settings.sidebar_width = crate::prefs::SIDEBAR_MAX;
         shell.motion.sidebar_tween = None;
@@ -4215,17 +4150,18 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
     vcx.run_until_parked();
     for id in [
         "bot-header-history",
-        "bot-header-decisions",
         "bot-header-memory",
         "bot-header-activity",
-        "bot-toolbar-more",
+        "bot-header-pause",
+        "bot-header-settings",
     ] {
         assert!(
             vcx.debug_bounds(id).is_some(),
             "expected {id} at SIDEBAR_MAX"
         );
     }
-    assert!(vcx.debug_bounds("bot-header-settings").is_none());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-toolbar-more").is_none());
 }
 
 /// A workspace routine's question answered in its Needs you card, whatever
@@ -6370,7 +6306,7 @@ fn right_slot_mutual_exclusion_parks_and_restores_beside_topic(cx: &mut gpui::Te
         assert_eq!(c.read(cx).current_draft(cx), "unsent beside draft");
     });
 
-    // 5. Layer 1: opening a Workspace global sheet (History / Decisions / Activity)
+    // 5. Layer 1: opening a Workspace global sheet (History / Activity)
     //    floats centered over [Topic Three | Topic Two] WITHOUT disturbing the split,
     //    and Esc dismisses the sheet leaving the 2-Topic split intact.
     shell.update(vcx, |shell, cx| {

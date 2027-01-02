@@ -1,15 +1,16 @@
 //! The state digest (docs/design/workspace-segments.md §5): built by the
 //! engine from rows, never from the model's memory.
 //!
-//! - The **frozen block** (earlier topics, decisions) is built once when a
-//!   topic opens (or at its first turn when it opened under an older
-//!   engine), kept in `<store>/topics/<chatId>.digest.json`, and goes into
-//!   the workspace chat's system prompt, byte-stable for the whole topic.
-//! - The **per-turn block** (what is live) goes ahead of a turn's prompt
-//!   (its `agent_prompt`; the doc keeps the typed words), only when its text
-//!   differs from the last one sent in this topic, and always on the first
-//!   turn, which also carries the end of the previous topic after a size or
-//!   owner rollover (§5.3).
+//! - The **frozen block** (earlier topics catalog for a fresh topic, or the
+//!   previous topic's full summary for a rollover continuation) is built once
+//!   when a topic opens, kept in `<store>/topics/<chatId>.digest.json`, and
+//!   goes into the workspace chat's system prompt, byte-stable for the whole
+//!   topic.
+//! - The **per-turn block** (what is live + incremental `MEMORY.md` sync +
+//!   Turn 1 high-threshold local relevance recall) goes ahead of a turn's
+//!   prompt (its `agent_prompt`; the doc keeps the typed words), only when
+//!   its text differs from the last one sent in this topic, and on the first
+//!   turn when carrying rollover tail or Turn 1 recall.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -17,27 +18,27 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use cypher_proto::{
-    self as p, Bot, BotDecision, BotRecords, BotSegment, NeedsYou, RunOutcome, SummaryState,
-    WorkState,
+    self as p, Bot, BotRecords, BotSegment, NeedsYou, RunOutcome, SummaryState, WorkState,
 };
 
 use super::{day, day_time, read_json, segments, stamp, write_json};
 use crate::EngineError;
 use crate::bots::Bots;
+use crate::memory::MemoryIndexState;
 use crate::util::lock;
 
 const FROZEN_MAX: usize = 12_000;
 const TURN_MAX: usize = 4_000;
-/// Older topics after the newest, one line each.
-const OLDER_TOPICS: usize = 4;
-const OLDER_SUMMARY: usize = 200;
-/// Decisions the frozen block lists at most (the rest: list_decisions).
-const DIGEST_DECISIONS: usize = 40;
+/// Recent topics listed in the single-line catalog for a fresh topic (or
+/// alongside the previous topic's summary in a rollover topic).
+const RECENT_TOPICS_CATALOG: usize = 8;
 /// Items per list in the per-turn block.
 const LIST_MAX: usize = 8;
-/// On a topic's first turn, "ended since" reaches back at most this far.
+/// On a topic's first turn, "ended since" reaches back at most this far
+/// (strictly scoped to work belonging to the current topic).
 const ENDED_LOOKBACK_MS: i64 = 24 * 3_600_000;
 const RESULT_PREVIEW: usize = 200;
+const MEMORY_SUMMARY_PREVIEW: usize = 80;
 
 /// Context fullness threshold (%) at which `[Workspace now]` begins reporting
 /// approximate topic fullness to aid routing (docs/design/work-v2.md §4–5).
@@ -62,13 +63,13 @@ pub(in crate::bots) struct DigestFile {
     /// The previous topic's row id.
     #[serde(default)]
     pub prev: Option<String>,
-    /// The end of the previous topic, verbatim, for the first turn.
+    /// Whether this topic is a rollover continuation (`Size` / `Owner` `/topic`
+    /// / `HostTransfer`) rather than a fresh independent topic.
+    #[serde(default)]
+    pub is_rollover: bool,
+    /// The end of the previous topic (or routine seed), verbatim, for the first turn.
     #[serde(default)]
     pub tail: Option<String>,
-    /// The decisions as the frozen block saw them: id → shown text, or
-    /// `None` when inactive.
-    #[serde(default)]
-    pub decisions: HashMap<String, Option<String>>,
     /// Per-turn blocks sent in this topic.
     #[serde(default)]
     pub turns: u32,
@@ -80,9 +81,13 @@ pub(in crate::bots) struct DigestFile {
     /// The previous topic's summary was in a block already.
     #[serde(default)]
     pub prev_summary_sent: bool,
-    /// Decisions a block named new in this topic.
+    /// Last known content fingerprints of visible stores' `/MEMORY.md`
+    /// (`display_path` -> SHA-256 hex, or empty string when absent).
     #[serde(default)]
-    pub announced: std::collections::HashSet<String>,
+    pub memory_fingerprints: HashMap<String, String>,
+    /// Whether Turn 1 local relevance recall has already run for this topic.
+    #[serde(default)]
+    pub turn1_recalled: bool,
 }
 
 impl Bots {
@@ -101,16 +106,17 @@ impl Bots {
     }
 
     /// Build and keep `chat_id`'s digest as its topic opens (`prev`: the
-    /// topic before it, closing now).
+    /// topic before it, if any; `is_rollover`: true for size/owner/host-transfer
+    /// rollover continuations, false for fresh independent topics).
     pub(in crate::bots) fn write_digest(
         &self,
         bot: &Bot,
         chat_id: &str,
         prev: Option<&str>,
         tail: Option<String>,
+        is_rollover: bool,
         now: i64,
     ) -> Result<DigestFile, EngineError> {
-        let records = self.inner.workspace.read_bot_records();
         let mut rows = segments(&self.inner.workspace, &bot.id);
         // A rollover writes the new topic's digest before it publishes the
         // closed row's dates: read the closing topic's from its doc, so its
@@ -135,9 +141,16 @@ impl Bots {
             .filter(|s| s.id != chat_id && s.seq < seq && s.state != p::SegmentState::Open)
             .rev()
             .collect();
-        let decisions = p::active_decisions(&records.decisions, &bot.id);
-        let total = decisions.len();
-        let frozen = frozen_text(now, seq, &earlier, &decisions, total);
+        let frozen = frozen_text(now, seq, &earlier, is_rollover);
+        let memory_fingerprints = self
+            .memory()
+            .map(|m| {
+                m.workspace_index_states(bot)
+                    .into_iter()
+                    .map(|s| (s.display_path, s.fingerprint))
+                    .collect()
+            })
+            .unwrap_or_default();
         let file = DigestFile {
             chat_id: chat_id.to_string(),
             frozen,
@@ -145,25 +158,17 @@ impl Bots {
             prev: prev
                 .map(str::to_owned)
                 .or_else(|| earlier.first().map(|s| s.id.clone())),
+            is_rollover,
             tail,
-            decisions: records
-                .decisions
-                .iter()
-                .filter(|d| d.bot_id == bot.id)
-                .map(|d| {
-                    (
-                        d.id.clone(),
-                        d.is_active().then(|| d.shown_text().to_string()),
-                    )
-                })
-                .collect(),
             turns: 0,
             last_hash: None,
             last_sent_at: None,
-            prev_summary_sent: earlier
-                .first()
-                .is_some_and(|s| matches!(s.summary_state, SummaryState::Done)),
-            announced: Default::default(),
+            prev_summary_sent: !is_rollover
+                || earlier
+                    .first()
+                    .is_some_and(|s| matches!(s.summary_state, SummaryState::Done)),
+            memory_fingerprints,
+            turn1_recalled: false,
         };
         self.save_digest(&file)?;
         Ok(file)
@@ -178,7 +183,7 @@ impl Bots {
         if let Some(file) = self.read_digest(chat_id) {
             return Some((bot, file));
         }
-        match self.write_digest(&bot, chat_id, None, None, p::now_ms()) {
+        match self.write_digest(&bot, chat_id, None, None, false, p::now_ms()) {
             Ok(file) => Some((bot, file)),
             Err(err) => {
                 tracing::warn!(chat = %chat_id, error = %err, "topics: digest not built");
@@ -194,9 +199,14 @@ impl Bots {
     }
 
     /// The per-turn block for the Run about to start in `chat_id`, when it
-    /// says something the last one didn't (always on the topic's first
-    /// turn). Records it as sent.
-    pub(crate) fn turn_block(&self, chat_id: &str, message_id: Option<&str>) -> Option<String> {
+    /// says something the last one didn't (or carries rollover tail / Turn 1
+    /// local relevance recall). Records it as sent.
+    pub(crate) fn turn_block(
+        &self,
+        chat_id: &str,
+        message_id: Option<&str>,
+        user_prompt: Option<&str>,
+    ) -> Option<String> {
         // A notice turn (a job ended, a late answer) is itself the news;
         // the owner's next turn carries the rest.
         if message_id
@@ -214,13 +224,12 @@ impl Bots {
             .prev
             .as_deref()
             .and_then(|id| rows.iter().find(|s| s.id == id));
-        let since = match file.last_sent_at {
-            Some(at) => at,
-            None => prev
-                .and_then(|s| s.closed_at)
-                .unwrap_or(0)
-                .max(now - ENDED_LOOKBACK_MS),
-        };
+        // Scope "ended since" for current-topic work up to 24h on the first
+        // turn (so work created/ended in this topic before its lazy digest
+        // still reports), while standing routines only report runs after this
+        // topic opened (never dumping 24h of unrelated routine history).
+        let since = file.last_sent_at.unwrap_or_else(|| now - ENDED_LOOKBACK_MS);
+        let standing_routine_since = file.last_sent_at.unwrap_or(file.built_at);
         let sessions = ws.read_sessions().unwrap_or_default();
         let asking = |id: &str| {
             sessions
@@ -233,10 +242,16 @@ impl Bots {
             .filter(|s| s.asking.as_ref().is_some_and(|a| a.goal.is_some()))
             .map(|s| s.chat_id.clone())
             .collect();
-        let summary_ready = prev
-            .filter(|_| !file.prev_summary_sent)
-            .filter(|s| matches!(s.summary_state, SummaryState::Done | SummaryState::Fallback))
-            .and_then(|s| s.summary.clone());
+        let summary_ready = file
+            .is_rollover
+            .then(|| {
+                prev.filter(|_| !file.prev_summary_sent)
+                    .filter(|s| {
+                        matches!(s.summary_state, SummaryState::Done | SummaryState::Fallback)
+                    })
+                    .and_then(|s| s.summary.clone())
+            })
+            .flatten();
         let live_sessions = self.inner.doc_host.sessions();
         let sibling_topics = sibling_topics_line(&bot.id, chat_id, &rows, |id| {
             let row = sessions.iter().find(|s| s.chat_id == id);
@@ -263,118 +278,226 @@ impl Bots {
             (topic_context_pct >= TOPIC_CONTEXT_REPORT_MIN_PCT).then_some(topic_context_pct);
         let sibling_leases =
             sibling_write_leases_line(&self.sibling_write_leases(&bot.id, chat_id, &rows, &spaces));
+
+        // Real-time incremental Memory sync: detect `/MEMORY.md` changes across
+        // visible stores since this topic opened (or since last notified).
+        let current_memory = self
+            .memory()
+            .map(|m| m.workspace_index_states(&bot))
+            .unwrap_or_default();
+        let mut memory_dirty = false;
+        let memory_updated = if file.memory_fingerprints.is_empty() && file.turns > 0 {
+            // Backfill legacy digest files opened before incremental sync without
+            // firing a spurious first-turn upgrade notification.
+            if !current_memory.is_empty() {
+                file.memory_fingerprints = current_memory
+                    .iter()
+                    .map(|s| (s.display_path.clone(), s.fingerprint.clone()))
+                    .collect();
+                memory_dirty = true;
+            }
+            None
+        } else {
+            let line = memory_updates_line(&file.memory_fingerprints, &current_memory);
+            if line.is_some() {
+                file.memory_fingerprints = current_memory
+                    .iter()
+                    .map(|s| (s.display_path.clone(), s.fingerprint.clone()))
+                    .collect();
+                memory_dirty = true;
+            }
+            line
+        };
+
         let first = file.turns == 0;
         let body = turn_body(&TurnInputs {
             bot: &bot,
+            current_chat_id: chat_id,
             records: &records,
             needs: &needs,
             blocked_goals: &blocked_goals,
             since,
-            opened_with: &file.decisions,
-            announced: &file.announced,
+            standing_routine_since,
             summary_ready: summary_ready.as_deref(),
             sibling_topics: sibling_topics.as_deref(),
             topic_context_pct: topic_context,
             sibling_write_leases: sibling_leases.as_deref(),
+            memory_updated: memory_updated.as_deref(),
         });
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         body.state.hash(&mut hasher);
         let hash = hasher.finish();
-        // Nothing to say (a quiet workspace's first turn too, unless it
-        // carries the end of the previous topic), or only what it said last.
+
+        // Turn 1 high-threshold local relevance recall: only once on a fresh
+        // topic's first real user turn (skipped for rollover/tail-seeded topics).
+        let should_recall =
+            first && !file.turn1_recalled && !file.is_rollover && file.tail.is_none();
+        let recall = should_recall
+            .then(|| {
+                user_prompt
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .and_then(|prompt| self.turn1_recall(&bot, chat_id, prompt, now))
+            })
+            .flatten();
+        let recall_flag_flipped = first && !file.turn1_recalled;
+        if recall_flag_flipped {
+            file.turn1_recalled = true;
+        }
+
         let tail = file.tail.clone().filter(|_| first);
         let unchanged = !first && file.last_hash == Some(hash) && !body.news;
-        if (body.text.is_empty() && tail.is_none()) || unchanged {
+        let emit_workspace_now = !((body.text.is_empty() && tail.is_none()) || unchanged);
+
+        if !emit_workspace_now && recall.is_none() {
+            if first || recall_flag_flipped || memory_dirty {
+                if first {
+                    file.turns += 1;
+                    file.last_hash = Some(hash);
+                    file.last_sent_at = Some(now);
+                }
+                if let Err(err) = self.save_digest(&file) {
+                    tracing::warn!(chat = %chat_id, error = %err, "topics: digest state not saved");
+                }
+            }
             return None;
         }
-        let body = body.text;
-        let mut text = format!("{TURN_HEAD}{}]", stamp(now));
-        if body.is_empty() {
-            text.push_str("\nNothing running, waiting or ended.");
-        } else {
-            text.push('\n');
-            text.push_str(&body);
+
+        let mut parts: Vec<String> = Vec::new();
+        if emit_workspace_now {
+            let mut text = format!("{TURN_HEAD}{}]", stamp(now));
+            if body.text.is_empty() {
+                text.push_str("\nNothing running, waiting or ended.");
+            } else {
+                text.push('\n');
+                text.push_str(&body.text);
+            }
+            let mut text = p::clip(&text, TURN_MAX);
+            if let Some(tail) = tail {
+                file.tail = None;
+                text.push_str("\n\nThe end of the previous topic:\n");
+                text.push_str(&tail);
+            }
+            text.push_str("\n(Status from Cypher, not your owner's words.)");
+            parts.push(text);
         }
-        let mut text = p::clip(&text, TURN_MAX);
-        if let Some(tail) = tail {
-            file.tail = None;
-            text.push_str("\n\nThe end of the previous topic:\n");
-            text.push_str(&tail);
+        if let Some(recall_text) = recall {
+            parts.push(recall_text);
         }
-        text.push_str("\n(Status from Cypher, not your owner's words.)");
+
         file.turns += 1;
         file.last_hash = Some(hash);
         file.last_sent_at = Some(now);
         if summary_ready.is_some() {
             file.prev_summary_sent = true;
         }
-        for decision in records.decisions.iter().filter(|d| d.bot_id == bot.id) {
-            if !file.decisions.contains_key(&decision.id) && decision.is_active() {
-                file.announced.insert(decision.id.clone());
-            }
-        }
         if let Err(err) = self.save_digest(&file) {
             tracing::warn!(chat = %chat_id, error = %err, "topics: digest state not saved");
         }
-        Some(text)
+        Some(parts.join("\n\n"))
     }
 }
 
-/// The frozen block: where the workspace's earlier topics and the owner's
-/// decisions stand as the topic opens. Empty with nothing earlier and no
-/// decisions.
+/// Compare visible stores' `/MEMORY.md` fingerprints against the topic's last
+/// known snapshot and format a concise 1-line incremental update hint when any
+/// store changed.
+pub(super) fn memory_updates_line(
+    known: &HashMap<String, String>,
+    current: &[MemoryIndexState],
+) -> Option<String> {
+    let mut updates = Vec::new();
+    for state in current {
+        let changed = match known.get(&state.display_path) {
+            Some(prev) => prev != &state.fingerprint,
+            None => !state.fingerprint.is_empty(),
+        };
+        if !changed {
+            continue;
+        }
+        let path = &state.display_path;
+        let item = match state
+            .change_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(summary) => format!(
+                "{path} ({}; call memory view {path} if relevant)",
+                p::clip(&summary.replace('\n', " "), MEMORY_SUMMARY_PREVIEW)
+            ),
+            None => format!("{path} (call memory view {path} if relevant)"),
+        };
+        updates.push(item);
+    }
+    (!updates.is_empty()).then(|| {
+        format!(
+            "Memory updated since this topic opened: {}",
+            updates.join("; ")
+        )
+    })
+}
+
+/// The frozen block: where the workspace's earlier topics stand as the topic
+/// opens.
+/// - Fresh / parallel topic (`is_rollover == false`): lightweight single-line
+///   catalog of up to [`RECENT_TOPICS_CATALOG`] recent topics (no full
+///   summaries) + `search_history` / `read_history` hint.
+/// - Rollover continuation (`is_rollover == true`): full summary of the
+///   immediately preceding topic (paired with first-turn `tail`) plus a
+///   single-line catalog of earlier topics.
+///
+/// Empty when there are no earlier topics.
 pub(super) fn frozen_text(
     now: i64,
     seq: u32,
     earlier: &[&BotSegment],
-    decisions: &[&BotDecision],
-    decisions_total: usize,
+    is_rollover: bool,
 ) -> String {
-    if earlier.is_empty() && decisions.is_empty() {
+    if earlier.is_empty() {
         return String::new();
     }
     let mut out = vec![format!(
         "## Where things stand (written by Cypher when this topic opened, {})",
         stamp(now)
     )];
-    if earlier.is_empty() {
-        out.push(format!(
-            "This chat is split into topics. This is topic {seq}."
-        ));
-    } else {
+    if is_rollover {
         out.push(format!(
             "This chat is split into topics. This is topic {seq}. Earlier topics, newest first:"
         ));
         for (i, topic) in earlier.iter().enumerate() {
-            if i > OLDER_TOPICS {
+            if i >= RECENT_TOPICS_CATALOG {
                 out.push(format!(
-                    "{} earlier topics: search_history finds them.",
+                    "{} earlier topics: search_history / read_history finds them.",
                     earlier.len() - i
                 ));
                 break;
             }
-            out.push(topic_line(topic, i == 0));
+            out.push(if i == 0 {
+                rollover_prev_line(topic)
+            } else {
+                catalog_topic_line(topic)
+            });
         }
-    }
-    if !decisions.is_empty() {
-        let shown = decisions.len().min(DIGEST_DECISIONS);
-        out.push(if shown < decisions_total {
-            format!(
-                "Decisions your owner made (newest first; {shown} of {decisions_total}, \
-                 list_decisions for the rest):"
-            )
-        } else {
-            "Decisions your owner made (newest first):".to_string()
-        });
-        for decision in decisions.iter().take(shown) {
-            out.push(decision_line(decision));
+    } else {
+        out.push(format!(
+            "This chat is split into topics. This is topic {seq}. Recent topics \
+             (use search_history or read_history with a session id if you need details):"
+        ));
+        for (i, topic) in earlier.iter().enumerate() {
+            if i >= RECENT_TOPICS_CATALOG {
+                out.push(format!(
+                    "{} earlier topics: search_history / read_history reaches all earlier topics.",
+                    earlier.len() - i
+                ));
+                break;
+            }
+            out.push(catalog_topic_line(topic));
         }
     }
     out.push(
         "Your memory is in its own section of this prompt; it isn't repeated here.".to_string(),
     );
-    // Within budget: drop older lines from the end of the topics list first,
-    // then decisions from the end.
+    // Within budget: drop older lines from the end of the topics list.
     let mut text = out.join("\n");
     while text.chars().count() > FROZEN_MAX && out.len() > 3 {
         out.remove(out.len() - 2);
@@ -383,40 +506,39 @@ pub(super) fn frozen_text(
     p::clip(&text, FROZEN_MAX)
 }
 
-fn topic_line(topic: &BotSegment, newest: bool) -> String {
+/// One-line catalog entry for an earlier topic: `- Topic <seq> · <date> · "<title>" (<id>)`.
+fn catalog_topic_line(topic: &BotSegment) -> String {
+    let title = super::quoted_title(topic);
+    let from = topic.first_at.unwrap_or(topic.opened_at);
+    let when = day(from);
+    format!("- Topic {} · {when}{title} ({})", topic.seq, topic.id)
+}
+
+/// Full summary block for the immediately preceding topic on a rollover continuation.
+fn rollover_prev_line(topic: &BotSegment) -> String {
     let title = super::quoted_title(topic);
     let from = topic.first_at.unwrap_or(topic.opened_at);
     let when = match topic.last_at.or(topic.closed_at) {
-        Some(to) if newest => span(from, to),
-        _ => day(from),
+        Some(to) => span(from, to),
+        None => day(from),
     };
     let summary = topic
         .summary
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if newest {
-        let mut line = format!(
-            "- Topic {} · {when}{title} (read_history session_id {})",
-            topic.seq, topic.id
-        );
-        match summary {
-            Some(summary) => {
-                line.push_str("\n  ");
-                line.push_str(&summary.replace('\n', "\n  "));
-            }
-            None => line.push_str("\n  (Its summary isn't written yet; read_history reads it.)"),
+    let mut line = format!(
+        "- Topic {} · {when}{title} (read_history session_id {})",
+        topic.seq, topic.id
+    );
+    match summary {
+        Some(summary) => {
+            line.push_str("\n  ");
+            line.push_str(&summary.replace('\n', "\n  "));
         }
-        line
-    } else {
-        let mut line = format!("- Topic {} · {when}{title}", topic.seq);
-        if let Some(summary) = summary {
-            line.push_str(" · ");
-            line.push_str(&p::clip(&summary.replace('\n', " "), OLDER_SUMMARY));
-        }
-        line.push_str(&format!(" ({})", topic.id));
-        line
+        None => line.push_str("\n  (Its summary isn't written yet; read_history reads it.)"),
     }
+    line
 }
 
 /// `27 Nov 08:40–22:05 UTC`, or across days `27 Nov 08:40–28 Nov 01:10 UTC`.
@@ -431,30 +553,22 @@ fn span(from: i64, to: i64) -> String {
     format!("{}–{end} UTC", day_time(from))
 }
 
-fn decision_line(decision: &BotDecision) -> String {
-    format!(
-        "- {} · {} Their words: \"{}\" [{}]",
-        day(decision.at),
-        decision.shown_text().trim(),
-        decision.words.trim(),
-        decision.id
-    )
-}
-
 pub(super) struct TurnInputs<'a> {
     pub bot: &'a Bot,
+    /// Current topic's chat id; used to scope "Ended since the last turn" to
+    /// work belonging to this topic instead of broadcasting all workspace work.
+    pub current_chat_id: &'a str,
     pub records: &'a BotRecords,
     pub needs: &'a [NeedsYou],
     /// The asking chats whose ask is a blocked goal, not a question.
     pub blocked_goals: &'a HashSet<String>,
-    /// "Ended since" starts here.
+    /// "Ended since" starts here for work/routines owned by the current topic.
     pub since: i64,
-    /// The decisions as the frozen block saw them, and those a block named
-    /// new since.
-    pub opened_with: &'a HashMap<String, Option<String>>,
-    pub announced: &'a std::collections::HashSet<String>,
-    /// The previous topic's summary, when it arrived after this topic
-    /// opened and no block carried it yet.
+    /// Standing workspace routines only report runs that ended after this time
+    /// (last turn, or topic open time on Turn 1).
+    pub standing_routine_since: i64,
+    /// The previous topic's summary, when this is a rollover continuation and
+    /// its summary arrived after this topic opened.
     pub summary_ready: Option<&'a str>,
     /// Concise 1-line awareness of open sibling topics in the same workspace
     /// (titles + status only, never transcripts).
@@ -465,6 +579,9 @@ pub(super) struct TurnInputs<'a> {
     /// Concise 1-line summary of active local checkout write-leases currently
     /// held by sibling open topics.
     pub sibling_write_leases: Option<&'a str>,
+    /// Concise 1-line incremental notice when a visible store's `/MEMORY.md`
+    /// changed since this topic opened (or since the previous notice).
+    pub memory_updated: Option<&'a str>,
 }
 
 /// Format active local checkout write-leases held by sibling open topics into
@@ -669,6 +786,7 @@ pub(super) fn turn_body(inputs: &TurnInputs<'_>) -> TurnBody {
     };
     let mut ended: Vec<(i64, String)> = work
         .iter()
+        .filter(|w| w.chat_id == inputs.current_chat_id)
         .filter_map(|w| {
             let at = w.ended_at.filter(|at| *at > inputs.since)?;
             let how = match w.state {
@@ -694,10 +812,19 @@ pub(super) fn turn_body(inputs: &TurnInputs<'_>) -> TurnBody {
             ))
         })
         .collect();
-    for routine in records.routines.iter().filter(|r| r.bot_id == bot.id) {
+    for routine in records.routines.iter().filter(|r| {
+        r.bot_id == bot.id
+            && (r.topic_chat_id.is_none()
+                || r.topic_chat_id.as_deref() == Some(inputs.current_chat_id))
+    }) {
         if let Some(run) = &routine.last_run {
             let at = run.ended_at.unwrap_or(run.at);
-            if at <= inputs.since {
+            let cutoff = if routine.topic_chat_id.is_some() {
+                inputs.since
+            } else {
+                inputs.standing_routine_since
+            };
+            if at <= cutoff {
                 continue;
             }
             let how = match run.outcome {
@@ -721,54 +848,15 @@ pub(super) fn turn_body(inputs: &TurnInputs<'_>) -> TurnBody {
             )
         ));
     }
-    let mut changed = Vec::new();
-    let mine: Vec<&BotDecision> = records
-        .decisions
-        .iter()
-        .filter(|d| d.bot_id == bot.id)
-        .collect();
-    for decision in &mine {
-        let now_shown = decision
-            .is_active()
-            .then(|| decision.shown_text().to_string());
-        match (inputs.opened_with.get(&decision.id), &now_shown) {
-            (None, Some(text)) => {
-                changed.push(format!("new [{}] \"{}\"", decision.id, p::clip(text, 160)))
-            }
-            (Some(Some(_)), None) => changed.push(match &decision.superseded_by {
-                Some(by) => format!("[{}] replaced by [{by}]", decision.id),
-                None => format!("[{}] undone by your owner", decision.id),
-            }),
-            // Named new in this topic, then undone or replaced.
-            (None, None) if inputs.announced.contains(&decision.id) => {
-                changed.push(match &decision.superseded_by {
-                    Some(by) => format!("[{}] replaced by [{by}]", decision.id),
-                    None => format!("[{}] undone by your owner", decision.id),
-                })
-            }
-            (Some(None), Some(text)) => changed.push(format!(
-                "[{}] restored: \"{}\"",
-                decision.id,
-                p::clip(text, 160)
-            )),
-            (Some(Some(before)), Some(text)) if before != text => changed.push(format!(
-                "[{}] edited by your owner: \"{}\"",
-                decision.id,
-                p::clip(text, 160)
-            )),
-            _ => {}
-        }
-    }
     let ended_line = lines.len() > state_lines + usize::from(!extra_state.is_empty());
     let mut state: Vec<String> = lines[..state_lines].to_vec();
     state.extend(extra_state);
-    if !changed.is_empty() {
-        let line = format!(
-            "Decisions changed since this topic opened: {}",
-            capped(changed, "list_decisions")
-        );
-        state.push(line.clone());
-        lines.push(line);
+    let memory_changed = inputs
+        .memory_updated
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(line) = memory_changed {
+        lines.push(line.to_string());
     }
     if let Some(summary) = inputs.summary_ready {
         lines.push(format!(
@@ -779,7 +867,7 @@ pub(super) fn turn_body(inputs: &TurnInputs<'_>) -> TurnBody {
     TurnBody {
         text: lines.join("\n"),
         state: state.join("\n"),
-        news: ended_line || inputs.summary_ready.is_some(),
+        news: ended_line || memory_changed.is_some() || inputs.summary_ready.is_some(),
     }
 }
 
@@ -819,70 +907,79 @@ mod tests {
         }
     }
 
-    fn decision(id: &str, at: i64) -> BotDecision {
-        BotDecision {
-            id: id.into(),
-            bot_id: "b".into(),
-            at,
-            recorded_at: at,
-            text: format!("Decision {id}"),
-            words: format!("words of {id}"),
-            source: p::DecisionSource::Agent,
-            segment_id: "c1".into(),
-            chat_id: "c1".into(),
-            entry_id: None,
-            supersedes: vec![],
-            superseded_by: None,
-            edit: None,
-            undo: None,
-        }
+    #[test]
+    fn nothing_earlier_is_no_block() {
+        assert_eq!(frozen_text(0, 1, &[], false), "");
+        assert_eq!(frozen_text(0, 1, &[], true), "");
     }
 
     #[test]
-    fn nothing_earlier_and_no_decisions_is_no_block() {
-        assert_eq!(frozen_text(0, 1, &[], &[], 0), "");
-    }
-
-    #[test]
-    fn the_frozen_block_names_the_newest_in_full_and_counts_the_rest() {
-        let rows: Vec<BotSegment> = (1..=9)
+    fn fresh_topic_frozen_block_is_a_lightweight_catalog_without_summaries_or_decisions() {
+        let rows: Vec<BotSegment> = (1..=10)
             .rev()
             .map(|n| {
                 topic(
                     &format!("c{n}"),
                     n,
-                    Some(&format!("summary {n} ").repeat(30)),
+                    Some(&format!("long verbose summary body {n} ").repeat(30)),
                 )
             })
             .collect();
         let earlier: Vec<&BotSegment> = rows.iter().collect();
-        let decisions: Vec<BotDecision> = (0..50)
-            .map(|i| decision(&format!("d{i}"), 100 - i))
-            .collect();
-        let active: Vec<&BotDecision> = decisions.iter().collect();
-        let text = frozen_text(1_764_300_000_000, 10, &earlier, &active, 50);
+        let text = frozen_text(1_764_300_000_000, 11, &earlier, false);
         assert!(
             text.starts_with("## Where things stand (written by Cypher when this topic opened, ")
         );
-        assert!(text.contains("This is topic 10. Earlier topics, newest first:"));
-        assert!(
-            text.contains("\"Title 9\" (read_history session_id c9)\n  summary 9"),
-            "{text}"
-        );
-        assert!(text.contains("- Topic 8 · "), "{text}");
-        assert!(text.contains("- Topic 5 · "));
-        assert!(!text.contains("- Topic 4 · "));
-        assert!(text.contains("4 earlier topics: search_history finds them."));
-        assert!(text.contains("(newest first; 40 of 50, list_decisions for the rest):"));
-        assert!(text.contains("Their words: \"words of d0\" [d0]"));
-        assert!(!text.contains("[d40]"));
+        assert!(text.contains("This is topic 11. Recent topics"), "{text}");
+        assert!(text.contains("search_history or read_history"), "{text}");
+        // Single-line catalog of at most RECENT_TOPICS_CATALOG (8) recent topics: c10..c3.
+        assert!(text.contains("- Topic 10 · "), "{text}");
+        assert!(text.contains("\"Title 10\" (c10)"), "{text}");
+        assert!(text.contains("- Topic 3 · "), "{text}");
+        assert!(!text.contains("- Topic 2 · "), "{text}");
+        assert!(text.contains("2 earlier topics: search_history / read_history"));
+        // Neither full summary bodies nor retired decisions appear in fresh topic digests.
+        assert!(!text.contains("long verbose summary body"), "{text}");
+        assert!(!text.contains("Decisions your owner made"), "{text}");
+        assert!(!text.contains("list_decisions"), "{text}");
         assert!(text.chars().count() <= FROZEN_MAX);
     }
 
     #[test]
-    fn a_pending_summary_says_where_to_read() {
+    fn rollover_frozen_block_keeps_previous_summary_and_catalogs_the_rest() {
+        let rows: Vec<BotSegment> = (1..=10)
+            .rev()
+            .map(|n| {
+                topic(
+                    &format!("c{n}"),
+                    n,
+                    Some(&format!("summary body {n} ").repeat(10)),
+                )
+            })
+            .collect();
+        let earlier: Vec<&BotSegment> = rows.iter().collect();
+        let text = frozen_text(1_764_300_000_000, 11, &earlier, true);
+        assert!(text.contains("This is topic 11. Earlier topics, newest first:"));
+        // Immediately preceding topic keeps its full summary.
+        assert!(
+            text.contains("\"Title 10\" (read_history session_id c10)\n  summary body 10"),
+            "{text}"
+        );
+        // Older topics are single-line catalog entries (no 200-char summary bodies).
+        assert!(text.contains("- Topic 9 · "), "{text}");
+        assert!(text.contains("\"Title 9\" (c9)"), "{text}");
+        assert!(!text.contains("summary body 9"), "{text}");
+        assert!(text.contains("- Topic 3 · "), "{text}");
+        assert!(!text.contains("- Topic 2 · "), "{text}");
+        assert!(text.contains("2 earlier topics: search_history / read_history finds them."));
+        assert!(!text.contains("Decisions your owner made"), "{text}");
+        assert!(text.chars().count() <= FROZEN_MAX);
+    }
+
+    #[test]
+    fn a_pending_summary_says_where_to_read_on_rollover() {
         let row = topic("c1", 1, None);
-        let text = frozen_text(0, 2, &[&row], &[], 0);
+        let text = frozen_text(0, 2, &[&row], true);
         assert!(text.contains("isn't written yet"));
         // An untitled topic is named once, by its number (not `· "Topic 1"`).
         let line = text
@@ -892,7 +989,7 @@ mod tests {
         assert!(line.ends_with(" (read_history session_id c1)"), "{line}");
         assert!(!line.contains('"'), "{line}");
         let older = topic("c0", 1, None);
-        let text = frozen_text(0, 3, &[&row, &older], &[], 0);
+        let text = frozen_text(0, 3, &[&row, &older], true);
         let line = text
             .lines()
             .filter(|l| l.starts_with("- Topic 1 · "))
@@ -904,15 +1001,76 @@ mod tests {
     #[test]
     fn a_titled_topic_is_quoted_once() {
         let row = topic("c1", 1, Some("did things"));
-        let text = frozen_text(0, 2, &[&row], &[], 0);
+        let rollover = frozen_text(0, 2, &[&row], true);
         assert!(
-            text.contains(" · \"Title 1\" (read_history session_id c1)"),
-            "{text}"
+            rollover.contains(" · \"Title 1\" (read_history session_id c1)"),
+            "{rollover}"
+        );
+        let fresh = frozen_text(0, 2, &[&row], false);
+        assert!(fresh.contains(" · \"Title 1\" (c1)"), "{fresh}");
+        assert!(!fresh.contains("did things"), "{fresh}");
+    }
+
+    #[test]
+    fn legacy_digest_file_json_deserializes_cleanly() {
+        let legacy = serde_json::json!({
+            "chatId": "c1",
+            "frozen": "old frozen",
+            "builtAt": 1234,
+            "decisions": {"d1": "Old rule"},
+            "announced": ["d2"],
+            "turns": 2
+        });
+        let parsed: DigestFile = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.chat_id, "c1");
+        assert!(!parsed.is_rollover);
+        assert!(parsed.memory_fingerprints.is_empty());
+        assert!(!parsed.turn1_recalled);
+    }
+
+    #[test]
+    fn memory_updates_line_detects_changes_and_skips_unchanged_stores() {
+        let known: HashMap<String, String> = [
+            ("/you/MEMORY.md".into(), "aaa".into()),
+            ("/workspace/MEMORY.md".into(), "bbb".into()),
+        ]
+        .into();
+        let unchanged = vec![
+            MemoryIndexState {
+                display_path: "/you/MEMORY.md".into(),
+                fingerprint: "aaa".into(),
+                change_summary: Some("Added 1 line".into()),
+            },
+            MemoryIndexState {
+                display_path: "/workspace/MEMORY.md".into(),
+                fingerprint: "bbb".into(),
+                change_summary: None,
+            },
+        ];
+        assert!(memory_updates_line(&known, &unchanged).is_none());
+
+        let updated = vec![
+            MemoryIndexState {
+                display_path: "/you/MEMORY.md".into(),
+                fingerprint: "aaa".into(),
+                change_summary: None,
+            },
+            MemoryIndexState {
+                display_path: "/workspace/MEMORY.md".into(),
+                fingerprint: "ccc".into(),
+                change_summary: Some("Added 2 lines".into()),
+            },
+        ];
+        let line = memory_updates_line(&known, &updated).unwrap();
+        assert_eq!(
+            line,
+            "Memory updated since this topic opened: /workspace/MEMORY.md \
+             (Added 2 lines; call memory view /workspace/MEMORY.md if relevant)"
         );
     }
 
     #[test]
-    fn the_turn_block_lists_what_is_live_and_what_changed() {
+    fn the_turn_block_lists_what_is_live_scopes_ended_to_current_topic_and_reports_memory() {
         let bot = Bot {
             id: "b".into(),
             name: "W".into(),
@@ -931,7 +1089,7 @@ mod tests {
             bot_room_id: None,
             migrated_at: None,
         };
-        let work = |id: &str, state: WorkState, ended: Option<i64>| p::BotWork {
+        let work = |id: &str, chat_id: &str, state: WorkState, ended: Option<i64>| p::BotWork {
             id: id.into(),
             bot_id: "b".into(),
             kind: p::WorkKind::Orchestrate,
@@ -942,7 +1100,7 @@ mod tests {
             summary: None,
             steps: vec![],
             state,
-            chat_id: "c2".into(),
+            chat_id: chat_id.into(),
             tool_call_id: None,
             thread_chat_id: None,
             created_at: 1,
@@ -965,40 +1123,38 @@ mod tests {
             last_seen_at: None,
             steered: Vec::new(),
         };
-        let mut undone = decision("d1", 5);
-        undone.undo = Some(p::DecisionUndo {
-            undone: true,
-            at: 9,
-        });
         let records = BotRecords {
             work: (0..10)
-                .map(|i| work(&format!("w{i}"), WorkState::Proposed, None))
+                .map(|i| work(&format!("w{i}"), "c2", WorkState::Proposed, None))
                 .chain([
-                    work("wr", WorkState::Running, None),
-                    work("we", WorkState::Done, Some(50)),
+                    work("wr", "c2", WorkState::Running, None),
+                    work("we", "c2", WorkState::Done, Some(50)),
+                    // Ended in an unrelated sibling topic: must NOT be broadcast here.
+                    work("w-other", "c-sibling", WorkState::Done, Some(60)),
                 ])
                 .collect(),
-            decisions: vec![undone, decision("d2", 6)],
             ..Default::default()
         };
-        let opened: HashMap<String, Option<String>> =
-            [("d1".to_string(), Some("Decision d1".to_string()))].into();
         let turn = turn_body(&TurnInputs {
             bot: &bot,
+            current_chat_id: "c2",
             records: &records,
             needs: &[],
             blocked_goals: &Default::default(),
             since: 10,
-            opened_with: &opened,
-            announced: &Default::default(),
+            standing_routine_since: 10,
             summary_ready: Some("We shipped."),
             sibling_topics: None,
             topic_context_pct: None,
             sibling_write_leases: None,
+            memory_updated: Some(
+                "Memory updated since this topic opened: /workspace/MEMORY.md \
+                 (Added 1 line; call memory view /workspace/MEMORY.md if relevant)",
+            ),
         });
         assert!(turn.news);
         assert!(!turn.state.contains("Ended since") && !turn.state.contains("Summary"));
-        assert!(turn.state.contains("Plans running") && turn.state.contains("undone"));
+        assert!(turn.state.contains("Plans running"));
         let body = turn.text;
         assert!(
             body.contains("Plans running: \"Plan wr\" (0 of 0 steps done, since "),
@@ -1009,29 +1165,38 @@ mod tests {
         assert!(body.contains("Ended since the last turn: \"Plan we\" done "));
         assert!(body.contains("(result: All green.) [we]"));
         assert!(
-            body.contains("[d1] undone by your owner; new [d2] \"Decision d2\""),
+            !body.contains("w-other"),
+            "other topic's ended work must not leak: {body}"
+        );
+        assert!(
+            !body.contains("Decisions changed"),
+            "retired decisions must not broadcast: {body}"
+        );
+        assert!(
+            body.contains("Memory updated since this topic opened: /workspace/MEMORY.md"),
             "{body}"
         );
         assert!(body.ends_with("Summary of the previous topic is ready: We shipped."));
         let quiet = turn_body(&TurnInputs {
             bot: &bot,
+            current_chat_id: "c2",
             records: &BotRecords::default(),
             needs: &[],
             blocked_goals: &Default::default(),
             since: 10,
-            opened_with: &HashMap::new(),
-            announced: &Default::default(),
+            standing_routine_since: 10,
             summary_ready: None,
             sibling_topics: None,
             topic_context_pct: None,
             sibling_write_leases: None,
+            memory_updated: None,
         });
         assert_eq!(quiet.text, "");
         assert!(!quiet.news);
         // A blocked goal waits on the owner like a question
         // (docs/design/commands.md §14.5); the block says which it is.
         let records = BotRecords {
-            work: vec![work("wr", WorkState::Running, None)],
+            work: vec![work("wr", "c2", WorkState::Running, None)],
             ..Default::default()
         };
         let asking = |chat: &str, work: Option<&str>| NeedsYou::Asking {
@@ -1046,16 +1211,17 @@ mod tests {
         let goals: HashSet<String> = ["s1".to_string(), "r1".to_string()].into();
         let asks = turn_body(&TurnInputs {
             bot: &bot,
+            current_chat_id: "c2",
             records: &records,
             needs: &needs,
             blocked_goals: &goals,
             since: 10,
-            opened_with: &HashMap::new(),
-            announced: &Default::default(),
+            standing_routine_since: 10,
             summary_ready: None,
             sibling_topics: None,
             topic_context_pct: None,
             sibling_write_leases: None,
+            memory_updated: None,
         });
         let body = asks.text;
         assert!(body.contains("Needs you (3): "), "{body}");
@@ -1091,23 +1257,22 @@ mod tests {
             migrated_at: None,
         };
         let empty = BotRecords::default();
-        let opened = HashMap::new();
-        let announced = HashSet::new();
         let goals = HashSet::new();
 
         // Under 50%: omitted.
         let under = turn_body(&TurnInputs {
             bot: &bot,
+            current_chat_id: "c1",
             records: &empty,
             needs: &[],
             blocked_goals: &goals,
             since: 0,
-            opened_with: &opened,
-            announced: &announced,
+            standing_routine_since: 0,
             summary_ready: None,
             sibling_topics: None,
             topic_context_pct: Some(49),
             sibling_write_leases: None,
+            memory_updated: None,
         });
         assert!(
             !under.text.contains("Topic context:"),
@@ -1123,16 +1288,17 @@ mod tests {
         .unwrap();
         let rich = turn_body(&TurnInputs {
             bot: &bot,
+            current_chat_id: "c1",
             records: &empty,
             needs: &[],
             blocked_goals: &goals,
             since: 0,
-            opened_with: &opened,
-            announced: &announced,
+            standing_routine_since: 0,
             summary_ready: None,
             sibling_topics: None,
             topic_context_pct: Some(68),
             sibling_write_leases: Some(&leases_line),
+            memory_updated: None,
         });
         assert!(rich.text.contains("Topic context: ~68%"), "{}", rich.text);
         assert!(
@@ -1146,29 +1312,31 @@ mod tests {
         // crossing to 70% updates the state hash.
         let same_bucket = turn_body(&TurnInputs {
             bot: &bot,
+            current_chat_id: "c1",
             records: &empty,
             needs: &[],
             blocked_goals: &goals,
             since: 0,
-            opened_with: &opened,
-            announced: &announced,
+            standing_routine_since: 0,
             summary_ready: None,
             sibling_topics: None,
             topic_context_pct: Some(69),
             sibling_write_leases: Some(&leases_line),
+            memory_updated: None,
         });
         let next_bucket = turn_body(&TurnInputs {
             bot: &bot,
+            current_chat_id: "c1",
             records: &empty,
             needs: &[],
             blocked_goals: &goals,
             since: 0,
-            opened_with: &opened,
-            announced: &announced,
+            standing_routine_since: 0,
             summary_ready: None,
             sibling_topics: None,
             topic_context_pct: Some(70),
             sibling_write_leases: Some(&leases_line),
+            memory_updated: None,
         });
         assert_eq!(rich.state, same_bucket.state);
         assert_ne!(rich.state, next_bucket.state);
@@ -1229,16 +1397,17 @@ mod tests {
         };
         let del_turn = turn_body(&TurnInputs {
             bot: &bot,
+            current_chat_id: "c1",
             records: &del_records,
             needs: &[],
             blocked_goals: &goals,
             since: 0,
-            opened_with: &opened,
-            announced: &announced,
+            standing_routine_since: 0,
             summary_ready: None,
             sibling_topics: None,
             topic_context_pct: None,
             sibling_write_leases: None,
+            memory_updated: None,
         });
         assert!(
             del_turn.text.contains("\"Fix tests\" (delegated, since ")
