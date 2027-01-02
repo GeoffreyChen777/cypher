@@ -820,7 +820,7 @@ final class HistoryScrollPerformanceTests: XCTestCase {
         let archived = segments.filter { $0.state != .open }
         let now = Self.baseAt + 86_400_000 * 30
         let items = Topics.archivedLeadPrefix(
-            botId: Self.botId, segments: archived, decisions: [], zone: TimeZone(secondsFromGMT: 0)!, now: now
+            botId: Self.botId, segments: archived, zone: TimeZone(secondsFromGMT: 0)!, now: now
         ).items
         let lead = TopicLeadContext(items: items, actions: TopicLeadActionBox())
 

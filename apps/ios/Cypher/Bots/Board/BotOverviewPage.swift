@@ -7,7 +7,7 @@
 //   2-level child spine (live/unread Work & topic-scoped Routines).
 // - `工作区底座` (Lower Zone): standing Routines (subtle neutral unread dot),
 //   Projects, Connections, Shortcuts, History (archived Topics w/ executed Work
-//   + Work filter), Decisions, Activity, and Memory.
+//   + Work filter), Activity, and Memory.
 
 import SwiftUI
 

@@ -445,6 +445,7 @@ pub(super) fn memory_updates_line(
 /// - Rollover continuation (`is_rollover == true`): full summary of the
 ///   immediately preceding topic (paired with first-turn `tail`) plus a
 ///   single-line catalog of earlier topics.
+///
 /// Empty when there are no earlier topics.
 pub(super) fn frozen_text(
     now: i64,

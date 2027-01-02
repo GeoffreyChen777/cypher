@@ -3884,11 +3884,11 @@ fn a_history_hit_opens_its_topic_at_the_entry(cx: &mut gpui::TestAppContext) {
     });
 }
 
-/// The Decisions page: Edit sends the owner's rewording, an empty one is
-/// refused; Undo and Restore send the owner's undo field; a replaced
-/// decision sits folded under the one that replaced it.
+/// Legacy `botDecisions` rows in `AppState.bot_records.decisions` are decoded
+/// harmlessly for compatibility, but expose zero Decisions UI entries anywhere
+/// on the Workspace board, toolbar, global sheet, or empty New Topic canvas.
 #[gpui::test]
-fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
+fn legacy_decisions_never_surface_in_workspace_ui(cx: &mut gpui::TestAppContext) {
     use bots::PanelItem;
     let (shell, vcx, _) = workspace_board(cx);
     let state = shell.read_with(vcx, |shell, _| shell.state.clone());
@@ -3918,95 +3918,22 @@ fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
         cx.notify();
     });
     vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-base-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-toolbar-menu-decisions").is_none());
+    assert!(vcx.debug_bounds("decision-edit-d1").is_none());
+    assert!(vcx.debug_bounds("decisions-undone").is_none());
+
     shell.update(vcx, |shell, cx| {
-        shell.open_panel(PanelItem::Decisions(None), cx);
+        shell.open_panel(PanelItem::History, cx);
         shell.settle_panel_for_test();
-        shell.board_calls_for_test();
     });
     vcx.update(|window, _| window.refresh());
     vcx.run_until_parked();
-    // The replaced one and the undone one are folded away.
-    assert!(vcx.debug_bounds("decision-edit-d1").is_some());
-    assert!(vcx.debug_bounds("decision-edit-d0").is_none());
-    assert!(vcx.debug_bounds("decision-restore-d2").is_none());
-
-    let click = |key: &'static str, vcx: &mut gpui::VisualTestContext| {
-        let bounds = vcx.debug_bounds(key).unwrap_or_else(|| panic!("no {key}"));
-        vcx.simulate_click(bounds.center(), Default::default());
-        vcx.run_until_parked();
-        vcx.update(|window, _| window.refresh());
-        vcx.run_until_parked();
-    };
-    click("decision-edit-d1", vcx);
-    let (editing, input) = shell
-        .read_with(vcx, |shell, _| shell.decision_edit_for_test())
-        .unwrap();
-    assert_eq!(editing, "d1");
-    assert_eq!(
-        input.read_with(vcx, |i, _| i.text().to_string()),
-        "decision d1"
-    );
-    // The field has the focus (typing goes there, not into the chat's
-    // composer), and Enter saves.
-    assert!(
-        vcx.update(|window, cx| input.focus_handle(cx).is_focused(window)),
-        "Edit focuses the field"
-    );
-    let enter = |vcx: &mut gpui::VisualTestContext| {
-        vcx.simulate_keystrokes("enter");
-        vcx.run_until_parked();
-        vcx.update(|window, _| window.refresh());
-        vcx.run_until_parked();
-    };
-    input.update(vcx, |i, cx| i.set_text("   ", cx));
-    enter(vcx);
-    assert!(
-        shell
-            .read_with(vcx, |shell, _| shell.decision_edit_for_test())
-            .is_some(),
-        "an empty edit is refused and stays open"
-    );
-    input.update(vcx, |i, cx| {
-        i.set_text("Merge when green, then release", cx)
-    });
-    enter(vcx);
-    assert!(
-        shell
-            .read_with(vcx, |shell, _| shell.decision_edit_for_test())
-            .is_none(),
-        "Enter saved and closed the field"
-    );
-    click("decision-undo-d1", vcx);
-    // Restore lives under the folded "Undone"; the replaced one under its
-    // successor.
-    assert!(vcx.debug_bounds("decision-restore-d2").is_none());
-    click("decisions-undone", vcx);
-    click("decision-restore-d2", vcx);
-    click("decision-replaced-d1", vcx);
-    assert!(vcx.debug_bounds("decision-open-d0").is_some());
-    assert!(
-        vcx.debug_bounds("decision-edit-d0").is_none(),
-        "a replaced decision is history: no Edit or Undo"
-    );
-    let calls: Vec<serde_json::Value> = shell.update(vcx, |shell, _| {
-        shell
-            .board_calls_for_test()
-            .into_iter()
-            .filter(|(method, _)| method == cypher_rpc::methods::MUTATE)
-            .map(|(_, params)| params)
-            .collect()
-    });
-    assert_eq!(
-        calls,
-        vec![
-            serde_json::json!({
-                "op": "editBotDecision", "decisionId": "d1",
-                "text": "Merge when green, then release",
-            }),
-            serde_json::json!({"op": "undoBotDecision", "decisionId": "d1", "undone": true}),
-            serde_json::json!({"op": "undoBotDecision", "decisionId": "d2", "undone": false}),
-        ]
-    );
+    assert!(vcx.debug_bounds("bot-sheet-tab-decisions").is_none());
 }
 
 #[gpui::test]
@@ -6379,7 +6306,7 @@ fn right_slot_mutual_exclusion_parks_and_restores_beside_topic(cx: &mut gpui::Te
         assert_eq!(c.read(cx).current_draft(cx), "unsent beside draft");
     });
 
-    // 5. Layer 1: opening a Workspace global sheet (History / Decisions / Activity)
+    // 5. Layer 1: opening a Workspace global sheet (History / Activity)
     //    floats centered over [Topic Three | Topic Two] WITHOUT disturbing the split,
     //    and Esc dismisses the sheet leaving the 2-Topic split intact.
     shell.update(vcx, |shell, cx| {

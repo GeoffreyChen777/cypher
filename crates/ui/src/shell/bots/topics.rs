@@ -400,7 +400,6 @@ pub(super) fn rollover(
 #[derive(Default)]
 pub(in crate::shell) struct TopicsUi {
     pub history: Option<super::history::HistoryUi>,
-    pub decisions: super::decisions::DecisionsUi,
     /// A jump into an earlier topic waiting for its panel's transcript:
     /// the topic, the entry and the words to highlight.
     pub reveal: Option<(String, String, Option<String>)>,
@@ -1530,7 +1529,6 @@ impl Shell {
         };
         let card = crate::transcript::topic_card(
             &segment,
-            &[],
             chrono::Utc::now().timestamp_millis(),
             &chrono::Local,
         );
@@ -1741,12 +1739,6 @@ impl Shell {
     ) -> Option<(Entity<crate::state::AppState>, Entity<Transcript>)> {
         let peek = self.board.peeks.get(chat_id)?;
         Some((peek.state.clone(), peek.transcript.clone()?))
-    }
-
-    /// Tests: the decision being edited and its field.
-    #[cfg(test)]
-    pub(in crate::shell) fn decision_edit_for_test(&self) -> Option<(String, Entity<TextInput>)> {
-        self.board.topics.decisions.editing.clone()
     }
 
     /// Tests: the panel at rest (its slide done), so clicks reach it.

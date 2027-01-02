@@ -1215,7 +1215,6 @@ struct SessionView: View {
             botId: bot.id,
             chatId: chat.id,
             segments: records.segments,
-            decisions: records.decisions,
             entries: store.entries)
         return NewTopicCanvasView(
             bot: bot,
@@ -1275,7 +1274,6 @@ struct SessionView: View {
             botId: bot.id,
             chatId: chat.id,
             segments: records.segments,
-            decisions: records.decisions,
             recordsVersion: model.data?.topicLeadVersion,
             currentPost: Topics.openingPost(store.entries, chatId: chat.id))
         guard !resolved.items.isEmpty else { return nil }

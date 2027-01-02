@@ -34,7 +34,7 @@ final class TopicsVectorTests: XCTestCase {
             case "botSegments":
                 let segment = try decode(BotSegment.self, fields)
                 XCTAssertEqual(segment.cardTitle, expect["cardTitle"] as? String, name)
-                XCTAssertEqual(TopicCardModel(segment, decisions: []).title, expect["cardTitle"] as? String, name)
+                XCTAssertEqual(TopicCardModel(segment).title, expect["cardTitle"] as? String, name)
                 if let state = expect["state"] as? String { XCTAssertEqual(segment.state.rawValue, state, name) }
                 if let reason = expect["reason"] as? String { XCTAssertEqual(segment.reason.rawValue, reason, name) }
                 if let summary = expect["summaryState"] as? String {
@@ -100,7 +100,7 @@ final class TopicsVectorTests: XCTestCase {
             }
             let expect = try XCTUnwrap(vector["expect"] as? [[String]])
             XCTAssertEqual(got, expect, name)
-            let lead: [[String]] = Topics.lead(botId: botId, chatId: chatId, segments: segments, decisions: []).map {
+            let lead: [[String]] = Topics.lead(botId: botId, chatId: chatId, segments: segments).map {
                 switch $0 {
                 case .card(let card): ["card", card.id]
                 case .divider(let divider): ["divider", divider.segmentId]
@@ -155,7 +155,7 @@ final class TopicsVectorTests: XCTestCase {
             var row = BotSegment(id: "c1", botId: "b", chatId: "c1", seq: 1, state: .closed, reason: .idle, openedAt: 0)
             row.firstAt = ms(vector["first"])
             row.lastAt = ms(vector["last"])
-            XCTAssertEqual(TopicCardModel(row, decisions: [], zone: try zone(vector)).when, got, name)
+            XCTAssertEqual(TopicCardModel(row, zone: try zone(vector)).when, got, name)
         }
         for vector in try list("dividers") {
             let name = try XCTUnwrap(vector["name"] as? String)
@@ -242,7 +242,7 @@ final class TopicsVectorTests: XCTestCase {
             // words — and so does the fitted text when the drawing agrees.
             var segment = row("c1", "b")
             segment.summary = summary
-            let card = TopicCardModel(segment, decisions: [])
+            let card = TopicCardModel(segment)
             let drawn = card.abstract(cols: cols, lines: lines)
             XCTAssertEqual(drawn.text, text, name)
             XCTAssertEqual(drawn.cut, cut, name)
@@ -279,9 +279,9 @@ final class TopicsVectorTests: XCTestCase {
             let count = try XCTUnwrap(vector["decisions"] as? Int)
             let tz = try zone(vector)
             XCTAssertEqual(topicCardDetail(segment, decisions: count, zone: tz), vector["expect"] as? String, name)
-            let rows = try (0..<count).map { try decision("d\($0)", segment, at: Int64($0 + 1)) }
-            let card = TopicCardModel(segment, decisions: rows, zone: tz)
-            XCTAssertEqual(card.detail, vector["expect"] as? String, name)
+            let card = TopicCardModel(segment, zone: tz)
+            XCTAssertEqual(card.detail, topicCardDetail(segment, decisions: 0, zone: tz), name)
+            XCTAssertFalse(card.detail.contains("decision"), name)
             if let title = vector["expectTitle"] as? String { XCTAssertEqual(card.title, title, name) }
         }
         XCTAssertEqual(details.count, 7)
@@ -294,12 +294,6 @@ final class TopicsVectorTests: XCTestCase {
             let rows = try decode([TopicDecision].self, try XCTUnwrap(vector["decisions"]))
             let expect = try XCTUnwrap(vector["expect"] as? [String])
             XCTAssertEqual(Topics.cardDecisions(rows, of: botId, segmentId: segmentId).map(\.id), expect, name)
-            // The open card lists every one of them; a resting one counts
-            // them on one line, and has none with nothing to count.
-            let card = TopicCardModel(row(segmentId, botId), decisions: rows)
-            XCTAssertEqual(card.decisionRows.map(\.id), expect, name)
-            XCTAssertEqual(card.decisions, expect.count, name)
-            XCTAssertEqual(card.countLine == nil, expect.isEmpty, name)
         }
         XCTAssertEqual(listed.count, 6)
         // The wide card's columns are the ones the constant names.
@@ -320,7 +314,7 @@ final class TopicsVectorTests: XCTestCase {
             let name = try XCTUnwrap(item["name"] as? String)
             let segment = try decode(BotSegment.self, try XCTUnwrap(item["segment"]))
             XCTAssertEqual(segment.summaryNote, item["expect"] as? String, name)
-            XCTAssertEqual(TopicCardModel(segment, decisions: []).summaryNote, item["expect"] as? String, name)
+            XCTAssertEqual(TopicCardModel(segment).summaryNote, item["expect"] as? String, name)
         }
     }
 
@@ -359,26 +353,12 @@ final class TopicsVectorTests: XCTestCase {
                 id: "c1", botId: "b", chatId: "c1", seq: 1, state: .closed, reason: .idle, openedAt: 1)
             segment.title = vector["title"] as? String
             segment.summary = vector["summary"] as? String
-            let given = try XCTUnwrap(vector["decisions"] as? [[String: Any]])
-            let rows = try given.enumerated().map { n, d in
-                try decode(
-                    TopicDecision.self,
-                    [
-                        "id": "d\(n)", "botId": "b", "at": n + 1, "recordedAt": n + 1, "text": d["text"] ?? "",
-                        "words": d["words"] ?? "", "segmentId": "c1", "chatId": "c1",
-                    ] as [String: Any])
-            }
-            let card = TopicCardModel(segment, decisions: rows)
+            let card = TopicCardModel(segment)
             XCTAssertEqual(card.title, vector["title"] as? String, name)
             let abstract = card.abstract(cols: cols).text
             XCTAssertEqual(abstract, expect["abstract"] as? String, name)
             for mark in ["**", "`", "###"] { XCTAssertFalse(abstract.contains(mark), "\(name): \(mark)") }
             XCTAssertEqual(card.chinese, expect["chinese"] as? Bool, name)
-            XCTAssertEqual(card.countLine, expect["countLine"] as? String, name)
-            let shown = card.decisionRows.map {
-                ["text": topicPlainParagraph($0.shownText), "words": topicPlainParagraph($0.words)]
-            }
-            XCTAssertEqual(shown, expect["decisions"] as? [[String: String]], name)
         }
         XCTAssertEqual(Set(resting.map { ($0["decisions"] as? [Any])?.count ?? -1 }).count, 3)
     }

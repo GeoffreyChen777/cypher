@@ -122,7 +122,6 @@ final class TopicLeadMemo {
         botId: String,
         chatId: String,
         segments: [BotSegment],
-        decisions _: [TopicDecision],
         recordsVersion: UInt64? = nil,
         currentPost: (at: Int64, reason: SegmentReason)? = nil,
         zone: TimeZone = .current,
@@ -259,20 +258,6 @@ struct TopicCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             head
             summary
-            if !expanded, let count = card.countLine {
-                // The faintest ink on the card: the decisions are the open
-                // card's, and the card's own tap is the way to them.
-                Text(count)
-                    .font(Theme.sans(12, relativeTo: .caption))
-                    .foregroundStyle(Theme.textFaint)
-                    .lineLimit(1)
-                    .accessibilityIdentifier("topic-count-\(card.id)")
-            }
-            if expanded, card.decisions > 0 {
-                Rectangle().fill(Theme.border).frame(height: 0.5)
-                    .padding(.vertical, 2)
-                decisions
-            }
             if expanded, !card.detail.isEmpty {
                 Text(card.detail)
                     .font(Theme.sans(12, relativeTo: .caption))
@@ -360,40 +345,6 @@ struct TopicCardView: View {
                 TopicAbstractLayout.fitsLines($0, maxLines: TopicLimits.abstractLines, width: width, fontPx: fontPx)
             }.text
         }
-    }
-
-    /// The decisions themselves, on the open card only: every one of them,
-    /// each with the words the owner said it in, with room between them.
-    private var decisions: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach(card.decisionRows) { decision in
-                decisionRow(decision)
-            }
-        }
-    }
-
-    /// One decision as plain text (`topicPlainParagraph`), and the owner's
-    /// own words under it behind a thin rule.
-    private func decisionRow(_ decision: TopicDecision) -> some View {
-        let words = topicPlainParagraph(decision.words)
-        return VStack(alignment: .leading, spacing: 5) {
-            Text(topicPlainParagraph(decision.shownText))
-                .font(Theme.sans(13, relativeTo: .footnote))
-                .foregroundStyle(Theme.text)
-                .fixedSize(horizontal: false, vertical: true)
-            if !words.isEmpty {
-                Text(words)
-                    .font(Theme.sans(12, relativeTo: .caption))
-                    .foregroundStyle(Theme.textFaint)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 8)
-                    .overlay(alignment: .leading) {
-                        Rectangle().fill(Theme.border).frame(width: 1.5)
-                    }
-            }
-        }
-        .accessibilityElement(children: .combine)
     }
 }
 

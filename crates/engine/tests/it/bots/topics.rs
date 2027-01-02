@@ -1410,9 +1410,38 @@ async fn a_blocked_goal_in_a_plan_session_needs_the_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_turn_block_is_sent_only_when_it_changed() {
     let rig = Rig::new().await;
+    // Hold the background topics loop so only explicit ticks run cleanup while
+    // verifying legacy undoBotDecision does not broadcast into `[Workspace now]`.
+    rig.core.bots.hold_topics_host(true);
     let bot = rig.create_bot(false).await;
-    let second = close_a_topic(&rig, &bot, "Week one", Some("ship through a PR")).await;
-    let decision = rig.core.workspace.read_bot_records().decisions[0].clone();
+    let second = close_a_topic(&rig, &bot, "Week one", None).await;
+    // Seed a legacy botDecisions row directly to verify old undo RPC stays
+    // compatible and does NOT broadcast into `[Workspace now]`.
+    let legacy = p::BotDecision {
+        id: "d-legacy-turn".into(),
+        bot_id: bot.id.clone(),
+        at: now(),
+        recorded_at: now(),
+        text: "Ship through a PR".into(),
+        words: "ship through a PR".into(),
+        source: p::DecisionSource::Agent,
+        segment_id: second.clone(),
+        chat_id: second.clone(),
+        entry_id: None,
+        supersedes: Vec::new(),
+        superseded_by: None,
+        edit: None,
+        undo: None,
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_DECISIONS,
+            &legacy.id,
+            &legacy,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
     // Fresh idle-rolled topic starts quiet (no unrelated previous summary or
     // 24h ended work broadcast).
     rig.say(&second, "first").await;
@@ -1422,7 +1451,7 @@ async fn the_turn_block_is_sent_only_when_it_changed() {
     assert_eq!(rig.seen_in(&second).last().unwrap().prompt, "second");
     // Editing/undoing a legacy decision does NOT broadcast into `[Workspace now]`.
     rig.mutate(
-        serde_json::json!({ "op": "undoBotDecision", "decisionId": decision.id, "undone": true }),
+        serde_json::json!({ "op": "undoBotDecision", "decisionId": legacy.id, "undone": true }),
     )
     .await
     .unwrap();
@@ -1436,9 +1465,9 @@ async fn the_turn_block_is_sent_only_when_it_changed() {
     };
     rig.core
         .memory
-        .apply_edit(
-            &scope,
-            p::MemoryEdit::Save {
+        .edit(
+            scope,
+            p::MemoryEdit::Write {
                 path: p::MEMORY_INDEX.into(),
                 text: "- Always run cargo fmt before committing.\n".into(),
             },
@@ -1462,88 +1491,149 @@ async fn the_turn_block_is_sent_only_when_it_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn decisions_carry_across_topics() {
+async fn legacy_decisions_rpc_compat_no_injection_and_silent_cleanup() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
+    rig.core.bots.hold_topics_host(true);
     rig.set_idle_minutes(&bot.id, 360);
     let chat = bot.chat_id.clone();
     rig.say(&chat, "Option B, and pr 给 main 没问题合并").await;
-    // The owner's words, spacing aside.
-    let ok = bot_tool(
-        rig.client(),
-        &chat,
-        "record_decision",
-        serde_json::json!({ "decision": "Ship through a PR, merge when green", "quote": "pr给main没问题合并" }),
-    )
-    .await;
-    assert!(ok.starts_with("Recorded decision d-"), "{ok}");
-    let first = rig.core.workspace.read_bot_records().decisions[0].clone();
-    assert_eq!(first.words, "pr给main没问题合并");
-    assert!(
-        first
-            .entry_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("m-"))
-    );
-    // Words the owner didn't write: refused (the agent's, a notice's).
-    let handle = rig.core.doc_host.open(&chat).unwrap();
-    handle
-        .doc()
-        .push_message(&entry(
-            "bot-event-x",
-            MessageRole::User,
-            "[Plan done] merge it all",
-        ))
-        .unwrap();
-    for quote in ["ok", "merge it all", "Option C"] {
-        let refused = bot_tool(
-            rig.client(),
-            &chat,
-            "record_decision",
-            serde_json::json!({ "decision": "x", "quote": quote }),
+
+    // Seed legacy botDecisions rows (active, superseded, undone) + one for a
+    // remote-hosted workspace + one orphan for a deleted workspace.
+    let seed = |id: &str, bot_id: &str, text: &str, extra: Option<(&str, bool)>| p::BotDecision {
+        id: id.into(),
+        bot_id: bot_id.into(),
+        at: now(),
+        recorded_at: now(),
+        text: text.into(),
+        words: "Option B".into(),
+        source: p::DecisionSource::Agent,
+        segment_id: chat.clone(),
+        chat_id: chat.clone(),
+        entry_id: None,
+        supersedes: Vec::new(),
+        superseded_by: extra.and_then(|(by, u)| (!u).then(|| by.into())),
+        edit: None,
+        undo: extra.and_then(|(_, u)| {
+            u.then(|| p::DecisionUndo {
+                undone: true,
+                at: now(),
+            })
+        }),
+    };
+    let remote_bot_id = "bot-remote";
+    let remote_bot_row = serde_json::json!({
+        "id": remote_bot_id,
+        "name": "Remote",
+        "hostDeviceId": "other-device",
+        "chatId": "remote-chat",
+        "createdAt": now(),
+    });
+    rig.core
+        .workspace
+        .put_record(
+            "bots",
+            remote_bot_id,
+            &remote_bot_row,
+            cypher_engine::RecordFields::All,
         )
-        .await;
-        assert!(
-            refused.contains("isn't something your owner wrote"),
-            "{quote}: {refused}"
-        );
-    }
-    // Supersede.
-    let second = bot_tool(
-        rig.client(),
-        &chat,
-        "record_decision",
-        serde_json::json!({ "decision": "Take option B", "quote": "Option B", "supersedes": [first.id] }),
-    )
-    .await;
-    assert!(
-        second.contains(&format!("It replaces {}", first.id)),
-        "{second}"
-    );
-    let records = rig.core.workspace.read_bot_records();
-    let old: &p::BotDecision = records.decisions.iter().find(|d| d.id == first.id).unwrap();
-    assert!(!old.is_active());
-    let listed = bot_tool(rig.client(), &chat, "list_decisions", serde_json::json!({})).await;
-    assert!(
-        listed.contains("Take option B") && !listed.contains("merge when green"),
-        "{listed}"
-    );
-    // Owner edit: refused empty, then reaches the next topic's frozen block.
-    let new = p::active_decisions(&records.decisions, &bot.id)[0]
-        .id
-        .clone();
-    assert!(
-        rig.mutate(serde_json::json!({ "op": "editBotDecision", "decisionId": new, "text": " " }))
-            .await
-            .is_err()
-    );
-    rig.mutate(serde_json::json!({ "op": "editBotDecision", "decisionId": new, "text": "Option B, always" }))
-        .await
         .unwrap();
+    for row in [
+        seed("d-active", &bot.id, "Take option B", None),
+        seed("d-old", &bot.id, "Old rule", Some(("d-active", false))),
+        seed("d-undone", &bot.id, "Undone rule", Some(("", true))),
+        seed("d-remote", remote_bot_id, "Remote rule", None),
+        seed("d-orphan", "bot-deleted", "Orphan rule", None),
+    ] {
+        rig.core
+            .workspace
+            .put_record(
+                p::KIND_BOT_DECISIONS,
+                &row.id,
+                &row,
+                cypher_engine::RecordFields::All,
+            )
+            .unwrap();
+    }
+
+    // Legacy editBotDecision / undoBotDecision RPC remains deserialize-safe and
+    // returns clean validation errors without crashing.
+    assert!(
+        rig.mutate(serde_json::json!({
+            "op": "editBotDecision",
+            "decisionId": "d-active",
+            "text": " "
+        }))
+        .await
+        .is_err()
+    );
+    rig.mutate(serde_json::json!({
+        "op": "editBotDecision",
+        "decisionId": "d-active",
+        "text": "Option B, always"
+    }))
+    .await
+    .unwrap();
+    rig.mutate(serde_json::json!({
+        "op": "undoBotDecision",
+        "decisionId": "d-active",
+        "undone": true
+    }))
+    .await
+    .unwrap();
+    rig.mutate(serde_json::json!({
+        "op": "undoBotDecision",
+        "decisionId": "d-active",
+        "undone": false
+    }))
+    .await
+    .unwrap();
+    assert!(
+        rig.mutate(serde_json::json!({
+            "op": "undoBotDecision",
+            "decisionId": "d-does-not-exist",
+            "undone": true
+        }))
+        .await
+        .is_err()
+    );
+
+    // Host tick rolls over the topic AND silently clears all legacy
+    // botDecisions for hosted workspaces (+ orphan rows of deleted workspaces),
+    // while leaving remote-hosted workspaces untouched.
     rig.a_day(&chat).await;
     rig.tick(now() + 7 * H).await;
     let next = rig.bot(&bot.id).chat_id;
     assert_ne!(next, chat);
+
+    let left = rig.core.workspace.read_bot_records().decisions;
+    assert!(
+        left.iter().all(|d| d.bot_id != bot.id),
+        "all legacy decisions of hosted workspace must be silently cleared: {left:?}"
+    );
+    assert!(
+        left.iter().all(|d| d.bot_id != "bot-deleted"),
+        "orphan decisions of deleted workspaces must be swept: {left:?}"
+    );
+    assert_eq!(
+        left.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        vec!["d-remote"],
+        "decisions belonging to another host must not be touched"
+    );
+
+    // Second tick is an idempotent no-op.
+    rig.tick(now() + 8 * H).await;
+    let after_second = rig.core.workspace.read_bot_records().decisions;
+    assert_eq!(
+        after_second
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["d-remote"]
+    );
+
+    // New topic frozen digest & system prompt contain zero retired decisions.
     rig.say(&next, "hi").await;
     let system = rig.seen_in(&next).last().unwrap().system.clone().unwrap();
     let digest = rig
@@ -1554,36 +1644,19 @@ async fn decisions_carry_across_topics() {
         )
         .await
         .unwrap();
-    assert!(system.contains("Option B, always"), "{digest}\n{system}");
-    assert!(!system.contains("merge when green"));
-    // Only the workspace chat records.
-    let none = bot_tool(
-        rig.client(),
-        &chat,
-        "record_decision",
-        serde_json::json!({ "decision": "x", "quote": "Option B" }),
-    )
-    .await;
-    assert!(none.contains("workspace's own chat"), "{none}");
-    // Retention: 30 days after it stopped being active, a decision goes.
-    rig.tick(now() + 31 * 24 * H).await;
-    let left = rig.core.workspace.read_bot_records().decisions;
-    assert!(left.iter().all(|d| d.id != first.id), "retired");
-    assert!(left.iter().any(|d| d.id == new));
+    assert!(!system.contains("Option B, always"), "{digest}\n{system}");
+    assert!(
+        !system.contains("Decisions your owner made"),
+        "{digest}\n{system}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_close_pass_summarizes_and_catches_missed_decisions() {
+async fn the_close_pass_summarizes_without_recording_decisions() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
     let chat = bot.chat_id.clone();
-    close_a_topic(
-        &rig,
-        &bot,
-        "Phone sends stuck grey",
-        Some("use the room ledger"),
-    )
-    .await;
+    close_a_topic(&rig, &bot, "Phone sends stuck grey", None).await;
     let row = rig
         .rows(&bot.id)
         .into_iter()
@@ -1601,9 +1674,15 @@ async fn the_close_pass_summarizes_and_catches_missed_decisions() {
             .as_deref(),
         Some("Phone sends stuck grey")
     );
-    let decision = rig.core.workspace.read_bot_records().decisions[0].clone();
-    assert_eq!(decision.source, p::DecisionSource::Summary);
-    assert_eq!(decision.segment_id, chat);
+    assert!(
+        rig.core
+            .workspace
+            .read_bot_records()
+            .decisions
+            .iter()
+            .all(|d| d.bot_id != bot.id),
+        "close pass must not create botDecisions"
+    );
     // The pass's own request named the topic; its tools are only read_history and finish_topic.
     let pass = rig
         .seen
@@ -2415,9 +2494,9 @@ async fn memory_realtime_sync_and_turn1_local_recall_work_across_parallel_topics
     };
     rig.core
         .memory
-        .apply_edit(
-            &ws_scope,
-            p::MemoryEdit::Save {
+        .edit(
+            ws_scope,
+            p::MemoryEdit::Write {
                 path: "/linux-sigsegv.md".into(),
                 text: "# Linux SIGSEGV\nbot_schedule integration test hits SIGSEGV under Linux userns sandbox.\n".into(),
             },

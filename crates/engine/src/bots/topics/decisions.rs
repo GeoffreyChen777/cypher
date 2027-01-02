@@ -1,9 +1,7 @@
-//! The owner's decisions (docs/design/workspace-segments.md §6): recorded by
-//! the workspace agent (`record_decision`, in the turn) and by a topic's
-//! close pass, each anchored in a verified quote of the owner's own words;
-//! edited and undone by the owner (Mutate `editBotDecision` /
-//! `undoBotDecision`); retired by the host 30 days after they stopped being
-//! active, and past 300 active the oldest go.
+//! Legacy workspace decisions (`botDecisions` rows): tool exposure and prompt
+//! injection are retired; this module keeps backward-compatible tool/orphan
+//! handling and silently clears remaining `botDecisions` rows on hosted
+//! workspaces once the registry is synced.
 
 use serde::Deserialize;
 
@@ -15,8 +13,6 @@ use crate::bots::Bots;
 use crate::host::workspace_host::Fields;
 use crate::util::new_id;
 
-/// Inactive decisions are kept this long.
-const RETAIN_INACTIVE_MS: i64 = 30 * 24 * 3_600_000;
 const LIST_MAX: usize = 100;
 /// The least a quote holds: two characters that aren't spaces.
 const QUOTE_MIN_CHARS: usize = 2;
@@ -233,43 +229,26 @@ impl Bots {
         Ok(out.join("\n"))
     }
 
-    /// Retire `bot_id`'s decisions: inactive for 30 days, or the oldest
-    /// active past [`p::DECISIONS_ACTIVE_MAX`].
-    pub(super) fn retire_decisions(&self, bot_id: &str, now: i64) {
+    /// Silently clear all stored legacy `botDecisions` rows for `bot_id` once
+    /// the registry is synced. Idempotent: a zero-cost no-op once empty.
+    pub(super) fn retire_decisions(&self, bot_id: &str) {
         let ws = &self.inner.workspace;
+        if !ws.registry_synced() {
+            return;
+        }
         let records = ws.read_bot_records();
-        let mine: Vec<&BotDecision> = records
+        let retire: Vec<String> = records
             .decisions
             .iter()
             .filter(|d| d.bot_id == bot_id)
-            .collect();
-        let ended_at = |d: &BotDecision| -> Option<i64> {
-            if let Some(at) = d.undone_at() {
-                return Some(at);
-            }
-            let by = d.superseded_by.as_ref()?;
-            Some(
-                mine.iter()
-                    .find(|n| &n.id == by)
-                    .map_or(d.recorded_at, |n| n.recorded_at),
-            )
-        };
-        let mut retire: Vec<String> = mine
-            .iter()
-            .filter(|d| !d.is_active())
-            .filter(|d| ended_at(d).is_some_and(|at| now - at >= RETAIN_INACTIVE_MS))
             .map(|d| d.id.clone())
             .collect();
-        let active = p::active_decisions(&records.decisions, bot_id);
-        if active.len() > p::DECISIONS_ACTIVE_MAX {
-            retire.extend(
-                active[p::DECISIONS_ACTIVE_MAX..]
-                    .iter()
-                    .map(|d| d.id.clone()),
-            );
-        }
         if !retire.is_empty() {
-            tracing::info!(bot = %bot_id, count = retire.len(), "decisions retired");
+            tracing::info!(
+                bot = %bot_id,
+                count = retire.len(),
+                "legacy botDecisions cleared"
+            );
             ws.delete_records(p::KIND_BOT_DECISIONS, &retire);
         }
     }

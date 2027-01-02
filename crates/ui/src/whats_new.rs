@@ -48,7 +48,7 @@ pub const SLIDES: &[Slide] = &[
     },
     Slide {
         title: "Topic-anchored history",
-        body: "History, Decisions, Activity, Connections and Memory live in one sheet at the top \
+        body: "History, Activity, Connections and Memory live in one sheet at the top \
                of the sidebar. History groups each topic with the work it ran, plus All Work.",
         icon: icons::BOOK,
         image: Some(include_bytes!("../assets/whats-new/topic-history.png")),

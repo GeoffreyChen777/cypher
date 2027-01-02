@@ -713,8 +713,7 @@ impl Shell {
             .child(summary_row(
                 true,
                 "Transfers automatically",
-                "Memory, topic history, decisions, shortcuts, routines, and external connections."
-                    .to_string(),
+                "Memory, topic history, shortcuts, routines, and external connections.".to_string(),
             ))
             .child(summary_row(
                 false,

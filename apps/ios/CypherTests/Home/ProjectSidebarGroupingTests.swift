@@ -464,12 +464,11 @@ final class ProjectSidebarGroupingTests: XCTestCase {
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .history)), .history)
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .topic("seg1"))), .history)
 
-        // Chat-owned pages (Memory, Decisions) float no sidebar card per desktop `board.rs`
+        // Chat-owned pages (Memory) float no sidebar card per desktop `board.rs`
         XCTAssertNil(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .memory(.workspace(botId: botId)))))
         XCTAssertNil(
             WorkspaceBoardCard.cardOf(
                 .botPage(botId: botId, page: .memoryFile(.workspace(botId: botId), path: "MEMORY.md"))))
-        XCTAssertNil(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .decisions(segmentId: nil))))
 
         // Hidden threads resolve via threadKind (including topic-scoped routines)
         XCTAssertEqual(

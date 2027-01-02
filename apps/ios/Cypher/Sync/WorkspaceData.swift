@@ -175,10 +175,6 @@ protocol WorkspaceData: AnyObject {
     // Topics (docs/design/workspace-segments.md; live: WorkspaceStore+Bots.swift
     // and +DeviceRelay.swift). The demo has none: the defaults below refuse.
 
-    /// The owner's rewording of a decision (its `edit` field).
-    func editDecision(decisionId: String, text: String) async throws
-    /// Undo a decision, or restore it (its `undo` field).
-    func undoDecision(decisionId: String, undone: Bool) async throws
     /// "New topic after" (`Bot.topics`).
     func setTopicSettings(botId: String, settings: TopicSettings) async throws
     /// "Summarize again" on a fallback summary (the host's close pass).
@@ -247,8 +243,6 @@ extension WorkspaceData {
         throw RelayError.hostOffline
     }
 
-    func editDecision(decisionId: String, text: String) async throws { throw BotActionError.topicsUnavailable }
-    func undoDecision(decisionId: String, undone: Bool) async throws { throw BotActionError.topicsUnavailable }
     func setTopicSettings(botId: String, settings: TopicSettings) async throws {
         throw BotActionError.topicsUnavailable
     }

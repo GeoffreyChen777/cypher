@@ -207,21 +207,12 @@ final class TopicCardAbstractTests: XCTestCase {
         XCTAssertEqual(made, 3)
     }
 
-    /// A resting card counts its decisions on one faint line; the open card
-    /// lists every one of them with the owner's words.
-    func testTheOpenCardListsEveryDecision() throws {
-        let row = BotSegment(id: "c1", botId: "b", chatId: "c1", seq: 1, state: .closed, reason: .idle, openedAt: 1)
-        let decisions = try (1...5).map { n in
-            try JSONDecoder().decode(
-                TopicDecision.self,
-                from: Data(
-                    #"{"id":"d\#(n)","botId":"b","at":\#(n),"recordedAt":\#(n),"text":"t\#(n)","words":"w\#(n)","segmentId":"c1","chatId":"c1"}"#
-                        .utf8))
-        }
-        let card = TopicCardModel(row, decisions: decisions)
-        XCTAssertEqual(card.countLine, "5 decisions · open to read")
-        XCTAssertEqual(card.decisionRows.map(\.id), ["d1", "d2", "d3", "d4", "d5"])
-        XCTAssertEqual(card.decisionRows.map(\.words), ["w1", "w2", "w3", "w4", "w5"])
-        XCTAssertNil(TopicCardModel(row, decisions: []).countLine)
+    /// Topic cards omit retired decision counts from their detail line.
+    func testCardOmitsRetiredDecisionsFromDetail() {
+        var row = BotSegment(id: "c1", botId: "b", chatId: "c1", seq: 1, state: .closed, reason: .idle, openedAt: 1)
+        row.entries = 12
+        let card = TopicCardModel(row, zone: TimeZone(identifier: "UTC")!)
+        XCTAssertEqual(card.detail, "12 messages")
+        XCTAssertFalse(card.detail.contains("decision"))
     }
 }

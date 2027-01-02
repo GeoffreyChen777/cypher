@@ -6,15 +6,12 @@
 //! card's **Open** asks the shell to open that topic (loaded then,
 //! read-only, in the detail panel).
 //!
-//! A card rests on its date and title on one line, two lines of its summary
-//! that end at a sentence, and — when the topic holds decisions — one faint
-//! line counting them (the quiet card, `cypher_proto::bot_topics`). The
-//! decisions themselves, with the owner's verbatim words, and the topic's
-//! size and time range belong to the expanded card, which a click opens.
-//! The resting abstract, a decision and the words are plain text
-//! (`topic_plain_paragraph`: no `###`, `**` or backticks); the expanded
-//! card draws the whole summary as markdown, with the transcript's own
-//! renderer at the card's size.
+//! A card rests on its date and title on one line, and two lines of its
+//! summary that end at a sentence (the quiet card, `cypher_proto::bot_topics`).
+//! The topic's size and time range belong to the expanded card, which a click
+//! opens. The resting abstract is plain text (`topic_plain_paragraph`: no
+//! `###`, `**` or backticks); the expanded card draws the whole summary as
+//! markdown, with the transcript's own renderer at the card's size.
 //!
 //! Actions show on hover (and on an opened card) as an overlay at the
 //! card's top-right that takes no part in layout: the title spans the whole
@@ -36,10 +33,9 @@ use super::*;
 
 use chrono::TimeZone;
 use cypher_proto::{
-    Bot, BotDecision, BotSegment, SegmentReason, SummaryState, TOPIC_ABSTRACT_COLS, TimelineItem,
-    card_title, segments_of, timeline, topic_abstract_cols, topic_card_count_line, topic_card_date,
-    topic_card_decisions, topic_card_detail, topic_divider_label, topic_divider_reason,
-    topic_plain_paragraph, topic_summary_abstract, topic_text_is_chinese,
+    Bot, BotSegment, SegmentReason, SummaryState, TOPIC_ABSTRACT_COLS, TimelineItem, card_title,
+    segments_of, timeline, topic_abstract_cols, topic_card_date, topic_card_detail,
+    topic_divider_label, topic_divider_reason, topic_summary_abstract,
 };
 
 /// How many lines of its summary a resting card shows: the abstract is cut
@@ -152,16 +148,13 @@ pub struct TopicCard {
     /// Its one date, beside the title: "5 Dec", "5 Dec 2025"
     /// ([`topic_card_date`]). Empty when the row has no time at all.
     pub date: String,
-    /// "120 messages · 08:40–22:05 · 1 decision" ([`topic_card_detail`]):
+    /// "120 messages · 08:40–22:05" ([`topic_card_detail`]):
     /// the expanded card's last line, and nothing the resting one shows.
     pub detail: String,
     /// Its whole summary as written (markdown). The resting card shows an
     /// abstract of it cut for its own width ([`TopicCard::resting_abstract`]),
     /// as plain text; the expanded card draws all of it as markdown.
     pub summary: Option<String>,
-    /// The resting card's last, faintest line: "5 decisions · open to read",
-    /// "5 项决定 · 展开查看" ([`topic_card_count_line`]); `None` with no decisions.
-    pub count_line: Option<String>,
     /// Its close pass is queued or running.
     pub summarizing: bool,
     /// What the card says in place of a summary it doesn't have yet:
@@ -170,9 +163,6 @@ pub struct TopicCard {
     pub summary_note: Option<&'static str>,
     /// The summary is the engine's fallback: "Summarize again" is offered.
     pub fallback: bool,
-    /// Its active decisions, oldest first — the whole list, which the
-    /// expanded card shows. The resting card only counts them.
-    pub decisions: Vec<TopicCardDecision>,
 }
 
 impl TopicCard {
@@ -186,16 +176,6 @@ impl TopicCard {
             .map(|text| topic_summary_abstract(text, ABSTRACT_LINES, cols).0)
             .filter(|text| !text.is_empty())
     }
-}
-
-/// One decision as the expanded card lists it (§8.2 "Folded card").
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TopicCardDecision {
-    /// What it says: the owner's edit, else what was recorded
-    /// ([`BotDecision::shown_text`]), as plain text.
-    pub text: String,
-    /// The words the owner said it in, as plain text.
-    pub words: String,
 }
 
 /// The hairline before a topic (§8.2 "Divider").
@@ -213,12 +193,7 @@ pub struct TopicDivider {
 
 /// A topic's card from its row. `now` is the clock of the client drawing it,
 /// which is what tells the card's date whether it falls in the current year.
-pub fn topic_card<Tz: TimeZone>(
-    segment: &BotSegment,
-    decisions: &[BotDecision],
-    now: i64,
-    tz: &Tz,
-) -> TopicCard
+pub fn topic_card<Tz: TimeZone>(segment: &BotSegment, now: i64, tz: &Tz) -> TopicCard
 where
     Tz::Offset: std::fmt::Display,
 {
@@ -229,24 +204,13 @@ where
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let mine = topic_card_decisions(decisions, &segment.bot_id, &segment.id);
     let title = single_line(&card_title(segment));
-    // The card's own text, which says what language its count line is in.
-    let mut own = format!(
-        "{title}\n{}",
-        segment.summary.as_deref().unwrap_or_default()
-    );
-    for decision in &mine {
-        own.push('\n');
-        own.push_str(decision.shown_text());
-    }
     TopicCard {
         segment_id: segment.id.clone(),
         chat_id: segment.chat_id.clone(),
         title,
         date: topic_card_date(first, now, tz),
-        detail: topic_card_detail(segment, mine.len(), tz),
-        count_line: topic_card_count_line(mine.len(), topic_text_is_chinese(&own)),
+        detail: topic_card_detail(segment, 0, tz),
         summary,
         summarizing: matches!(
             segment.summary_state,
@@ -254,15 +218,6 @@ where
         ),
         summary_note: cypher_proto::topic_summary_note(segment),
         fallback: segment.summary_state == SummaryState::Fallback,
-        // One paragraph each, as plain text: a decision is a sentence, and
-        // the words are quoted as a fragment, not as the message's layout.
-        decisions: mine
-            .into_iter()
-            .map(|d| TopicCardDecision {
-                text: topic_plain_paragraph(d.shown_text()),
-                words: topic_plain_paragraph(&d.words),
-            })
-            .collect(),
     }
 }
 
@@ -275,7 +230,6 @@ where
 pub fn topic_lead<Tz: TimeZone>(
     bot: &Bot,
     segments: &[BotSegment],
-    decisions: &[BotDecision],
     current_post: Option<(i64, SegmentReason)>,
     now: i64,
     tz: &Tz,
@@ -296,7 +250,7 @@ where
         match item {
             TimelineItem::Card(id) => {
                 if let Some(segment) = mine.iter().find(|s| s.id == id) {
-                    lead.push(TopicLead::Card(topic_card(segment, decisions, now, tz)));
+                    lead.push(TopicLead::Card(topic_card(segment, now, tz)));
                 }
             }
             TimelineItem::Divider(id) => {
@@ -1104,68 +1058,6 @@ impl Transcript {
                 );
             }
         }
-        // Resting: one faint line that counts the decisions. Plain text —
-        // the card it sits on is what a click on it unfolds.
-        let count = (!open)
-            .then(|| card.count_line.clone())
-            .flatten()
-            .map(|line| {
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
-                    .text_color(theme.text_faint)
-                    .debug_selector({
-                        let key = format!("topic-count-{}", card.segment_id);
-                        move || key.clone()
-                    })
-                    .child(SharedString::from(line))
-            });
-        // Opened: every decision, each with the words the owner said it in,
-        // behind a hairline and with room between them.
-        let decisions = (open && !card.decisions.is_empty()).then(|| {
-            div()
-                .w_full()
-                .mt(px(4.0))
-                .pt(px(10.0))
-                .border_t_1()
-                .border_color(theme.border)
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .debug_selector({
-                    let key = format!("topic-decisions-{}", card.segment_id);
-                    move || key.clone()
-                })
-                .children(card.decisions.iter().map(|decision| {
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .line_height(px(18.0))
-                                .text_color(theme.text)
-                                .child(SharedString::from(decision.text.clone())),
-                        )
-                        .when(!decision.words.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .border_l_1()
-                                    .border_color(theme.border)
-                                    .pl(px(8.0))
-                                    .text_size(px(11.5))
-                                    .line_height(px(16.0))
-                                    .text_color(theme.text_faint)
-                                    .child(SharedString::from(decision.words.clone())),
-                            )
-                        })
-                }))
-        });
         // The card's own text width, read where it is painted: the header
         // row spans exactly what the abstract below it does. The abstract
         // was cut for the width known when this row was built; when the
@@ -1271,8 +1163,6 @@ impl Transcript {
             .gap(px(4.0))
             .child(header)
             .children(summary)
-            .children(count)
-            .children(decisions)
             .children(detail)
             // The actions, over the title row's faded right end: out of the
             // layout, centred on the title's line, their labels' right edge
@@ -1452,7 +1342,7 @@ mod tests {
                 "botSegments" => {
                     let row: BotSegment = serde_json::from_value(case["fields"].clone()).unwrap();
                     assert_eq!(card_title(&row), expect["cardTitle"], "{name}");
-                    let card = topic_card(&row, &[], NOW, &Utc);
+                    let card = topic_card(&row, NOW, &Utc);
                     assert_eq!(card.title, expect["cardTitle"], "{name}");
                     for (field, value) in [
                         ("state", serde_json::to_value(row.state).unwrap()),
@@ -1468,7 +1358,8 @@ mod tests {
                     }
                 }
                 "botDecisions" => {
-                    let row: BotDecision = serde_json::from_value(case["fields"].clone()).unwrap();
+                    let row: cypher_proto::BotDecision =
+                        serde_json::from_value(case["fields"].clone()).unwrap();
                     assert_eq!(row.shown_text(), expect["shownText"], "{name}");
                     assert_eq!(row.is_active(), expect["active"], "{name}");
                     if let Some(source) = expect.get("source") {
@@ -1534,7 +1425,7 @@ mod tests {
                 .collect();
             assert_eq!(serde_json::Value::Array(got), case["expect"], "{name}");
             // The lead is the timeline without its current transcript.
-            let lead = topic_lead(&bot, &segments, &[], None, NOW, &Utc);
+            let lead = topic_lead(&bot, &segments, None, NOW, &Utc);
             let ids: Vec<serde_json::Value> = lead
                 .iter()
                 .map(|item| match item {
@@ -1552,7 +1443,7 @@ mod tests {
             assert_eq!(ids, want, "{name}: lead");
         }
         for case in vector["decisionsOrder"].as_array().unwrap() {
-            let decisions: Vec<BotDecision> =
+            let decisions: Vec<cypher_proto::BotDecision> =
                 serde_json::from_value(case["decisions"].clone()).unwrap();
             let got: Vec<&str> =
                 cypher_proto::active_decisions(&decisions, case["bot"].as_str().unwrap())
@@ -1570,7 +1461,7 @@ mod tests {
     }
 
     /// One decision row of `segment_id`, said at `at`.
-    fn decision(id: &str, segment_id: &str, at: i64) -> BotDecision {
+    fn decision(id: &str, segment_id: &str, at: i64) -> cypher_proto::BotDecision {
         serde_json::from_value(serde_json::json!({
             "id": id, "botId": "b", "at": at, "recordedAt": at,
             "text": format!("decision {id}"), "words": format!("words {id}"),
@@ -1579,9 +1470,9 @@ mod tests {
         .unwrap()
     }
 
-    /// A card's resting state: its one date and title, an abstract of its
-    /// summary, and the decisions themselves — with the size, the times and
-    /// the decision count held back for the expanded card's detail line.
+    /// A card's resting state: its one date and title, and an abstract of its
+    /// summary — with the size and times held back for the expanded card's
+    /// detail line (no retired decisions count or list).
     #[test]
     fn cards_say_when_what_and_how_far_the_summary_got() {
         let mut row = segment("c1", 1, "closed", "idle", 1_764_230_400_000);
@@ -1589,7 +1480,7 @@ mod tests {
         row.last_at = Some(1_764_280_800_000); // 27 Nov 2025 22:00 UTC
         row.entries = 120;
         row.summary_state = SummaryState::Running;
-        let card = topic_card(&row, &[], NOW, &Utc);
+        let card = topic_card(&row, NOW, &Utc);
         assert_eq!(card.title, "Topic 1");
         // Drawn in 2026: a 2025 topic names its year.
         assert_eq!(card.date, "27 Nov 2025");
@@ -1599,7 +1490,6 @@ mod tests {
         assert_eq!(card.summary_note, Some(cypher_proto::TOPIC_SUMMARIZING));
         assert_eq!(card.summary, None);
         assert_eq!(card.resting_abstract(TOPIC_ABSTRACT_COLS), None);
-        assert!(card.decisions.is_empty());
         // A pass that failed, waiting for the next attempt: the card says the
         // host will try again instead of "Summarizing…" all that time.
         let mut waiting = row.clone();
@@ -1610,20 +1500,13 @@ mod tests {
             attempts: 1,
         });
         assert_eq!(
-            topic_card(&waiting, &[], NOW, &Utc).summary_note,
+            topic_card(&waiting, NOW, &Utc).summary_note,
             Some(cypher_proto::TOPIC_SUMMARY_RETRYING)
         );
-        // A summary the engine fell back to, and two decisions of the
-        // owner's: the card carries both decisions and their words, and the
-        // count reaches the detail line.
+        // A summary the engine fell back to: detail line never appends retired decisions.
         row.summary = Some("Shipped it.".into());
         row.summary_state = SummaryState::Fallback;
-        let card = topic_card(
-            &row,
-            &[decision("d2", "c1", 200), decision("d1", "c1", 100)],
-            NOW,
-            &Utc,
-        );
+        let card = topic_card(&row, NOW, &Utc);
         assert_eq!(card.summary.as_deref(), Some("Shipped it."));
         // Short enough to stand whole: the abstract is the summary.
         assert_eq!(
@@ -1633,29 +1516,18 @@ mod tests {
         // A card too narrow for any of it shows none of it.
         assert_eq!(card.resting_abstract(0), None);
         assert!(card.fallback && !card.summarizing);
-        let said: Vec<&str> = card.decisions.iter().map(|d| d.text.as_str()).collect();
-        assert_eq!(said, ["decision d1", "decision d2"], "oldest first");
-        // At rest they are one faint line that counts them.
-        assert_eq!(
-            card.count_line.as_deref(),
-            Some("2 decisions · open to read")
-        );
-        let words: Vec<&str> = card.decisions.iter().map(|d| d.words.as_str()).collect();
-        assert_eq!(words, ["words d1", "words d2"]);
-        assert_eq!(card.detail, "120 messages · 08:00–22:00 · 2 decisions");
+        assert_eq!(card.detail, "120 messages · 08:00–22:00");
         // A topic with no time at all shows no date and says nothing.
         let empty = segment("c2", 2, "closed", "idle", 0);
-        let card = topic_card(&empty, &[], NOW, &Utc);
+        let card = topic_card(&empty, NOW, &Utc);
         assert_eq!(card.date, "");
         assert_eq!(card.detail, "");
-        // No decisions: no count line at all.
-        assert_eq!(card.count_line, None);
     }
 
     /// The vector's quiet-card sections as the desktop card carries them:
-    /// the date, the abstract at each case's own width, the detail line (fed
-    /// by the card's own decision count) and the decisions it lists (iOS
-    /// reads the same cases; the rules themselves are cypher_proto's).
+    /// the date, the abstract at each case's own width, and the detail line
+    /// (retired decisions are never surfaced on UI cards; protocol helpers
+    /// still match the shared vectors for compatibility).
     #[test]
     fn quiet_card_vectors() {
         let vector = vector();
@@ -1670,7 +1542,7 @@ mod tests {
             row.first_at = Some(at);
             let now = case["now"].as_i64().unwrap();
             assert_eq!(
-                topic_card(&row, &[], now, &tz(case)).date,
+                topic_card(&row, now, &tz(case)).date,
                 case["expect"],
                 "{name}"
             );
@@ -1696,7 +1568,7 @@ mod tests {
             }
             let mut row = segment("c1", 1, "closed", "idle", 1);
             row.summary = summary.map(str::to_owned);
-            let card = topic_card(&row, &[], NOW, &Utc);
+            let card = topic_card(&row, NOW, &Utc);
             assert_eq!(
                 card.resting_abstract(cols).as_deref(),
                 (!want.is_empty()).then_some(want),
@@ -1744,29 +1616,36 @@ mod tests {
         for case in vector["cardDetail"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let row: BotSegment = serde_json::from_value(case["segment"].clone()).unwrap();
-            let decisions: Vec<BotDecision> = (0..case["decisions"].as_u64().unwrap())
-                .map(|n| decision(&format!("d{n}"), &row.id, 100 + n as i64))
-                .collect();
-            let card = topic_card(&row, &decisions, NOW, &tz(case));
-            assert_eq!(card.detail, case["expect"], "{name}");
+            let decisions = case["decisions"].as_u64().unwrap() as usize;
+            assert_eq!(
+                topic_card_detail(&row, decisions, &tz(case)),
+                case["expect"],
+                "{name}"
+            );
+            // UI cards always omit retired decision counts from their detail line.
+            let card = topic_card(&row, NOW, &tz(case));
+            assert_eq!(card.detail, topic_card_detail(&row, 0, &tz(case)), "{name}");
+            assert!(!card.detail.contains("decision"), "{name}: {}", card.detail);
         }
         for case in vector["cardDecisions"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
-            let decisions: Vec<BotDecision> =
+            let decisions: Vec<cypher_proto::BotDecision> =
                 serde_json::from_value(case["decisions"].clone()).unwrap();
-            let row = segment(case["segmentId"].as_str().unwrap(), 1, "closed", "idle", 1);
-            let card = topic_card(&row, &decisions, NOW, &Utc);
-            // The card holds them all, in order, with the words under them.
-            let texts: Vec<String> = card.decisions.iter().map(|d| d.text.clone()).collect();
+            let got: Vec<String> = cypher_proto::topic_card_decisions(
+                &decisions,
+                "b",
+                case["segmentId"].as_str().unwrap(),
+            )
+            .into_iter()
+            .map(|d| d.id.clone())
+            .collect();
             let want: Vec<String> = case["expect"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|id| format!("decision {}", id.as_str().unwrap()))
+                .map(|id| id.as_str().unwrap().to_string())
                 .collect();
-            assert_eq!(texts, want, "{name}");
-            // Resting, it only counts them — and says nothing with none.
-            assert_eq!(card.count_line.is_none(), texts.is_empty(), "{name}");
+            assert_eq!(got, want, "{name}");
         }
         // Markdown as card text: what a resting card cuts its abstract
         // from (the opened card draws the markdown itself).
@@ -1774,32 +1653,20 @@ mod tests {
             let name = case["name"].as_str().unwrap();
             let mut row = segment("c1", 1, "closed", "idle", 1);
             row.summary = case["markdown"].as_str().map(str::to_owned);
-            let card = topic_card(&row, &[], NOW, &Utc);
+            let card = topic_card(&row, NOW, &Utc);
             let want = case["paragraph"].as_str().unwrap();
             // A budget that holds the whole paragraph: the abstract is it.
             let whole = card.resting_abstract(4 * want.chars().count() + 8);
             assert_eq!(whole.as_deref().unwrap_or(""), want, "{name}");
         }
-        // The whole resting shape, as iOS reads it too.
+        // The resting card abstract & title match the shared vector (decisions
+        // are retired from UI rendering).
         for case in vector["restingCard"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let mut row = segment("c1", 1, "closed", "idle", 1);
             row.title = case["title"].as_str().map(str::to_owned);
             row.summary = case["summary"].as_str().map(str::to_owned);
-            let decisions: Vec<BotDecision> = case["decisions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .map(|(n, d)| {
-                    serde_json::from_value(serde_json::json!({
-                        "id": format!("d{n}"), "botId": "b", "at": n + 1, "recordedAt": n + 1,
-                        "text": d["text"], "words": d["words"], "segmentId": "c1", "chatId": "c1",
-                    }))
-                    .unwrap()
-                })
-                .collect();
-            let card = topic_card(&row, &decisions, NOW, &Utc);
+            let card = topic_card(&row, NOW, &Utc);
             let expect = &case["expect"];
             assert_eq!(card.title, case["title"], "{name}");
             let cols = case["cols"].as_u64().unwrap() as usize;
@@ -1807,21 +1674,6 @@ mod tests {
                 serde_json::json!(card.resting_abstract(cols)),
                 expect["abstract"],
                 "{name}: abstract"
-            );
-            assert_eq!(
-                serde_json::json!(card.count_line),
-                expect["countLine"],
-                "{name}: count line"
-            );
-            let shown: Vec<serde_json::Value> = card
-                .decisions
-                .iter()
-                .map(|d| serde_json::json!({"text": d.text, "words": d.words}))
-                .collect();
-            assert_eq!(
-                serde_json::Value::Array(shown),
-                expect["decisions"],
-                "{name}: decisions"
             );
         }
     }
@@ -1844,7 +1696,7 @@ mod tests {
         // card finished.
         let mut row = segment("c1", 1, "closed", "idle", 1);
         row.summary = Some(SUMMARY.into());
-        let card = topic_card(&row, &[], NOW, &Utc);
+        let card = topic_card(&row, NOW, &Utc);
         let wide = card.resting_abstract(TOPIC_ABSTRACT_COLS).unwrap();
         let narrow = card.resting_abstract(60).unwrap();
         assert_eq!(
@@ -1927,7 +1779,6 @@ mod tests {
                 t.topics.lead_override = Some(topic_lead(
                     bot,
                     &s.bot_records.segments,
-                    &s.bot_records.decisions,
                     None,
                     NOW,
                     &chrono::Utc,
@@ -2018,12 +1869,11 @@ mod tests {
         });
     }
 
-    /// The card is the one gesture: a click on its count line is a click on
-    /// the card and unfolds it, where every decision is listed; nothing else
-    /// on a resting card takes a click, and Open is not drawn until the row
-    /// is hovered.
+    /// Clicking a resting card unfolds its full summary without rendering any
+    /// retired decision count line or decision list, even when legacy
+    /// `bot_records.decisions` rows are present.
     #[gpui::test]
-    fn the_count_line_is_the_cards_own_click(cx: &mut gpui::TestAppContext) {
+    fn clicking_the_card_unfolds_without_decisions(cx: &mut gpui::TestAppContext) {
         let mut rig = CardRig::new(cx, 900.0);
         let events = std::rc::Rc::new(std::cell::Cell::new(0usize));
         rig.visual.update(|_, cx| {
@@ -2034,23 +1884,24 @@ mod tests {
             .detach();
         });
         assert!(rig.visual.debug_bounds("topic-open-c1").is_none());
-        // At rest: no decision is drawn, only the line that counts them.
+        // At rest: no decision count line or decision list is drawn.
+        assert!(rig.visual.debug_bounds("topic-count-c1").is_none());
         assert!(rig.visual.debug_bounds("topic-decisions-c1").is_none());
-        let count = rig
+        let abstract_bounds = rig
             .visual
-            .debug_bounds("topic-count-c1")
-            .expect("four decisions, counted on one line");
+            .debug_bounds("topic-abstract-c1")
+            .expect("resting card draws its abstract");
         rig.visual
-            .simulate_click(count.center(), gpui::Modifiers::none());
+            .simulate_click(abstract_bounds.center(), gpui::Modifiers::none());
         rig.frames(2);
         let open = rig
             .transcript
             .read_with(&rig.visual, |t, _| t.topics.open_summaries.contains("c1"));
-        assert!(open, "a click on the count line unfolds the card");
+        assert!(open, "clicking the card unfolds it");
         assert_eq!(events.get(), 0, "and does nothing else");
-        // Unfolded, every decision is listed and nothing is left to count.
+        // Unfolded: still zero retired decision rows or counts; Open is shown.
         assert!(rig.visual.debug_bounds("topic-count-c1").is_none());
-        assert!(rig.visual.debug_bounds("topic-decisions-c1").is_some());
+        assert!(rig.visual.debug_bounds("topic-decisions-c1").is_none());
         assert!(rig.visual.debug_bounds("topic-open-c1").is_some());
     }
 
@@ -2420,7 +2271,7 @@ mod tests {
                 segment("c1", 1, "closed", "first", 0),
                 segment("c2", 2, "open", "idle", case["at"].as_i64().unwrap()),
             ];
-            let lead = topic_lead(&bot("b", "c2"), &rows, &[], None, NOW, &tz(case));
+            let lead = topic_lead(&bot("b", "c2"), &rows, None, NOW, &tz(case));
             let Some(TopicLead::Divider(divider)) = lead.get(1) else {
                 panic!("{name}: no divider");
             };
@@ -2436,7 +2287,7 @@ mod tests {
             };
             let mut open = current.clone();
             open.state = cypher_proto::SegmentState::Open;
-            let lead = topic_lead(&bot("b", &open.id), &[prev, open], &[], None, NOW, &Utc);
+            let lead = topic_lead(&bot("b", &open.id), &[prev, open], None, NOW, &Utc);
             let Some(TopicLead::Divider(divider)) = lead.get(1) else {
                 panic!("{name}: no divider");
             };
@@ -2467,7 +2318,6 @@ mod tests {
         let lead = topic_lead(
             &bot,
             std::slice::from_ref(&range),
-            &[],
             Some((3 * 3_600_000, SegmentReason::Idle)),
             NOW,
             &Utc,
@@ -2483,7 +2333,7 @@ mod tests {
         let mut second = range.clone();
         second.id = "x0:2".into();
         second.seq = 2;
-        let lead = topic_lead(&bot, &[range, second], &[], None, NOW, &Utc);
+        let lead = topic_lead(&bot, &[range, second], None, NOW, &Utc);
         let TopicLead::Divider(between) = &lead[1] else {
             panic!("no divider");
         };
@@ -2495,7 +2345,7 @@ mod tests {
         let bot = bot("b", "c2");
         let prev = segment("c1", 1, "closed", "first", 1_000);
         let cur = segment("c2", 2, "open", "hostTransfer", 2_000);
-        let lead = topic_lead(&bot, &[prev.clone(), cur], &[], None, NOW, &Utc);
+        let lead = topic_lead(&bot, &[prev.clone(), cur], None, NOW, &Utc);
         let TopicLead::Divider(divider) = &lead[1] else {
             panic!("expected divider for hostTransfer segment");
         };
@@ -2522,7 +2372,7 @@ mod tests {
         };
         let post = opening_post(&[post_entry], "c2");
         assert_eq!(post, Some((2_000, SegmentReason::HostTransfer)));
-        let lead = topic_lead(&bot, &[prev], &[], post, NOW, &Utc);
+        let lead = topic_lead(&bot, &[prev], post, NOW, &Utc);
         let TopicLead::Divider(divider) = &lead[1] else {
             panic!("expected divider from opening post");
         };

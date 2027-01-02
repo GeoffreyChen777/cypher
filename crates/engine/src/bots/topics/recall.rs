@@ -447,10 +447,11 @@ pub(super) fn extract_query(prompt: &str) -> Option<QueryPlan> {
             if !seen.insert(lower.clone()) {
                 continue;
             }
-            let has_inner_upper = raw.chars().skip(1).any(|ch| ch.is_ascii_uppercase());
+            let is_camel_case = raw.chars().any(|ch| ch.is_ascii_lowercase())
+                && raw.chars().skip(1).any(|ch| ch.is_ascii_uppercase());
             let has_sep_or_digit = raw.contains('_') || raw.chars().any(|ch| ch.is_ascii_digit());
             let high_specificity =
-                !generic && (len >= 7 || has_inner_upper || (has_sep_or_digit && len >= 4));
+                !generic && (is_camel_case || (has_sep_or_digit && len >= 4) || len >= 12);
             let weight = if generic {
                 0.45
             } else if high_specificity {
@@ -477,7 +478,7 @@ pub(super) fn extract_query(prompt: &str) -> Option<QueryPlan> {
             concepts.push(Concept {
                 kind: ConceptKind::Latin {
                     token: lower,
-                    require_boundary: len <= 4,
+                    require_boundary: !raw.contains('_'),
                     high_specificity,
                 },
                 weight,
@@ -603,14 +604,14 @@ fn contains_latin_boundary(original: &str, lower: &str, needle: &str) -> bool {
         let end = start + nlen;
         let left_ok = start == 0 || {
             let prev = lower_bytes[start - 1];
-            !prev.is_ascii_alphanumeric()
+            (!prev.is_ascii_alphanumeric() && prev != b'_')
                 || (orig_bytes.len() == lower_bytes.len()
                     && orig_bytes[start - 1].is_ascii_lowercase()
                     && orig_bytes[start].is_ascii_uppercase())
         };
         let right_ok = end == lower_bytes.len() || {
             let next = lower_bytes[end];
-            !next.is_ascii_alphanumeric()
+            (!next.is_ascii_alphanumeric() && next != b'_')
                 || (orig_bytes.len() == lower_bytes.len()
                     && orig_bytes[end - 1].is_ascii_lowercase()
                     && orig_bytes[end].is_ascii_uppercase())
@@ -687,7 +688,7 @@ fn evaluate_match(plan: &QueryPlan, title_orig: &str, body_orig: &str) -> MatchE
                     eval.matched_weight += concept.weight * mult;
                     if concept.is_strong {
                         eval.strong_hits += 1;
-                        if *high_specificity || (in_title && token.len() >= 5) {
+                        if *high_specificity {
                             eval.high_specificity_single = true;
                         }
                     }
@@ -1282,6 +1283,30 @@ mod tests {
             "Landing page uses optical-macro layout and WebKit verification.",
         );
         assert!(!passes_precision_gate(&en_plan, &mem_miss), "{mem_miss:?}");
+
+        // Single ordinary English / ALL-CAPS words must NOT pass the precision
+        // gate alone, and must not match inside an underscore identifier.
+        for (prompt, title, body) in [
+            (
+                "What changed in billing?",
+                "Billing session",
+                "billing fixes",
+            ),
+            ("FETCH the news", "Web session", "FETCH the changelog"),
+            (
+                "check sibling status",
+                "Billing Fix",
+                "SECRET_SIBLING_TRANSCRIPT_PAYLOAD_XYZ [hold]",
+            ),
+        ] {
+            if let Some(plan) = extract_query(prompt) {
+                let eval = evaluate_match(&plan, title, body);
+                assert!(
+                    !passes_precision_gate(&plan, &eval),
+                    "single ordinary word should not trigger recall for {prompt:?}: {eval:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -194,7 +194,7 @@ impl Bots {
                 }
                 tracing::warn!(bot = %bot.id, error = %err, "topics: tending failed");
             }
-            self.retire_decisions(&bot.id, now);
+            self.retire_decisions(&bot.id);
         }
         if let Err(err) = self.tend_passes(now).await {
             tracing::warn!(error = %err, "topics: close pass failed");

@@ -72,7 +72,8 @@ final class HistorySearchTests: XCTestCase {
         XCTAssertEqual(old.entryId, "m-250")
         XCTAssertEqual(BotPage.topic(old.segmentId, entryId: old.entryId), .topic("x0:3", entryId: "m-250"))
         XCTAssertEqual(BotPage(launchSpec: "board:topic:x0:3", botId: "b"), .topic("x0:3"))
-        XCTAssertEqual(BotPage(launchSpec: "board:decisions", botId: "b"), .decisions(segmentId: nil))
+        XCTAssertEqual(BotPage(launchSpec: "board:decisions", botId: "b"), .overview)
+        XCTAssertEqual(BotPage(launchSpec: "board:decisions:c1", botId: "b"), .overview)
     }
 
     func testOfflineSearchFiltersTitlesAndSummaries() {
