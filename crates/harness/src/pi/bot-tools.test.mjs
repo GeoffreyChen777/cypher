@@ -99,6 +99,14 @@ test("the direct-tool gate lets a call through only on allow", async () => {
   assert.equal(await gate({ toolName: "memory", input: {} }), undefined, "not one of Pi's own tools");
   globalThis.botToolsEngine = async () => ({ text: "Work directly is off.", isError: true });
   assert.deepEqual(await gate({ toolName: "bash", input: { command: "ls" } }), { block: true, reason: "Work directly is off." });
+  assert.deepEqual(await gate({ toolName: "wait", input: { label: "CI", command: "gh pr checks 1" } }), { block: true, reason: "Work directly is off." });
+  let seenArgs;
+  globalThis.botToolsEngine = async (_method, params) => {
+    seenArgs = params.args;
+    return { text: "allow" };
+  };
+  assert.equal(await gate({ toolName: "wait", input: { label: "job", pid: 42, log_path: "/tmp/job.log" } }), undefined);
+  assert.deepEqual(seenArgs, { tool: "wait", command: undefined, path: "/tmp/job.log" });
   globalThis.botToolsEngine = async () => ({ text: "allow", isError: true });
   assert.equal((await gate({ toolName: "bash", input: { command: "ls" } })).block, true, "a flagged answer never allows");
   // Backward-compatible non-blocking routing hint: `allow` with side-band `hint`

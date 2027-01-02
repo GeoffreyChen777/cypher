@@ -1682,4 +1682,43 @@ mod tests {
             "Used desktop control 3 times"
         );
     }
+
+    #[test]
+    fn wait_tool_chip_summary_and_plugin_prefix() {
+        let bare = bot_call(
+            "wait",
+            serde_json::json!({
+                "label": "PR #186 CI",
+                "command": "gh pr checks 186",
+                "until": "exit_zero",
+                "interval": 10,
+                "timeout": 600
+            }),
+        );
+        assert_eq!(tool_chip_content(&bare), ("Wait", "PR #186 CI".to_string()));
+        assert!(!tool_param_is_code(&bare));
+        let display = super::super::tool_display(&bare);
+        assert_eq!(display.icon, "wait");
+        assert_eq!(super::super::tool_icon(display.icon).desktop, "hourglass");
+        assert_eq!(super::super::tool_icon(display.icon).sf_symbol, "hourglass");
+
+        let plugin_prefixed = bot_call(
+            "mcp_cypher-antigravity_cypher_wait",
+            serde_json::json!({ "label": "cargo test", "pid": 4242 }),
+        );
+        assert_eq!(
+            tool_chip_content(&plugin_prefixed),
+            ("Wait", "cargo test".to_string())
+        );
+        assert_eq!(super::super::tool_display(&plugin_prefixed).icon, "wait");
+
+        assert_eq!(
+            tool_group_summary(&[(bare.clone(), false)]),
+            "Waited 1 time"
+        );
+        assert_eq!(
+            tool_group_summary(&[(bare, false), (plugin_prefixed, false)]),
+            "Waited 2 times"
+        );
+    }
 }

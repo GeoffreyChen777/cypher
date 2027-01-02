@@ -104,8 +104,8 @@ stage_isolated_runtime() {
   cp "$spec"/agy-driver/*.ts "$spec/agy-driver/main.mjs" "$spec/agy-driver/hook-bridge.mjs" \
     "$spec/agy-driver/hook-watchdog.mjs" "$spec/agy-driver/mcp-bridge.mjs" \
     "$spec/agy-driver/package.json" "$stage/agy-driver/"
-  cp "$spec/agy-plugin/plugin.json" "$spec/agy-plugin/hooks.json" "$stage/agy-plugin/"
-  cp "$spec/agy-plugin/scripts/gate.sh" "$stage/agy-plugin/scripts/"
+  cp "$spec/agy-plugin/plugin.json" "$spec/agy-plugin/hooks.json" "$spec/agy-plugin/mcp_config.json" "$stage/agy-plugin/"
+  cp "$spec/agy-plugin/scripts/gate.sh" "$spec/agy-plugin/scripts/mcp.sh" "$stage/agy-plugin/scripts/"
   cp "$spec/provider-service.mjs" "$spec/model-service.mjs" "$spec/pi-worker.mjs" \
     "$spec/session-context.ts" "$spec/session-pgroups.ts" "$stage/"
 

@@ -42,7 +42,7 @@ import { piRipgrepFetch } from "../policy/discover.ts";
 import { OWNER_WORDS_ENV, parseOwnerWords } from "../policy/explicit.ts";
 import { SEED_ENV } from "../policy/grants.ts";
 import { piHelperModels } from "../features/claude-one-off.ts";
-import { checkedTools, OWN_TOOLS } from "../tools/checked-tools.ts";
+import { checkedTools, OWN_TOOLS, waitTool } from "../tools/checked-tools.ts";
 import type { CheckedChat } from "../tools/checked-tools.ts";
 import { registerPiTools } from "../tools/pi.ts";
 import { currentSessionContext, installSessionFsHook, sessionEnv } from "../session-context.ts";
@@ -53,7 +53,25 @@ export { OWN_TOOLS };
 export default function cypherPermissions(pi: ExtensionAPI): void {
   const sessionCtx = currentSessionContext();
   const agentDir = sessionCtx?.agentDir ?? getAgentDir();
-  if (!permissionControlEnabled(agentDir)) return;
+  if (!permissionControlEnabled(agentDir)) {
+    // Permission control is off so Pi's built-in file/shell tools run directly,
+    // but `wait` is Cypher's own tool (Pi has no built-in equivalent) and still registers unchecked.
+    const shellSettings = () => {
+      const settings = pi.getSettings() as { shellPath?: string; shellCommandPrefix?: string };
+      const shell = settings.shellPath && existsSync(settings.shellPath) ? settings.shellPath : existsSync("/bin/bash") ? "/bin/bash" : "bash";
+      return { shellPath: settings.shellPath, commandPrefix: settings.shellCommandPrefix, shell };
+    };
+    const unchecked = { enforcing: false, floorOnly: false, syncLevel: async () => {} } as unknown as Permissions;
+    registerPiTools(pi, [waitTool()], (ctx): CheckedChat => ({
+      cwd: ctx.cwd,
+      permissions: () => unchecked,
+      request: () => ({ cwd: ctx.cwd, hasUI: ctx.hasUI, ui: ctx.ui, branch: () => ctx.sessionManager.getBranch(), abort: () => ctx.abort() }) as unknown as RequestHost,
+      branch: () => ctx.sessionManager.getBranch(),
+      shell: shellSettings,
+      factoryContext: ctx,
+    }));
+    return;
+  }
   const env = sessionEnv(sessionCtx);
   installPermissions(
     pi,

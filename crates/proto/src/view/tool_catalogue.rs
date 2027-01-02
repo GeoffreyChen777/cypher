@@ -219,10 +219,15 @@ pub fn humanize_tool_name(name: &str) -> String {
 
 /// A tool name with Cypher's and MCP's prefixes taken off: `(name, server,
 /// via_mcp)`. `mcp__<server>__<tool>` keeps the server; Cypher's own server
-/// (`mcp__cypher__`, `mcp_cypher_`) is not named; any other `mcp_` prefix
-/// (agy's form for a server the run did not configure) is stripped whole.
+/// (`mcp__cypher__`, `mcp_cypher-antigravity_cypher_`, `mcp_cypher_`) is not
+/// named; any other `mcp_` prefix (agy's form for a server the run did not
+/// configure) is stripped whole.
 pub fn split_tool_name(name: &str) -> (&str, Option<&str>, bool) {
-    for own in ["mcp__cypher__", "mcp_cypher_"] {
+    for own in [
+        "mcp__cypher__",
+        "mcp_cypher-antigravity_cypher_",
+        "mcp_cypher_",
+    ] {
         if let Some(rest) = name.strip_prefix(own)
             && !rest.is_empty()
         {
@@ -533,7 +538,11 @@ mod tests {
                 assert_eq!(display.row, Some(row.key.as_str()), "{name}");
                 assert_eq!(display.label, label, "{name}");
                 assert_eq!(display.icon, row.icon, "{name}");
-                for prefixed in [format!("mcp__cypher__{name}"), format!("mcp_cypher_{name}")] {
+                for prefixed in [
+                    format!("mcp__cypher__{name}"),
+                    format!("mcp_cypher-antigravity_cypher_{name}"),
+                    format!("mcp_cypher_{name}"),
+                ] {
                     let call = ToolCall::Unknown {
                         name: prefixed.clone(),
                         input: None,
@@ -627,6 +636,7 @@ mod tests {
             "mcp__",
             "mcp__srv__",
             "mcp_",
+            "mcp_cypher-antigravity_cypher_",
             "mcp_cypher_",
             "mcp__cypher__",
         ] {

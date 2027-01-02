@@ -47,7 +47,18 @@ import { AgyMapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
 import { AGY_POINTERS, AgyPolicy, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { AGY_COMMANDS, AGY_OFFERED_COMMANDS, commandsNote, refusedCommandText } from "./commands.ts";
-import { AGY_CAP_NOTES, AGY_CYPHER_PREFIX, CYPHER_SERVER, agyDenyReason, agyInput, agyResolvedCall, agyToolDescription } from "./tool-kinds.ts";
+import {
+  AGY_CYPHER_PREFIX,
+  AGY_LEGACY_CYPHER_PREFIX,
+  AGY_PLUGIN_CYPHER_PREFIX,
+  CYPHER_PLUGIN_SERVER,
+  CYPHER_SERVER,
+  agyDenyReason,
+  agyInput,
+  agyResolvedCall,
+  agyToolDescription,
+  cypherToolName,
+} from "./tool-kinds.ts";
 
 export const WIRE = { major: 1, minor: 1 };
 export const DRIVER_VERSION = "0.1.0";
@@ -55,10 +66,11 @@ export const DRIVER_VERSION = "0.1.0";
 export const TESTED_AGY = ["1.5.25", "1.6.7"];
 export const PLUGIN_NAME = "cypher-antigravity";
 /**
- * The oldest installed plugin whose gate this driver trusts (the bundle's agy-plugin/plugin.json): 1.0.2, the
- * first with the 24 h hook timeout N2 needs (the owner answers inside the hook; 1.0.1's 600 s cut that short).
+ * The oldest installed plugin whose gate and MCP bridge this driver trusts (the bundle's
+ * agy-plugin/plugin.json): 1.0.3 adds `mcp_config.json` (`timeoutSeconds: -1`, lifting agy's
+ * 3-minute MCP cap) alongside 1.0.2's 24 h hook timeout.
  */
-export const MIN_PLUGIN_VERSION = "1.0.2";
+export const MIN_PLUGIN_VERSION = "1.0.3";
 /** How long an interrupt waits for agy's cancelled reply before SIGTERM, then SIGKILL. */
 export const CANCEL_WAIT_MS = 5000;
 export const KILL_WAIT_MS = 2000;
@@ -216,6 +228,7 @@ export const AGY_ARTIFACT_ROOT = join(homedir(), ".gemini", "antigravity-cli", "
  */
 export const AGY_EAGER_CYPHER_TOOLS: ReadonlySet<string> = new Set([
   "bash",
+  "wait",
   "request_permission",
   CODEMODE_TOOL,
   "subagent",
@@ -239,11 +252,12 @@ export const AGY_ALWAYS_LOAD_META: Readonly<Record<string, boolean>> = { "antigr
  * The prompt line that names Cypher's tools for agy's turned-off ones (policy-host.ts
  * AGY_POINTERS), so the model does not spend a denied call finding out. Names only tools offered.
  */
-export function toolSplitNote(offered: readonly string[]): string {
+export function toolSplitNote(offered: readonly string[], prefix: string = AGY_CYPHER_PREFIX): string {
   const has = (name: string) => offered.includes(name);
-  const tool = (name: string) => `${AGY_CYPHER_PREFIX}${name}`;
+  const tool = (name: string) => `${prefix}${name}`;
   const parts = [
-    has("bash") ? `run shell commands with ${tool("bash")} (Antigravity's run_command and manage_task are turned off; for a background job use \`&\` and \`kill\`; ${AGY_CAP_NOTES.bash.replace(/^On Antigravity a/, "a").replace(/\.$/, "")})` : "",
+    has("bash") ? `run shell commands with ${tool("bash")} (Antigravity's run_command and manage_task are turned off; for a background job use \`&\` and \`kill\`)` : "",
+    has("wait") ? `wait for long-running commands, background jobs, CI, or external conditions with ${tool("wait")} instead of polling in a loop` : "",
     has("subagent") ? `delegate with ${tool("subagent")}, not Antigravity's subagents, swarm or run_workflow` : "",
     has("request_permission") ? `ask for file access with ${tool("request_permission")}` : "",
     has(CODEMODE_TOOL) ? `batch or filter multiple tool calls in one JS script with ${tool(CODEMODE_TOOL)} (including \`read\`, \`ls\`, \`grep\`, \`find\`, \`bash\`, and other Cypher tools when offered)` : "",
@@ -304,6 +318,11 @@ export function hookBudget(pluginsDir: string): { timeoutS: number; bridgeMs: nu
   }
   const ms = timeoutS * 1000;
   return { timeoutS, bridgeMs: Math.max(1, ms - Math.min(5_000, ms * 0.05)), ownerMs: Math.max(1, ms - Math.min(10_000, ms * 0.1)) };
+}
+
+/** Whether the installed Cypher plugin ships `mcp_config.json` (1.0.3+, lifting the 3-minute MCP cap). */
+export function hasPluginMcp(pluginsDir: string): boolean {
+  return existsSync(join(pluginsDir, PLUGIN_NAME, "mcp_config.json"));
 }
 
 /** The installed Cypher plugin's state: ours to read (§Q2), never agy's credentials. */
@@ -401,8 +420,9 @@ export class Driver {
   private server: Server | undefined;
   private runDir: string | undefined;
   socketPath: string | undefined;
-  /** In-process loopback Streamable HTTP MCP server (undefined when using legacy stdio `mcp-bridge.mjs`). */
+  /** In-process loopback Streamable HTTP MCP server (undefined when using plugin MCP or legacy stdio `mcp-bridge.mjs`). */
   mcpHttp: McpHttpServerLike | undefined;
+  private usePluginMcp = false;
   private useStdioMcp = false;
   /** Session ids this driver created or resumed: the hook's conversationId must be one of them. */
   private sessions = new Set<string>();
@@ -702,7 +722,9 @@ export class Driver {
     if (this.config) return;
     // §Q8: a run answering anyone but the owner never reaches agy (one person's entitlement).
     if (config.peerRun) return this.failStart("Antigravity answers only its owner: a peer's question never runs on it.");
-    if (config.mcpServers && CYPHER_SERVER in config.mcpServers) return this.failStart("An MCP server in Settings is named `cypher`, which Cypher's own tools use. Rename it to start an Antigravity chat.");
+    if (config.mcpServers && (CYPHER_SERVER in config.mcpServers || CYPHER_PLUGIN_SERVER in config.mcpServers)) {
+      return this.failStart("An MCP server in Settings is named `cypher` (or `cypher-antigravity_cypher`), which Cypher's own tools use. Rename it to start an Antigravity chat.");
+    }
     const plugin = pluginState(this.pluginsDir);
     if (plugin.state !== "ok") {
       this.deps.write({ type: "plugin", state: plugin.state, want: plugin.want });
@@ -722,6 +744,8 @@ export class Driver {
       config.desktopImageWindow ?? process.env.CYPHER_DESKTOP_IMAGE_WINDOW,
     );
     this.useStdioMcp = this.deps.mcpStdio ?? envBool(process.env.CYPHER_AGY_MCP_STDIO);
+    const forceLegacyMcp = this.deps.mcpStdio !== undefined || Boolean(this.deps.createMcpHttp) || envBool(process.env.CYPHER_AGY_MCP_STDIO);
+    this.usePluginMcp = !forceLegacyMcp && hasPluginMcp(this.pluginsDir);
     this.ownerServers = Object.keys(config.mcpServers ?? {});
     this.chatHost = new ClaudeChatHost(() => this.conversation);
     if (config.persistSession !== false && this.deps.sidecarFile) {
@@ -805,11 +829,17 @@ export class Driver {
     const path = config?.agyPath || process.env.CYPHER_AGY_PATH || "agy";
     const args = ["acp", ...(options.chat && config?.sandbox && config.sandbox !== "full-access" && config.sandbox !== "danger-full-access" ? ["--sandbox"] : [])];
     const env: NodeJS.ProcessEnv = { ...process.env };
-    // The gate is inert without these (agy-plugin/scripts/gate.sh): a check never carries them.
-    for (const key of ["CYPHER_AGY_SOCKET", "CYPHER_AGY_HOOK", "CYPHER_AGY_NODE"]) delete env[key];
+    // The gate and plugin MCP bridge are inert without these (agy-plugin/scripts/{gate,mcp}.sh): a check never carries them.
+    for (const key of ["CYPHER_AGY_SOCKET", "CYPHER_AGY_HOOK", "CYPHER_AGY_MCP_BRIDGE", "CYPHER_AGY_NODE"]) delete env[key];
     if (options.chat) {
       this.budget = hookBudget(this.pluginsDir);
-      Object.assign(env, { CYPHER_AGY_SOCKET: this.socketPath, CYPHER_AGY_HOOK: this.deps.hookBridge, CYPHER_AGY_NODE: this.deps.node, CYPHER_AGY_HOOK_TIMEOUT_MS: String(Math.round(this.budget.bridgeMs)) });
+      Object.assign(env, {
+        CYPHER_AGY_SOCKET: this.socketPath,
+        CYPHER_AGY_HOOK: this.deps.hookBridge,
+        CYPHER_AGY_MCP_BRIDGE: this.deps.mcpBridge,
+        CYPHER_AGY_NODE: this.deps.node,
+        CYPHER_AGY_HOOK_TIMEOUT_MS: String(Math.round(this.budget.bridgeMs)),
+      });
     }
     const cwd = config?.cwd ?? process.cwd();
     const child = this.deps.spawnAgy ? this.deps.spawnAgy(path, args, env, cwd) : spawn(path, args, { env, cwd, stdio: ["pipe", "pipe", "pipe"] });
@@ -855,7 +885,8 @@ export class Driver {
         return;
       }
       const openSession = async () => {
-        const base = { cwd: config.cwd, mcpServers: [this.cypherServer(), ...acpServers(config.mcpServers ?? {})] };
+        const mcpServers = this.usePluginMcp ? acpServers(config.mcpServers ?? {}) : [this.cypherServer(), ...acpServers(config.mcpServers ?? {})];
+        const base = { cwd: config.cwd, mcpServers };
         const append = this.addendum();
         if (options.forkFrom) {
           const forkParams: Record<string, any> = { ...base, sessionId: options.forkFrom };
@@ -968,10 +999,15 @@ export class Driver {
     }));
   }
 
+  /** Active Cypher MCP tool name prefix for this session (plugin 1.0.3+ vs legacy session/new). */
+  private get cypherPrefix(): string {
+    return this.usePluginMcp ? AGY_PLUGIN_CYPHER_PREFIX : AGY_LEGACY_CYPHER_PREFIX;
+  }
+
   /**
    * Cypher's `codemode` tool (tools/codemode.ts): scripts call the chat's other Cypher tools inside
-   * QuickJS. `bash` and `request_permission` enforce inside their own handlers here (avoiding any
-   * `predecided` key collision under `Promise.all`); other tools run through `policy.decide`.
+   * QuickJS. `bash`, `wait`, and `request_permission` enforce inside their own handlers here (avoiding
+   * any `predecided` key collision under `Promise.all`); other tools run through `policy.decide`.
    */
   private codemodeTool(api: CodemodeApi, tools: readonly CypherTool<any, any>[]): CypherTool<any, any> {
     const callable = tools.filter((tool) => tool.exposure !== "model-only" && tool.name !== CODEMODE_TOOL);
@@ -979,8 +1015,8 @@ export class Driver {
       callable: () => callable,
       enabled: () => this.deps.modes?.scriptsEnabled(this) ?? true,
       check: async (name, args, { signal, toolUseId }) => {
-        if (name === "bash" || name === "request_permission") return undefined;
-        const decision = await this.policy!.decide(`${AGY_CYPHER_PREFIX}${name}`, (args ?? {}) as Record<string, unknown>, this.policy!.request(signal, toolUseId));
+        if (name === "bash" || name === "wait" || name === "request_permission") return undefined;
+        const decision = await this.policy!.decide(`${this.cypherPrefix}${name}`, (args ?? {}) as Record<string, unknown>, this.policy!.request(signal, toolUseId));
         return decision.ok ? undefined : decision.reason;
       },
       entries: () => this.chatHost?.transcript() ?? [],
@@ -998,8 +1034,9 @@ export class Driver {
   }
 
   private addendum(): string {
-    const notes = promptAddendum(this.tools).replaceAll("mcp__cypher__", AGY_CYPHER_PREFIX);
-    const toolNotes = [toolSplitNote(this.tools.map((tool) => tool.name)), commandsNote(this.agyCommands), notes].filter((part) => part.trim()).join("\n\n");
+    const prefix = this.cypherPrefix;
+    const notes = promptAddendum(this.tools).replaceAll("mcp__cypher__", prefix);
+    const toolNotes = [toolSplitNote(this.tools.map((tool) => tool.name), prefix), commandsNote(this.agyCommands, prefix), notes].filter((part) => part.trim()).join("\n\n");
     const parts = this.deps.modes?.promptParts(this);
     const own = [this.config?.appendSystemPrompt, this.isDesktopSubRunner() ? AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE : ""]
       .filter((part): part is string => typeof part === "string" && part.trim() !== "")
@@ -1027,7 +1064,7 @@ export class Driver {
       server.listen(this.socketPath, () => resolve());
     });
     chmodSync(this.socketPath, 0o600);
-    if (!this.useStdioMcp) {
+    if (!this.usePluginMcp && !this.useStdioMcp) {
       const options: McpHttpServerOptions = {
         listTools: () => this.listTools(),
         callTool: (name, args, signal) => this.callTool(name, args, signal),
@@ -1154,7 +1191,7 @@ export class Driver {
     if (!tool) return { content: [{ type: "text", text: `Unknown tool ${name}.` }], isError: true };
     const key = canonical(agyInput(args));
     const match = [...this.hookCalls.entries()].find(
-      ([id, record]) => !record.used && this.allowedCalls.has(id) && record.name === `${AGY_CYPHER_PREFIX}${name}` && record.args === key,
+      ([id, record]) => !record.used && this.allowedCalls.has(id) && cypherToolName(record.name) === name && record.args === key,
     );
     this.trace(`tools/call ${name} matched hook call ${match?.[0] ?? "none"}`);
     if (!match) return { content: [{ type: "text", text: "Permission denied: this call was not checked by Cypher's permission policy." }], isError: true };

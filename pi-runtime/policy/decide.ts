@@ -5,7 +5,7 @@
  * pulling Pi's package tree into unit tests.
  */
 import { describePattern } from "./commands.ts";
-import type { LineAssessment, PermissionRecord, Permissions } from "./core.ts";
+import type { Approved, LineAssessment, PermissionRecord, Permissions } from "./core.ts";
 import type { RequestHost } from "./host.ts";
 
 /** What the policy decided for a command: refused (why), sandboxed, or outside the sandbox (why, the record). */
@@ -20,6 +20,9 @@ export type CommandDecision =
 export type Predecided =
   | { kind: "bash"; decision: CommandDecision }
   | { kind: "bash-full-access" }
+  | { kind: "wait-command"; decision: CommandDecision }
+  | { kind: "wait-command-full-access" }
+  | { kind: "wait-pid"; approved?: Approved; record?: PermissionRecord }
   | { kind: "request_permission"; outcome: Awaited<ReturnType<Permissions["requestPermission"]>> };
 
 /**

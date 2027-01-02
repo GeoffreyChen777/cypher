@@ -96,6 +96,7 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
     "ls",
     "grep",
     "bash",
+    "wait",
     "request_permission",
     "ask_user",
     "memory",
@@ -114,6 +115,11 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
   const bash = z.object(shapeOf(z, tools.find((item) => item.name === "bash").parameters));
   assert.ok(bash.safeParse({ command: "ls", escalate: { label: "a", reason: "b", patterns: [["git", "push"]] } }).success);
   assert.ok(!bash.safeParse({ escalate: { label: "a" } }).success);
+  const wait = z.object(shapeOf(z, tools.find((item) => item.name === "wait").parameters));
+  assert.ok(wait.safeParse({ label: "PR #186 CI", command: "gh pr checks 186", until: "exit_zero", interval: 10, timeout: 600 }).success);
+  assert.ok(wait.safeParse({ label: "cargo test", pid: 4242, log_path: "test.log" }).success);
+  assert.ok(!wait.safeParse({ command: "ls" }).success, "label is required");
+  assert.ok(!wait.safeParse({ label: "ci", interval: 1 }).success, "interval minimum 2");
   const permission = z.object(shapeOf(z, tools.find((item) => item.name === "request_permission").parameters));
   assert.ok(permission.safeParse({ capability: "write", paths: ["/x"], reason: "r" }).success);
   assert.ok(!permission.safeParse({ capability: "delete", paths: ["/x"], reason: "r" }).success);

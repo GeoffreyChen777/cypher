@@ -310,6 +310,10 @@ fn strip_agy_labels(value: &Value) -> Value {
     }
 }
 
+fn is_cypher_server(server: &str) -> bool {
+    matches!(server, "cypher" | "cypher-antigravity_cypher")
+}
+
 /// The call a lazy MCP call makes, `(server, tool, arguments)`: when the
 /// server is Cypher's or one of `mcp_servers` and both names are readable;
 /// the arguments an object or a JSON string of one (else `{}`), with agy's
@@ -322,7 +326,7 @@ fn agy_mcp_call(
     let (_, server_key, tool_key, args_key) = AGY_MCP_CALLS.iter().find(|row| row.0 == name)?;
     let server = input.get(*server_key)?.as_str().filter(|s| !s.is_empty())?;
     let tool = input.get(*tool_key)?.as_str().filter(|s| !s.is_empty())?;
-    if server != "cypher" && !mcp_servers.iter().any(|known| known == server) {
+    if !is_cypher_server(server) && !mcp_servers.iter().any(|known| known == server) {
         return None;
     }
     let args = match input.get(*args_key) {
@@ -385,7 +389,7 @@ pub fn agy_typed_call(name: &str, input: &Value, mcp_servers: &[String]) -> cyph
     let input = &strip_agy_labels(input);
     // A lazy MCP call is the call it makes, as its eager `mcp_<server>_<tool>` form.
     if let Some((server, tool, args)) = agy_mcp_call(name, input, mcp_servers) {
-        return if server == "cypher" {
+        return if is_cypher_server(&server) {
             crate::pi::typed_call(&tool, &args, mcp_servers)
         } else {
             ToolCall::Mcp {
@@ -395,7 +399,10 @@ pub fn agy_typed_call(name: &str, input: &Value, mcp_servers: &[String]) -> cyph
             }
         };
     }
-    if let Some(bare) = name.strip_prefix("mcp_cypher_") {
+    if let Some(bare) = name
+        .strip_prefix("mcp_cypher-antigravity_cypher_")
+        .or_else(|| name.strip_prefix("mcp_cypher_"))
+    {
         return crate::pi::typed_call(bare, input, mcp_servers);
     }
     if let Some(rest) = name.strip_prefix("mcp_") {

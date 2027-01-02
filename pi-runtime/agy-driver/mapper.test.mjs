@@ -449,3 +449,22 @@ test("1.5.28+ per-turn messageId capture: latest chunk messageId is snapshotted 
   m.parkedSend();
   assert.equal(m.takeAgyMessageId(), undefined);
 });
+
+test("plugin 1.0.3 cypher-antigravity_cypher prefix maps Cypher tools identically to legacy mcp_cypher_ (eager and lazy)", () => {
+  assert.deepEqual(
+    agyToolCall("mcp_cypher-antigravity_cypher_bash", { command: "ls", toolSummary: "List" }, []),
+    { kind: "exec", command: "ls" },
+  );
+  assert.deepEqual(
+    agyToolCall("mcp_cypher-antigravity_cypher_wait", { label: "PR #186 CI", command: "gh pr checks 186", toolSummary: "Wait CI" }, []),
+    { kind: "unknown", name: "wait", input: { label: "PR #186 CI", command: "gh pr checks 186" } },
+  );
+  assert.deepEqual(
+    agyToolCall(
+      "call_mcp_tool",
+      { ServerName: "cypher-antigravity_cypher", ToolName: "wait", Arguments: { label: "cargo test", pid: 42 } },
+      [],
+    ),
+    { kind: "unknown", name: "wait", input: { label: "cargo test", pid: 42 } },
+  );
+});

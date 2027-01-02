@@ -493,7 +493,7 @@ impl DirectCall {
     fn acts(&self) -> bool {
         matches!(
             self.tool.as_str(),
-            "bash" | "write" | "edit" | "request_permission"
+            "bash" | "wait" | "write" | "edit" | "request_permission"
         )
     }
 
@@ -506,6 +506,10 @@ impl DirectCall {
             "bash" => match self.command.as_deref() {
                 Some(cmd) => !is_read_only_bash(cmd),
                 None => true,
+            },
+            "wait" => match self.command.as_deref() {
+                Some(cmd) => !is_read_only_bash(cmd),
+                None => false,
             },
             _ => self.acts(),
         }

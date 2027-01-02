@@ -11,7 +11,8 @@
 // Env: FAKE_AGY_LOG (JSONL of what it saw), FAKE_AGY_SIGNED_OUT, FAKE_AGY_HANG_CANCEL,
 // FAKE_AGY_HOOK_TIMEOUT_MS, FAKE_AGY_HOOK_KILL_MS (kill the hook process after N ms).
 import { spawn } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 const log = (entry) => {
   try {
@@ -114,12 +115,12 @@ function runHook(input) {
   });
 }
 
-/** One MCP call on the session's `cypher` server (in-process HTTP MCP, or spawned stdio bridge). */
+/** One MCP call on the session's `cypher` server (in-process HTTP MCP, or spawned stdio bridge / plugin mcp.sh). */
 async function mcpCall(server, name, args) {
   if (server?.type === "http") return mcpHttpCall(server, name, args);
   const env = { ...process.env };
   for (const pair of server.env ?? []) env[pair.name] = pair.value;
-  const child = spawn(server.command, server.args ?? [], { env, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(server.command, server.args ?? [], { cwd: server.cwd, env, stdio: ["pipe", "pipe", "inherit"] });
   let buffer = "";
   const replies = new Map();
   child.stdout.setEncoding("utf8");
@@ -236,9 +237,11 @@ async function toolCall(session, name, args, options = {}) {
     update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: "in_progress" });
   }
   let cypherCall = null;
-  if (name.startsWith("mcp_cypher_")) {
+  if (name.startsWith("mcp_cypher-antigravity_cypher_")) {
+    cypherCall = { tool: name.slice("mcp_cypher-antigravity_cypher_".length), args };
+  } else if (name.startsWith("mcp_cypher_")) {
     cypherCall = { tool: name.slice("mcp_cypher_".length), args };
-  } else if (name === "call_mcp_tool" && args?.ServerName === "cypher" && typeof args?.ToolName === "string" && args.ToolName) {
+  } else if (name === "call_mcp_tool" && (args?.ServerName === "cypher-antigravity_cypher" || args?.ServerName === "cypher") && typeof args?.ToolName === "string" && args.ToolName) {
     let inner = args.Arguments;
     if (typeof inner === "string") {
       try {
@@ -250,7 +253,15 @@ async function toolCall(session, name, args, options = {}) {
     cypherCall = { tool: args.ToolName, args: inner && typeof inner === "object" && !Array.isArray(inner) ? inner : {} };
   }
   if (cypherCall) {
-    const server = session.mcpServers.find((item) => item.name === "cypher");
+    let server = session.mcpServers.find((item) => item.name === "cypher");
+    if (!server && process.env.FAKE_AGY_PLUGIN) {
+      const cfgPath = join(process.env.FAKE_AGY_PLUGIN, "mcp_config.json");
+      if (existsSync(cfgPath)) {
+        const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+        const spec = cfg?.mcpServers?.cypher;
+        if (spec) server = { name: "cypher-antigravity_cypher", command: spec.command, args: spec.args ?? [], cwd: process.env.FAKE_AGY_PLUGIN };
+      }
+    }
     const result = await mcpCall(server, cypherCall.tool, cypherCall.args);
     const text = (result?.content ?? []).map((part) => part.text ?? "").join("\n");
     return update(sessionId, { sessionUpdate: "tool_call_update", ...base, status: result?.isError ? "failed" : "completed", rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
@@ -347,10 +358,14 @@ async function prompt(frame) {
     else if (word === "subtool") await toolCall(session, ...parse(), { sub: true });
     else if (word === "mcp") {
       const [name, args] = parse();
-      if ((await toolCall(session, `mcp_cypher_${name}`, args))?.rejected) break;
+      const hasSessionCypher = session.mcpServers.some((item) => item.name === "cypher");
+      const prefix = hasSessionCypher ? "mcp_cypher_" : "mcp_cypher-antigravity_cypher_";
+      if ((await toolCall(session, `${prefix}${name}`, args))?.rejected) break;
     } else if (word === "lazy") {
       const [name, args] = parse();
-      if ((await toolCall(session, "call_mcp_tool", { ServerName: "cypher", ToolName: name, Arguments: args }))?.rejected) break;
+      const hasSessionCypher = session.mcpServers.some((item) => item.name === "cypher");
+      const serverName = hasSessionCypher ? "cypher" : "cypher-antigravity_cypher";
+      if ((await toolCall(session, "call_mcp_tool", { ServerName: serverName, ToolName: name, Arguments: args }))?.rejected) break;
     } else if (word === "ask") {
       const id = `call_${nextCall++}`;
       update(sessionId, { sessionUpdate: "tool_call", toolCallId: id, name: "ask_question", args: {}, status: "in_progress", kind: "other" });

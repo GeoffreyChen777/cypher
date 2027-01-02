@@ -54,8 +54,9 @@ pub const BOT_WORK_TOOLS: [&str; 13] = [
 
 /// Pi's own tools an owner thread gets with *Work directly*, under
 /// permission control.
-pub const BOT_DIRECT_TOOLS: [&str; 8] = [
+pub const BOT_DIRECT_TOOLS: [&str; 9] = [
     "bash",
+    "wait",
     "read",
     "write",
     "edit",

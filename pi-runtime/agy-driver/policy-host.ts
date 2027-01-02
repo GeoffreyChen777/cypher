@@ -29,7 +29,7 @@ import { decideCommand } from "../policy/decide.ts";
 import type { Predecided } from "../policy/decide.ts";
 import type { FloorHit } from "../policy/floor.ts";
 import type { RequestHost } from "../policy/host.ts";
-import { AGY_CYPHER_PREFIX, AGY_MCP_CALLS, CYPHER_SERVER, agyInput, agyMcpParts, agyResolvedCall } from "./tool-kinds.ts";
+import { AGY_CYPHER_PREFIX, AGY_MCP_CALLS, agyInput, agyMcpParts, agyResolvedCall, cypherToolName, isCypherServer } from "./tool-kinds.ts";
 
 type Decision = Awaited<ReturnType<ClaudePolicy["decide"]>>;
 type Input = Record<string, unknown>;
@@ -61,14 +61,16 @@ const SAVE_ROUTINE = "save_routine";
  */
 export const MCP_REACH = ["codemode", "tool_search"];
 
-/** Cypher's tools as agy's model calls them (Cypher's MCP server `cypher`, tool-kinds.ts). */
-const BASH = "mcp_cypher_bash";
-const SUBAGENT = "mcp_cypher_subagent";
+/** Cypher's tools as agy's model calls them (Cypher's MCP server, tool-kinds.ts). */
+const BASH = `${AGY_CYPHER_PREFIX}bash`;
+const WAIT = `${AGY_CYPHER_PREFIX}wait`;
+const SUBAGENT = `${AGY_CYPHER_PREFIX}subagent`;
 
 /** The reasons a turned-off agy tool is denied with: each names the Cypher tool that does it here. */
 export const AGY_POINTERS = {
   shell: `run_command is turned off in Cypher. Run shell commands with ${BASH} (Cypher's bash: same sandbox and approvals as the rest of this chat).`,
-  task: `Background tasks are turned off in Cypher. Start a long-running command with ${BASH} using \`&\` (it returns at once) and stop it with \`kill <pid>\` through ${BASH}.`,
+  task: `Background tasks are turned off in Cypher. Start a long-running command with ${BASH} using \`&\` (it returns at once), wait on it with ${WAIT}, and stop it with \`kill <pid>\` through ${BASH}.`,
+  wait: `Antigravity's built-in wait is turned off in Cypher. Wait for commands, CI, or background jobs with ${WAIT}.`,
   // Not "turned off" as a feature: the model told the owner "image generation is turned off in Cypher" after its
   // image-generator subagent was refused (audit A19). The pointer says what is off and where images come from.
   subagent: `Antigravity's own subagents (invoke_subagent and its kind) are turned off in Cypher; nothing else is. Delegate with ${SUBAGENT} (Cypher's subagents run as their own chats; their messaging tools come with it). Images are made with generate_image directly, when this model offers it; if it doesn't, tell the user this model can't make images, not that Cypher turned image generation off.`,
@@ -79,7 +81,7 @@ export const AGY_POINTERS = {
     cypherTools.includes(SAVE_ROUTINE)
       ? `schedule is turned off in Cypher. Timed, recurring or reminder work is a Cypher routine: save one with ${AGY_CYPHER_PREFIX}${SAVE_ROUTINE}.`
       : "schedule is turned off in Cypher, and this chat cannot set up timed or recurring work. Tell the user this is Cypher's Routines feature: they can create a routine in one of their Cypher workspaces (a workspace chat can save it for them), with the prompt and the schedule you would have used.",
-  permission: `Antigravity's permission tools are turned off in Cypher. Ask for file access with mcp_cypher_request_permission; a command that needs more runs again through ${BASH} with \`escalate\`.`,
+  permission: `Antigravity's permission tools are turned off in Cypher. Ask for file access with ${AGY_CYPHER_PREFIX}request_permission; a command that needs more runs again through ${BASH} with \`escalate\`.`,
   listing: `This tool is turned off in Cypher. List, find and search files with ${BASH} (\`ls\`, \`find\`, \`rg\`).`,
   marketplace: "The plugin marketplace and plugin accounts are not available in Cypher.",
   browser: `There is no browser in Cypher's Antigravity chats. Use search_web, or fetch a page with \`curl\` through ${BASH}.`,
@@ -154,7 +156,7 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
   // the shell pointer rather than a card on every call (owner's recommendation, round 6 A7).
   read_terminal: { as: "deny", reason: AGY_POINTERS.shell },
   manage_task: { as: "deny", reason: AGY_POINTERS.task },
-  wait: { as: "deny", reason: AGY_POINTERS.task },
+  wait: { as: "deny", reason: AGY_POINTERS.wait },
   invoke_subagent: { as: "deny", reason: AGY_POINTERS.subagent },
   define_subagent: { as: "deny", reason: AGY_POINTERS.subagent },
   manage_subagents: { as: "deny", reason: AGY_POINTERS.subagent },
@@ -202,7 +204,8 @@ export const AGY_POLICY_TOOLS: Record<string, AgyPolicyRow> = {
  * not know is outside every list.
  */
 export function agyProfileAllows(name: string, only: readonly string[], servers: readonly string[] = []): boolean {
-  if (name.startsWith(AGY_CYPHER_PREFIX)) return only.includes(name.slice(AGY_CYPHER_PREFIX.length));
+  const cypher = cypherToolName(name);
+  if (cypher !== undefined) return only.includes(cypher);
   const row = AGY_POLICY_TOOLS[name];
   if (!row) return Boolean(agyMcpParts(name, servers)) && MCP_REACH.some((tool) => only.includes(tool));
   switch (row.as) {
@@ -406,12 +409,13 @@ export class AgyPolicy extends ClaudePolicy {
       const reason = outsideProfileReason(name, agyProfileTools(only, this.init.cypherTools?.() ?? []), this.init.agent);
       return { ok: false, reason, permission: { outcome: "denied", scope: "rule" } };
     }
-    if (name.startsWith(AGY_CYPHER_PREFIX)) {
-      const cypherTool = name.slice(AGY_CYPHER_PREFIX.length);
-      // Decide `bash` and `request_permission` inside PreToolUse (24-hour owner wait budget,
-      // hook-watchdog paused while a card is open) instead of inside MCP tools/call, which agy
-      // cuts at 3 minutes. Both eager (`mcp_cypher_*`) and lazy (`call_mcp_tool`) arrive here.
+    const cypherTool = cypherToolName(name);
+    if (cypherTool !== undefined) {
+      // Decide `bash`, `wait`, and `request_permission` inside PreToolUse (24-hour owner wait budget,
+      // hook-watchdog paused while a card is open) so approvals never stall inside MCP execution.
+      // Both eager (`mcp_cypher-antigravity_cypher_*` / `mcp_cypher_*`) and lazy (`call_mcp_tool`) arrive here.
       if (cypherTool === "bash") return this.cypherBash(input, host);
+      if (cypherTool === "wait") return this.cypherWait(input, host);
       if (cypherTool === "request_permission") return this.cypherRequestPermission(input, host);
       return { ok: true };
     }
@@ -445,7 +449,7 @@ export class AgyPolicy extends ClaudePolicy {
         const server = first(input, row.server);
         if (typeof server !== "string") return this.owner(name, input, host, "Cypher cannot read which MCP server it reaches");
         // Cypher's own server publishes no resources: nothing to read there.
-        if (server === CYPHER_SERVER) return { ok: true };
+        if (isCypherServer(server)) return { ok: true };
         // A server this chat did not pass to agy: Cypher has no rule for it, the owner decides.
         if (!(this.init.servers ?? []).includes(server)) return this.owner(name, input, host, `it reaches the MCP server ${server}, which is not one of this chat's`);
         return this.tool(`mcp__${server}__${name}`, input, host);
@@ -514,6 +518,61 @@ export class AgyPolicy extends ClaudePolicy {
     }
     if (callId) this.predecided.set(callId, { kind: "bash", decision: decided });
     return { ok: true, ...(decided.outside ? { permission: decided.outside.record as ToolPermission } : {}) };
+  }
+
+  /** Decide Cypher's `wait` tool inside PreToolUse and stash the result once for its handler. */
+  private async cypherWait(input: Input, host: RequestHost): Promise<Decision> {
+    const command = typeof input.command === "string" && input.command.trim().length > 0 ? input.command : undefined;
+    const hasPid = typeof input.pid === "number" && Number.isInteger(input.pid) && input.pid > 0;
+    const callId = host.toolCallId ?? "";
+    // Let the tool handler report mutually-exclusive or missing-target validation errors cleanly.
+    if ((command && hasPid) || (!command && !hasPid)) return { ok: true };
+    const st = this.init.permissions();
+    await st.syncLevel();
+    if (command) {
+      if (!st.enforcing) {
+        if (st.floorOnly) {
+          const held = await st.fullAccessCommand(command, this.init.cwd, host);
+          if (!held.ok) return { ok: false, reason: held.reason, permission: { outcome: "denied" }, abort: held.abort };
+        }
+        if (callId) this.predecided.set(callId, { kind: "wait-command-full-access" });
+        return { ok: true };
+      }
+      const escalate =
+        input.escalate && typeof input.escalate === "object"
+          ? (input.escalate as { label?: string; reason?: string; patterns?: string[][] })
+          : undefined;
+      const decider = this.init.decideCommand ?? decideCommand;
+      const decided = await decider(st, command, this.init.cwd, escalate, this.init.branch(), () => host);
+      if (!decided.ok) {
+        return {
+          ok: false,
+          reason: decided.reason,
+          permission: { outcome: "denied", ...(decided.purpose ? { purpose: decided.purpose } : {}) },
+          abort: decided.abort,
+        };
+      }
+      if (callId) this.predecided.set(callId, { kind: "wait-command", decision: decided });
+      return { ok: true, ...(decided.outside ? { permission: decided.outside.record as ToolPermission } : {}) };
+    }
+    const logPath = typeof input.log_path === "string" && input.log_path.trim().length > 0 ? input.log_path : undefined;
+    if (!logPath) {
+      if (callId) this.predecided.set(callId, { kind: "wait-pid" });
+      return { ok: true };
+    }
+    const requests = [{ capability: "read" as const, path: logPath }];
+    if (!st.enforcing) {
+      if (st.floorOnly) {
+        const held = await st.fullAccessFiles(requests, { tool: "wait", toolCallId: callId }, host);
+        if (!held.ok) return { ok: false, reason: held.reason, permission: { outcome: "denied" }, abort: held.abort };
+      }
+      if (callId) this.predecided.set(callId, { kind: "wait-pid" });
+      return { ok: true };
+    }
+    const auth = await st.authorize(requests, { tool: "wait", toolCallId: callId }, host);
+    if (!auth.ok) return { ok: false, reason: auth.reason, permission: { outcome: "denied" }, abort: auth.abort };
+    if (callId) this.predecided.set(callId, { kind: "wait-pid", approved: auth.approved, record: auth.record });
+    return { ok: true, ...(auth.record ? { permission: auth.record as ToolPermission } : {}) };
   }
 
   /** Decide `mcp_cypher_request_permission` inside PreToolUse and stash the outcome once for its handler. */

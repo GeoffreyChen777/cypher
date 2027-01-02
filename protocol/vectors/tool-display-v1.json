@@ -49,7 +49,8 @@
   {"id": "blocked", "desktop": "shield-keyhole", "sfSymbol": "lock.shield"},
   {"id": "denied", "desktop": "shield-cross", "sfSymbol": "xmark.shield"},
   {"id": "desktop", "desktop": "monitor", "sfSymbol": "display"},
-  {"id": "screenshot", "desktop": "camera", "sfSymbol": "camera"}
+  {"id": "screenshot", "desktop": "camera", "sfSymbol": "camera"},
+  {"id": "wait", "desktop": "hourglass", "sfSymbol": "hourglass"}
  ],
  "groups": [
   {"id": "plan", "verb": "proposed", "one": "a plan", "many": "{n} plans", "icon": "tasks"},
@@ -75,6 +76,7 @@
   {"id": "command", "verb": "ran", "one": "1 command", "many": "{n} commands", "icon": "terminal"},
   {"id": "script", "verb": "ran", "one": "1 script", "many": "{n} scripts", "icon": "script"},
   {"id": "subagent", "verb": "ran", "one": "1 subagent", "many": "{n} subagents", "icon": "bot"},
+  {"id": "wait", "verb": "waited", "one": "1 time", "many": "{n} times", "icon": "wait"},
   {"id": "edit", "verb": "edited", "one": "1 file", "many": "{n} files", "distinctBy": "path", "icon": "edit"},
   {"id": "listing", "verb": "looked over", "one": "your work", "many": "your work", "icon": "activity"},
   {"id": "read", "verb": "read", "one": "1 file", "many": "{n} files", "icon": "file"},
@@ -103,6 +105,7 @@
   {"key": "todo", "kind": "todo", "label": "Tasks", "icon": "tasks", "detail": "items", "group": "todo", "runtimes": ["claude", "agy"], "keep": [{"field": "items", "label": "Steps"}]},
   {"key": "mcp", "kind": "mcp", "icon": "mcp", "detail": "server", "group": "other", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "server", "label": "Server"}, {"field": "tool", "label": "Tool"}, {"field": "input", "label": "Arguments", "type": "args"}]},
   {"key": "codemode", "names": ["codemode"], "label": "Script", "icon": "script", "detail": "code", "group": "script", "runtimes": ["pi", "claude"], "keep": [{"field": "code", "label": "Script", "cap": 8000}]},
+  {"key": "wait", "names": ["wait"], "label": "Wait", "icon": "wait", "detail": "label", "group": "wait", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "label", "label": "Waiting for", "cap": 120}, {"field": "command", "label": "Command", "cap": "command"}, {"field": "pid", "label": "PID", "type": "number"}, {"field": "log_path", "label": "Log", "cap": 300}, {"field": "until", "label": "Until", "cap": 40}, {"field": "match", "label": "Match", "cap": 200}, {"field": "interval", "label": "Interval (s)", "type": "number"}, {"field": "timeout", "label": "Timeout (s)", "type": "number"}]},
   {"key": "tool_search", "names": ["tool_search", "ToolSearch"], "label": "Find tools", "icon": "search", "detail": "query", "group": "search", "runtimes": ["pi", "claude"], "keep": [{"field": "query", "label": "Query", "cap": 500}]},
   {"key": "subagent", "names": ["subagent", "invoke_subagent", "Task", "Agent"], "label": "Subagent", "icon": "bot", "detail": "agent", "group": "subagent", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "agent", "label": "Agent", "from": ["agent", "subagent_type", "TypeName"], "cap": 120}, {"field": "description", "label": "Description", "from": ["description"], "cap": 200}, {"field": "task", "label": "Task", "from": ["task", "prompt", "Prompt"], "cap": 500}, {"field": "async", "label": "In background", "from": ["async", "run_in_background"], "type": "bool"}]},
   {"key": "send_message", "names": ["send_message"], "label": "Sent message", "icon": "message", "detail": "to", "group": "message", "runtimes": ["pi", "claude", "agy"], "allow": ["content"], "keep": [{"field": "to", "label": "To", "from": ["to", "Recipient"], "cap": 120}, {"field": "content", "label": "Message", "from": ["content", "Message"], "cap": 200}, {"field": "wait", "label": "Waits for a reply", "type": "bool"}]},
@@ -212,6 +215,9 @@
    {"name": "mcp__cypher__goal_complete", "label": "Goal complete", "detail": "", "icon": "goal"},
    {"name": "mcp_cypher_generate_image", "label": "Generated image", "detail": "", "icon": "image"},
    {"name": "mcp_cypher_brand_new_thing", "label": "Brand new thing", "detail": "", "icon": "tool"},
+   {"name": "mcp_cypher-antigravity_cypher_wait", "label": "Wait", "detail": "", "icon": "wait"},
+   {"name": "mcp_cypher-antigravity_cypher_goal_complete", "label": "Goal complete", "detail": "", "icon": "goal"},
+   {"name": "mcp_cypher-antigravity_cypher_brand_new_thing", "label": "Brand new thing", "detail": "", "icon": "tool"},
    {"name": "mcp_linear_list_issues", "label": "Linear list issues", "detail": "", "icon": "mcp"},
    {"name": "SomeCamelTool", "label": "Some camel tool", "detail": "", "icon": "tool"},
    {"name": "fetchURLContent", "label": "Fetch url content", "detail": "", "icon": "tool"},

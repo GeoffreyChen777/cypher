@@ -21,8 +21,7 @@ const agy = join(scratch, "agy");
 writeFileSync(agy, `#!/bin/sh\nFAKE_AGY_PLUGIN='${join(stage, "agy-plugin")}' exec '${process.execPath}' '${join(here, "fake-agy.mjs")}' "$@"\n`);
 chmodSync(agy, 0o755);
 const plugins = join(scratch, "plugins");
-mkdirSync(join(plugins, "cypher-antigravity"), { recursive: true });
-cpSync(join(stage, "agy-plugin", "plugin.json"), join(plugins, "cypher-antigravity", "plugin.json"));
+cpSync(join(stage, "agy-plugin"), join(plugins, "cypher-antigravity"), { recursive: true });
 // A fresh device's agent dir: no permissions.json, so permission control is on by default
 // (protocol/vectors/permission-control-v1.json) and an agy chat starts without touching settings.
 const agentDir = join(scratch, "agent");

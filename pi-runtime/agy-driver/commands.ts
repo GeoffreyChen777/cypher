@@ -53,8 +53,8 @@ export function refusedCommandText(name: string): string {
  * (live 2026-12-11: the model told the owner to use `/schedule`). Names every unshared,
  * not-offered command (and any later one agy announced).
  */
-export function commandsNote(known: Iterable<string> = AGY_COMMANDS): string {
+export function commandsNote(known: Iterable<string> = AGY_COMMANDS, prefix: string = AGY_CYPHER_PREFIX): string {
   const hidden = [...new Set(known)].filter((name) => !AGY_COMMAND_TABLE[name]?.offered && !AGY_COMMAND_TABLE[name]?.shared);
   if (!hidden.length) return "";
-  return `Antigravity's slash commands ${hidden.map((name) => `/${name}`).join(", ")} do not exist in Cypher: never suggest them to the user (the user's commands are Cypher's \`/\` menu). For tools Cypher provides, use the ${AGY_CYPHER_PREFIX}* tools.`;
+  return `Antigravity's slash commands ${hidden.map((name) => `/${name}`).join(", ")} do not exist in Cypher: never suggest them to the user (the user's commands are Cypher's \`/\` menu). For tools Cypher provides, use the ${prefix}* tools.`;
 }
