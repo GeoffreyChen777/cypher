@@ -131,7 +131,7 @@ async function createInProcessDriver({
   });
   const plugins = join(scratch, "plugins");
   mkdirSync(join(plugins, "cypher-antigravity"), { recursive: true });
-  writeFileSync(join(plugins, "cypher-antigravity", "plugin.json"), JSON.stringify({ version: "1.0.2" }));
+  writeFileSync(join(plugins, "cypher-antigravity", "plugin.json"), JSON.stringify({ version: "1.0.3" }));
 
   const echoTool = {
     name: "echo",

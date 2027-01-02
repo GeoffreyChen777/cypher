@@ -1157,6 +1157,14 @@ struct ToolChipRow: View {
             if let image = tool.call.imagePath, tool.status == .completed {
                 ImageThumbnail(src: image)
             }
+            if let liveProgress = tool.liveProgress {
+                Text(liveProgress)
+                    .font(Theme.sans(11).monospacedDigit())
+                    .foregroundStyle(Theme.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .accessibilityIdentifier("wait-live-progress")
+            }
             if tool.status == .running || tool.status == .started {
                 ToolStatusIcon(status: tool.status)
             }

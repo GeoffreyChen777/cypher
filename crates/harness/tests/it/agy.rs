@@ -804,6 +804,41 @@ fn call_mcp_tool_drops_inner_tool_summary_label() {
             input: Some(serde_json::json!({ "title": "bug" })),
         }
     );
+    let plugin_wait = agy_typed_call(
+        "mcp_cypher-antigravity_cypher_wait",
+        &serde_json::json!({
+            "label": "PR #186 CI",
+            "command": "gh pr checks 186",
+            "toolSummary": "Wait for CI"
+        }),
+        &[],
+    );
+    assert_eq!(
+        plugin_wait,
+        cypher_proto::ToolCall::Unknown {
+            name: "wait".into(),
+            input: Some(serde_json::json!({
+                "label": "PR #186 CI",
+                "command": "gh pr checks 186"
+            })),
+        }
+    );
+    let plugin_lazy = agy_typed_call(
+        "call_mcp_tool",
+        &serde_json::json!({
+            "ServerName": "cypher-antigravity_cypher",
+            "ToolName": "bash",
+            "Arguments": { "command": "pwd", "toolSummary": "cwd" },
+            "toolSummary": "Call MCP"
+        }),
+        &[],
+    );
+    assert_eq!(
+        plugin_lazy,
+        cypher_proto::ToolCall::Exec {
+            command: "pwd".into()
+        }
+    );
 }
 
 #[test]

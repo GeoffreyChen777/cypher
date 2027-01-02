@@ -937,7 +937,10 @@ pub(super) fn entry_rows(
             || super::bot_plan::saved_routine(part).is_some()
             || super::memory_card::is_card_call(part, memory_cards);
         if !card && let Some((part_id, mut item)) = tool_item(part, &fold) {
-            if !cx.streaming && cypher_proto::view::desktop_tool_kind(&item.call).is_some() {
+            if !cx.streaming
+                && (cypher_proto::view::desktop_tool_kind(&item.call).is_some()
+                    || cypher_proto::view::is_wait_tool(&item.call))
+            {
                 item.progress = None;
             }
             // Nothing is pushed until the group flushes, so the run's
@@ -1423,6 +1426,11 @@ fn tool_item(part: &MessagePart, fold: &PermissionFold) -> Option<(String, ToolI
                     .as_deref()
                     .and_then(cypher_proto::view::desktop_safe_progress)
                     .map(|p| SharedString::from(p.to_owned()))
+            } else if cypher_proto::view::is_wait_tool(call) {
+                progress
+                    .as_deref()
+                    .and_then(cypher_proto::view::wait_live_progress)
+                    .map(SharedString::from)
             } else {
                 progress.as_deref().and_then(|raw| {
                     raw.lines()

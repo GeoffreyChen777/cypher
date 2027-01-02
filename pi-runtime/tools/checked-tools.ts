@@ -46,12 +46,13 @@ import { fromPiDefinition } from "./tool.ts";
 import { offersCheckedTool } from "./offered.ts";
 import type { CypherTool, ToolResult } from "./tool.ts";
 import { overlaySessionBashEnv } from "../session-context.ts";
+import { waitTool } from "./wait.ts";
 
-export { decideCommand };
+export { decideCommand, waitTool };
 export type { CommandDecision, Predecided };
 
 /** The names these tools register under (the permission extension decides every other tool in `tool_call`). */
-export const OWN_TOOLS = new Set(["read", "write", "edit", "ls", "grep", "find", "bash", "request_permission"]);
+export const OWN_TOOLS = new Set(["read", "write", "edit", "ls", "grep", "find", "bash", "wait", "request_permission"]);
 
 /** What a checked tool needs from the chat it runs in; each runtime's adapter builds it per call. */
 export interface CheckedChat {
@@ -135,7 +136,7 @@ const run = (tool: Executable, id: string, params: unknown, signal: AbortSignal 
  * on it); each call builds the real tool for the chat's cwd.
  */
 export function checkedTools(): Tool[] {
-  return [readTool(), writeTool(), editTool(), lsTool(), findTool(), grepTool(), bashTool(), requestPermissionTool()];
+  return [readTool(), writeTool(), editTool(), lsTool(), findTool(), grepTool(), bashTool(), waitTool(), requestPermissionTool()];
 }
 
 /**
@@ -357,6 +358,7 @@ function bashTool(): Tool {
       "Try a command in the sandbox first unless it obviously needs credentials, other processes or system services. When it needs more, run it again with `escalate` (label and reason). The reviewing model approves what plainly serves the user's request (checking the work counts: builds, tests, the chat's dev instance, screenshots) and remembers it for the chat, or approves it once; otherwise the user decides, and can keep it for the project. Dangerous commands (publishing, deploying, pushing to the default branch or tags, deleting outside the project folders, stopping processes this chat did not start, installing system-wide, reading secrets, touching the installed Cypher app or its data in ~/.cypher) go to the reviewing model too, which approves one only when the user clearly asked for it in recent turns; otherwise the user is asked. A secret leaving this machine or a change to the permission system always asks the user. Test with the chat's own dev instance instead. Make the label and reason say plainly how it serves what the user asked. Do not work around the sandbox in other ways.",
       "Commands that may leave the sandbox read best plainly: name programs directly, not through `bash -c`, `eval` or an interpreter, which no rule can allow. `NAME=value cmd`, `nohup`, `timeout`, `nice`, a trailing `&`, `( … & )`, `if`, `for`, `case`, `{ …; }`, `$HOME`, `$PWD`, variables set to a literal earlier in the line (`E=~/x; chmod 700 $E`) and a message written as `\"$(cat <<'EOF' … EOF)\"` are fine; a shell function is not. Write paths and pids literally (not `$(pwd)` or `$(pgrep …)`): a word known only when the line runs counts as the worst it could be.",
       "Escalate only the part that needs it: write its output to a file in the project folder or temp, or pipe it to plain filters (grep, sort, uniq, wc, cut, tr, head, tail, awk and sed programs that only print), and do other work in later commands in the sandbox. A line that also runs a script, an interpreter or other commands outside can only be approved once, so the user is asked again every time.",
+      "For waiting on long-running jobs, CI runs, builds, deployments, or external conditions (like a server becoming ready), prefer the `wait` tool instead of `for`/`while` + `sleep` loops or repeated polling `bash` calls.",
     ],
     handler: runBash,
   });

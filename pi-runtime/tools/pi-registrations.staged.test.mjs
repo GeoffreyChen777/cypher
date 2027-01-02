@@ -68,6 +68,12 @@ const CHANGED_SINCE = {
       to: "Propose a plan for multi-step or cross-project/remote-device work, per-step model choices, unapproved/ambiguous designs, or permission elevation above the workspace default (for straightforward single-repo implementation the owner already directed, use delegate_work instead). It shows your owner a plan card to approve; once approved, a background orchestration session carries it out and reports back here. The host automatically attaches a bounded context brief anchored to this topic, so focus the steps' details on the execution plan, constraints, and cross-step handoffs rather than hand-copying the full chat.",
     },
   },
+  // Unified synchronous `wait` tool: steer bash away from sleep/poll loops.
+  "cypher-permissions bash": {
+    addedGuidelines: [
+      "For waiting on long-running jobs, CI runs, builds, deployments, or external conditions (like a server becoming ready), prefer the `wait` tool instead of `for`/`while` + `sleep` loops or repeated polling `bash` calls.",
+    ],
+  },
 };
 
 /**
@@ -75,6 +81,11 @@ const CHANGED_SINCE = {
  * and its parameters), then left out so the rest still compares with the snapshot in order.
  */
 const TOOLS_ADDED_SINCE = {
+  // Unified synchronous wait tool across Pi, Claude, and Antigravity.
+  "cypher-permissions wait": {
+    label: "Wait",
+    parameters: ["label", "command", "until", "match", "pid", "log_path", "interval", "timeout", "escalate"],
+  },
   // Work v2 (docs/design/work-v2.md): single-session delegated background work.
   "bot-tools delegate_work": {
     label: "Delegated work",
@@ -166,6 +177,11 @@ function withoutChanges(extension, tool, snapshotTool) {
     const expected = snapshotTool.description.replace(from, to);
     assert.equal(copy.description, expected, `${extension} ${tool.name}: description`);
     copy.description = snapshotTool.description;
+  }
+  if (change.addedGuidelines) {
+    const expected = [...(snapshotTool.promptGuidelines ?? []), ...change.addedGuidelines];
+    assert.deepEqual(copy.promptGuidelines, expected, `${extension} ${tool.name}: promptGuidelines`);
+    copy.promptGuidelines = structuredClone(snapshotTool.promptGuidelines);
   }
   return copy;
 }

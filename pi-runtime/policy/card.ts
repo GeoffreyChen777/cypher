@@ -343,7 +343,7 @@ const BUILD_OUTPUT: ReadonlySet<string> = new Set(["target", "node_modules", "di
 export function toolLabel(name: string): { label: string; server?: string } {
   let rest = name;
   let server: string | undefined;
-  const own = ["mcp__cypher__", "mcp_cypher_"].find((prefix) => name.startsWith(prefix) && name.length > prefix.length);
+  const own = ["mcp__cypher__", "mcp_cypher-antigravity_cypher_", "mcp_cypher_"].find((prefix) => name.startsWith(prefix) && name.length > prefix.length);
   if (own) rest = name.slice(own.length);
   else if (name.startsWith("mcp__")) {
     const tail = name.slice(5);

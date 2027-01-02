@@ -38,7 +38,7 @@ test("N5: the agy runtime's Cypher tools are request_permission, the goal tools,
   const parent = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "p" }, connect: idleEngine, messageRoot: join(scratch, "n5-list") });
   const names = (await agyTools(config, fakeDriver, parent)).map((tool) => tool.name);
   parent.closed();
-  for (const name of ["request_permission", "goal_complete", "goal_blocked", "goal_wait", "subagent"]) assert.ok(names.includes(name), `${name} in ${names.join(",")}`);
+  for (const name of ["bash", "wait", "request_permission", "goal_complete", "goal_blocked", "goal_wait", "subagent"]) assert.ok(names.includes(name), `${name} in ${names.join(",")}`);
   const child = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "c", PI_SUBAGENT_ROLE: "child" } });
   const childNames = (await agyTools(config, fakeDriver, child)).map((tool) => tool.name);
   assert.ok(!childNames.includes("subagent"), childNames.join(","));
@@ -94,10 +94,12 @@ test("item 6: request_permission only while permission control is on, as on Pi (
     assert.ok(!names(await agyTools({ cwd: scratch })).includes("request_permission"), "agy, control off");
     assert.ok(!names(offeredCheckedTools(false)).includes("request_permission"), "Claude's checked tools, control off");
     assert.ok(names(offeredCheckedTools(false)).includes("bash"));
-    // Pi: the permission extension registers nothing with control off.
+    assert.ok(names(offeredCheckedTools(false)).includes("wait"));
+    // Pi: with control off, built-in file/shell tools and request_permission stay unregistered,
+    // while Cypher's own `wait` tool (no Pi built-in twin) still registers unchecked.
     const registered = [];
     cypherPermissions(new Proxy({}, { get: (_target, key) => (key === "registerTool" ? (tool) => registered.push(tool.name) : () => undefined) }));
-    assert.deepEqual(registered, []);
+    assert.deepEqual(registered, ["wait"]);
     writeFileSync(join(agent, "permissions.json"), JSON.stringify({ enabled: true }));
     assert.ok(names(await agyTools({ cwd: scratch })).includes("request_permission"), "agy, control on");
     assert.ok(names(offeredCheckedTools(true)).includes("request_permission"), "Claude's checked tools, control on");

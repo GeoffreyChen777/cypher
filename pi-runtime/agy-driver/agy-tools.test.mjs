@@ -46,7 +46,9 @@ for (const file of fixtures) {
 test("the table's turned-off tools name the Cypher tool to use instead", () => {
   for (const [name, row] of Object.entries(AGY_POLICY_TOOLS)) if (row.as === "deny") assert.ok(Object.values(AGY_POINTERS).includes(row.reason), `${name}: its reason is one of AGY_POINTERS`);
   assert.equal(AGY_POLICY_TOOLS.run_command.as, "deny");
-  assert.match(AGY_POLICY_TOOLS.run_command.reason, /mcp_cypher_bash/);
+  assert.match(AGY_POLICY_TOOLS.run_command.reason, /mcp_cypher-antigravity_cypher_bash/);
+  assert.equal(AGY_POLICY_TOOLS.wait.as, "deny");
+  assert.match(AGY_POLICY_TOOLS.wait.reason, /mcp_cypher-antigravity_cypher_wait/);
 });
 
 /** A table row as the vector's `policy` column words it. */

@@ -1377,6 +1377,11 @@ final class SessionStore {
                     task: String((input["task"]?.stringValue ?? "").prefix(500)),
                     isAsync: input["async"]?.boolValue ?? false)
                 call.progress = SubagentProjection.boundedProgress(m["progress"]?.stringValue)
+            } else if isError == nil, call.isWaitTool, let rawProgress = m["progress"]?.stringValue {
+                let firstLine =
+                    rawProgress.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first
+                    .map(String.init) ?? rawProgress
+                call.progress = String(firstLine.prefix(240))
             }
             if let record = m["permission"],
                 let data = try? JSONSerialization.data(withJSONObject: record.jsonObject)

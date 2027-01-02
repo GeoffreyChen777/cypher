@@ -1957,14 +1957,15 @@ fn chip_header_row(
             // a long absolute path keeps its file name (audit A15).
             param_el.child(SharedString::from(parameter)),
         )
-        // Live in-flight sub-step status for `desktop_run` (muted ink on the right;
-        // disappears cleanly once `desktop_run` resolves).
+        // Live in-flight status for `desktop_run` or `wait` (muted ink on the
+        // right; disappears cleanly once the tool resolves).
         .when_some(
-            super::desktop_run_live_progress(tool).map(|line| SharedString::from(line.to_owned())),
-            |row, live_step| {
+            super::tool_live_progress(tool)
+                .map(|(selector, line)| (selector, SharedString::from(line))),
+            |row, (selector, live_step)| {
                 row.child(
                     div()
-                        .debug_selector(|| "desktop-run-live-progress".into())
+                        .debug_selector(move || selector.into())
                         .flex_none()
                         .max_w(gpui::relative(0.5))
                         .truncate()

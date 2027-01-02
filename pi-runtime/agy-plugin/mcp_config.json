@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "cypher": {
+      "command": "sh",
+      "args": ["./scripts/mcp.sh"],
+      "timeoutSeconds": -1
+    }
+  }
+}

@@ -60,6 +60,24 @@ pub fn desktop_run_live_progress(tool: &ToolItem) -> Option<&str> {
         .and_then(cypher_proto::view::desktop_safe_progress)
 }
 
+/// Live single-line status shown on the right side of a collapsed in-flight
+/// tool chip (`desktop_run` sub-step or `wait` elapsed + check count), paired
+/// with its test debug selector. Cleared cleanly once the tool resolves.
+pub fn tool_live_progress(tool: &ToolItem) -> Option<(&'static str, String)> {
+    if let Some(step) = desktop_run_live_progress(tool) {
+        return Some(("desktop-run-live-progress", step.to_owned()));
+    }
+    if !tool.resolved && cypher_proto::view::is_wait_tool(&tool.call) {
+        let raw = tool.progress.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let text = cypher_proto::view::wait_live_progress(raw).unwrap_or_else(|| raw.to_owned());
+        return Some(("wait-live-progress", text));
+    }
+    None
+}
+
 /// A chip's expandable detail payload.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolDetail {

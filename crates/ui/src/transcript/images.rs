@@ -2534,4 +2534,148 @@ mod tests {
             "resolved desktop_run chip must clear live progress subtitle"
         );
     }
+
+    #[gpui::test]
+    fn wait_chip_live_progress_renders_updates_and_clears_on_resolve(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use cypher_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+        use cypher_proto::ToolCall;
+
+        let make_wait_entry =
+            |progress: Option<&str>, resolved: bool, output: Option<String>| SessionMessageEntry {
+                id: "m-wait-live".into(),
+                role: MessageRole::Assistant,
+                created_at: 1,
+                completed_at: None,
+                status: Some(if resolved {
+                    MessageStatus::Complete
+                } else {
+                    MessageStatus::Streaming
+                }),
+                parts: vec![MessagePart::Tool {
+                    id: "call-wait-1".into(),
+                    call: ToolCall::Unknown {
+                        name: "mcp_cypher-antigravity_cypher_wait".into(),
+                        input: Some(serde_json::json!({
+                            "label": "PR #186 CI",
+                            "command": "gh pr checks 186",
+                            "interval": 10,
+                            "timeout": 600
+                        })),
+                    },
+                    is_error: false,
+                    resolved,
+                    output,
+                    progress: progress.map(str::to_string),
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: None,
+                    diff_ref: None,
+                    diff_stats: None,
+                    permission: None,
+                }],
+                models: Vec::new(),
+                comments: Vec::new(),
+                continuation_of: None,
+                device_id: String::new(),
+                turn_changes: None,
+                recovery: None,
+            };
+
+        let mut parse = |_id: &str, text: &str| Arc::new(crate::markdown::parser::parse_full(text));
+        let tick1 = make_wait_entry(
+            Some("Waiting · PR #186 CI · 10s (check #1)\npending"),
+            false,
+            None,
+        );
+        let tick2 = make_wait_entry(
+            Some("Waiting · PR #186 CI · 20s (check #2)\nstill running"),
+            false,
+            None,
+        );
+        let rows1 = super::super::rows::rows_for_entry(&tick1, false, &mut parse);
+        let rows2 = super::super::rows::rows_for_entry(&tick2, false, &mut parse);
+        assert_ne!(
+            rows1[0].version, rows2[0].version,
+            "advancing wait live progress must update row fingerprint"
+        );
+        let super::super::rows::RowKind::ToolGroup { tools: tools1, .. } = &rows1[0].kind else {
+            panic!("expected ToolGroup row");
+        };
+        assert_eq!(
+            super::super::tool_live_progress(&tools1[0]),
+            Some(("wait-live-progress", "10s · check #1".to_string()))
+        );
+
+        let mut aborted = tick2.clone();
+        aborted.status = Some(MessageStatus::Aborted);
+        let aborted_rows = super::super::rows::rows_for_entry(&aborted, false, &mut parse);
+        let super::super::rows::RowKind::ToolGroup { tools, .. } = &aborted_rows[0].kind else {
+            panic!();
+        };
+        assert!(super::super::tool_live_progress(&tools[0]).is_none());
+
+        let finished = make_wait_entry(
+            None,
+            true,
+            Some("Wait satisfied: PR #186 CI (25s, 3 checks)".into()),
+        );
+        let rows_done = super::super::rows::rows_for_entry(&finished, false, &mut parse);
+        let super::super::rows::RowKind::ToolGroup {
+            tools: tools_done, ..
+        } = &rows_done[0].kind
+        else {
+            panic!("expected ToolGroup row");
+        };
+        assert!(super::super::tool_live_progress(&tools_done[0]).is_none());
+
+        let state = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            cx.new(|_| {
+                let mut s = crate::state::AppState::new();
+                s.local_device_id = Some("local-mac".into());
+                s.chats.push(cypher_proto::Chat {
+                    id: "c-wait-live".into(),
+                    device_id: "local-mac".into(),
+                    ..crate::test_fixtures::chat()
+                });
+                s.selected_chat = Some("c-wait-live".into());
+                s.set_transcript(vec![tick1]);
+                s
+            })
+        });
+        let window = cx.open_window(gpui::size(px(900.0), px(400.0)), |_, cx| {
+            Transcript::new(state.clone(), gpui::WeakEntity::new_invalid(), cx)
+        });
+        let transcript = window.root(cx).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        transcript.update(&mut visual, |t, cx| {
+            t.sync(cx);
+            t.set_viewport_size(900.0, 400.0, cx);
+        });
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        assert!(
+            visual.debug_bounds("wait-live-progress").is_some(),
+            "in-flight wait chip must render live progress subtitle"
+        );
+
+        state.update(&mut visual, |s, cx| {
+            s.set_transcript(vec![finished]);
+            cx.notify();
+        });
+        transcript.update(&mut visual, |t, cx| t.sync(cx));
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        assert!(
+            visual.debug_bounds("wait-live-progress").is_none(),
+            "resolved wait chip must clear live progress subtitle"
+        );
+    }
 }

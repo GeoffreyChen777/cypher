@@ -120,7 +120,8 @@ struct ToolCatalogue: Decodable {
     /// A tool name with Cypher's and MCP's prefixes taken off (tool_catalogue.rs
     /// `split_tool_name`).
     static func split(_ name: String) -> (name: String, server: String?, viaMcp: Bool) {
-        for own in ["mcp__cypher__", "mcp_cypher_"] where name.hasPrefix(own) && name.count > own.count {
+        for own in ["mcp__cypher__", "mcp_cypher-antigravity_cypher_", "mcp_cypher_"]
+        where name.hasPrefix(own) && name.count > own.count {
             return (String(name.dropFirst(own.count)), nil, false)
         }
         if name.hasPrefix("mcp__") {

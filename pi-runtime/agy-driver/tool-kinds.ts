@@ -14,9 +14,27 @@ import { LIVE_PLAN_TOOL_ID, piTypedCall } from "../claude-driver/tool-kinds.ts";
 
 type Json = Record<string, unknown>;
 
-/** Cypher's own MCP server's name in session/new, and so the prefix of its tools. */
+/** Cypher's own MCP server names: global plugin 1.0.3+ (`cypher-antigravity_cypher`) and legacy session/new (`cypher`). */
 export const CYPHER_SERVER = "cypher";
-export const AGY_CYPHER_PREFIX = `mcp_${CYPHER_SERVER}_`;
+export const CYPHER_PLUGIN_SERVER = "cypher-antigravity_cypher";
+export const CYPHER_SERVERS: readonly string[] = [CYPHER_PLUGIN_SERVER, CYPHER_SERVER];
+export const AGY_LEGACY_CYPHER_PREFIX = `mcp_${CYPHER_SERVER}_`;
+export const AGY_PLUGIN_CYPHER_PREFIX = `mcp_${CYPHER_PLUGIN_SERVER}_`;
+/** Active prefix for Cypher's own MCP tools on agy (global plugin 1.0.3+ namespaces as `cypher-antigravity_cypher`). */
+export const AGY_CYPHER_PREFIX = AGY_PLUGIN_CYPHER_PREFIX;
+
+/** Whether `server` is Cypher's own MCP server (plugin-namespaced or legacy session/new). */
+export function isCypherServer(server: string): boolean {
+  return server === CYPHER_PLUGIN_SERVER || server === CYPHER_SERVER;
+}
+
+/** Strip Cypher's agy MCP tool prefix (plugin-namespaced or legacy) and return the bare tool name. */
+export function cypherToolName(name: string): string | undefined {
+  for (const prefix of [AGY_PLUGIN_CYPHER_PREFIX, AGY_LEGACY_CYPHER_PREFIX]) {
+    if (name.startsWith(prefix) && name.length > prefix.length) return name.slice(prefix.length);
+  }
+  return undefined;
+}
 
 /** agy's own label on every call; never part of a call's input. */
 const AGY_LABEL_KEYS = ["toolSummary"];
@@ -93,7 +111,7 @@ export function agyInput(args: unknown): Json {
 export function agyMcpParts(name: string, servers: readonly string[]): { server: string; tool: string } | undefined {
   if (!name.startsWith("mcp_")) return undefined;
   let best: { server: string; tool: string } | undefined;
-  for (const server of [CYPHER_SERVER, ...servers]) {
+  for (const server of [...CYPHER_SERVERS, ...servers]) {
     const prefix = `mcp_${server}_`;
     if (!name.startsWith(prefix) || name.length === prefix.length) continue;
     if (!best || server.length > best.server.length) best = { server, tool: name.slice(prefix.length) };
@@ -128,7 +146,7 @@ export function agyMcpCall(
   const server = firstArg(input, row.server);
   const tool = firstArg(input, row.tool);
   if (typeof server !== "string" || typeof tool !== "string" || !tool) return undefined;
-  if (server !== CYPHER_SERVER && !servers.includes(server)) return undefined;
+  if (!isCypherServer(server) && !servers.includes(server)) return undefined;
   let inner = firstArg(input, row.args);
   if (typeof inner === "string") {
     try {
@@ -176,10 +194,10 @@ export function agyToolCall(name: string, args: unknown, servers: readonly strin
   if (plan) return { kind: "todo", items: planItems(plan, input) };
   // A lazy MCP call shows as the call it makes, exactly as the eager `mcp_<server>_<tool>` form.
   const lazy = AGY_MCP_CALLS[name] ? agyMcpCall(AGY_MCP_CALLS[name], input, servers) : undefined;
-  if (lazy?.server === CYPHER_SERVER) return piTypedCall(lazy.tool, { ...AGY_CYPHER_INPUT_DEFAULTS[lazy.tool], ...lazy.input }, []);
+  if (lazy && isCypherServer(lazy.server)) return piTypedCall(lazy.tool, { ...AGY_CYPHER_INPUT_DEFAULTS[lazy.tool], ...lazy.input }, []);
   if (lazy) return { kind: "mcp", server: lazy.server, tool: lazy.tool, input: lazy.input };
   const parts = agyMcpParts(name, servers);
-  if (parts?.server === CYPHER_SERVER) return piTypedCall(parts.tool, { ...AGY_CYPHER_INPUT_DEFAULTS[parts.tool], ...input }, []);
+  if (parts && isCypherServer(parts.server)) return piTypedCall(parts.tool, { ...AGY_CYPHER_INPUT_DEFAULTS[parts.tool], ...input }, []);
   if (parts) return { kind: "mcp", server: parts.server, tool: parts.tool, input };
   const row = AGY_TOOL_KINDS[name];
   if (row) {
@@ -215,18 +233,13 @@ export function agyDenyUnwrap(text: string): string {
 }
 
 /**
- * agy cuts every MCP call at 3 minutes ("MCP tool call to server … timed out after 3m0s": its own limit;
- * ACP has no timeout to pass and agy is not modified). The one place the number lives: the prompt note
- * (driver.ts `toolSplitNote`), the descriptions of the Cypher tools it bites (tools/list,
- * `agyToolDescription`), and the reason a subagent runs in the background by default (subagents.ts).
+ * Per-tool notes appended to Cypher tool descriptions on Antigravity (`tools/list`).
+ * Plugin 1.0.3 (`mcp_config.json` with `timeoutSeconds: -1`) lifts agy's 3-minute MCP cap, so
+ * `bash` and `codemode` no longer carry a 3-minute cap warning; `subagent` still defaults to
+ * background execution (`async: true`) for non-blocking delegation.
  */
-export const AGY_MCP_CALL_CAP_MS = 180_000;
-const CAP = `${AGY_MCP_CALL_CAP_MS / 60_000} minutes`;
-/** What each Cypher tool's description adds on agy about the cap (audit A6: the model was not told, so it could not plan). */
 export const AGY_CAP_NOTES: Readonly<Record<string, string>> = {
-  bash: `On Antigravity a single call is cut at ${CAP}: run longer work in the background with \`&\` (output to a file) and poll it with later calls, or split it into shorter steps.`,
-  subagent: `On Antigravity a single call is cut at ${CAP}: a subagent run with async=false must finish within that; leave longer work in the background (the default).`,
-  codemode: `On Antigravity a single call is cut at ${CAP}: keep scripts focused and split long-running commands or waits across calls.`,
+  subagent: "On Antigravity a subagent runs in the background by default (async=true) and delivers its result when finished; pass async=false to wait for it directly.",
 };
 /** A Cypher tool's description as agy's model reads it. */
 export function agyToolDescription(name: string, description: string | undefined): string {

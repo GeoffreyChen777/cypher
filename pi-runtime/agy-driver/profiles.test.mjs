@@ -46,7 +46,8 @@ for (const profile of bundled) {
     assert.equal(agyProfileAllows("write_file", only), has("write"), "write_file");
     assert.equal(agyProfileAllows("edit_file", only), has("edit"), "edit_file");
     assert.equal(agyProfileAllows("generate_image", only), has("write"), "generate_image");
-    // Cypher's tools by their own names: bash as listed; no subagent (a child delegates no further), no goal tools.
+    // Cypher's tools by their own names (both plugin 1.0.3+ and legacy prefixes): bash as listed; no subagent, no goal tools.
+    assert.equal(agyProfileAllows("mcp_cypher-antigravity_cypher_bash", only), has("bash"), "mcp_cypher-antigravity_cypher_bash");
     assert.equal(agyProfileAllows("mcp_cypher_bash", only), has("bash"), "mcp_cypher_bash");
     for (const tool of MESSAGING) assert.ok(agyProfileAllows(`mcp_cypher_${tool}`, only), tool);
     assert.ok(!agyProfileAllows("mcp_cypher_subagent", only), "subagent");
@@ -66,7 +67,7 @@ for (const profile of bundled) {
     // The reason lists what the run has, in agy's names.
     const reason = outsideProfileReason("write_file", agyProfileTools(only, ["bash", ...MESSAGING, "request_permission", "goal_complete"]), profile.name);
     assert.match(reason, new RegExp(`the ${profile.name} subagent's profile limits it to`));
-    assert.equal(reason.includes("mcp_cypher_bash"), has("bash"));
+    assert.equal(reason.includes("mcp_cypher-antigravity_cypher_bash"), has("bash"));
     assert.ok(!reason.includes("goal_complete"), reason);
   });
 

@@ -3837,7 +3837,7 @@ test("fixes 2026-12 item 2: another instance's agent files are guarded for the r
     assert.deepEqual(Object.keys(SCENARIOS).sort(), Object.keys(ENTRY_POINTS).sort(), "a new entry point needs its scenario here");
     const source = readFileSync(new URL("../tools/checked-tools.ts", import.meta.url), "utf8");
     const own = JSON.parse(/OWN_TOOLS = new Set\((\[[^\]]*\])\)/.exec(source)[1]);
-    for (const tool of own.filter((name) => name !== "bash" && name !== "request_permission")) assert.ok(tool in FILE_TOOL_ACCESS, `${tool} is a file tool the gate knows`);
+    for (const tool of own.filter((name) => name !== "bash" && name !== "wait" && name !== "request_permission")) assert.ok(tool in FILE_TOOL_ACCESS, `${tool} is a file tool the gate knows`);
     for (const [entry, run] of Object.entries(SCENARIOS)) {
       for (const row of await run(true)) {
         assert.equal(row.ok, false, `${entry} ${row.tool ?? ""}: held by the denial`);

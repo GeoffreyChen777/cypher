@@ -16,10 +16,10 @@ import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { AcpClient } from "./acp-client.ts";
 import { agySubagents } from "./subagents.ts";
-import { AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE, Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, piToolModel, STOPPED_NOTE, toolSplitNote, UNENFORCED, unenforced } from "./driver.ts";
+import { AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE, Driver, MIN_PLUGIN_VERSION, hasPluginMcp, pluginState, thoughtLevel, acpServers, hookBudget, piToolModel, STOPPED_NOTE, toolSplitNote, UNENFORCED, unenforced } from "./driver.ts";
 import { sandboxProblem } from "../policy/sandbox-host.ts";
 import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
-import { AGY_CAP_NOTES, AGY_DENY_FRAME, AGY_MCP_CALL_CAP_MS, agyDenyReason, agyDenyUnwrap } from "./tool-kinds.ts";
+import { AGY_CAP_NOTES, AGY_DENY_FRAME, agyDenyReason, agyDenyUnwrap } from "./tool-kinds.ts";
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { Permissions } from "../policy/core.ts";
 import { levelFile } from "../policy/level.ts";
@@ -390,7 +390,7 @@ test("agy's subagents are Cypher's: invoke_subagent and a call inside an agy sub
   assert.deepEqual(ran(h), []);
   const hooks = h.acp().filter((entry) => entry.hook).map((entry) => entry.hook.decision);
   assert.deepEqual(hooks, [{ decision: "deny", reason: agyDenyReason(SUBAGENT_DENIAL) }, { decision: "deny", reason: agyDenyReason(SUBAGENT_DENIAL) }]);
-  assert.match(SUBAGENT_DENIAL, /mcp_cypher_subagent/);
+  assert.match(SUBAGENT_DENIAL, /mcp_cypher-antigravity_cypher_subagent/);
   await h.close();
 });
 
@@ -403,7 +403,7 @@ test("tool split: run_command is denied with the reason naming mcp_cypher_bash; 
   await h.done();
   assert.deepEqual(ran(h), []);
   assert.deepEqual(h.acp().find((entry) => entry.hook).hook.decision, { decision: "deny", reason: agyDenyReason(AGY_POINTERS.shell) });
-  assert.match(AGY_POINTERS.shell, /mcp_cypher_bash/);
+  assert.match(AGY_POINTERS.shell, /mcp_cypher-antigravity_cypher_bash/);
   assert.ok(!h.lines.some((line) => line.type === "policyAsk"), "nobody is asked");
   assert.deepEqual(h.events("textDelta").map((event) => event.text), ["switching to bash"]);
   await h.close();
@@ -412,7 +412,7 @@ test("tool split: run_command is denied with the reason naming mcp_cypher_bash; 
 test("tool split: every turned-off tool's reason names the Cypher tool to use (or says it is not available)", () => {
   const denied = Object.entries(AGY_POLICY_TOOLS).filter(([, row]) => row.as === "deny");
   assert.ok(denied.length >= 20, String(denied.length));
-  for (const [tool, row] of denied) assert.match(pointerText(row.reason, []), tool === "schedule" ? /routine/ : /mcp_cypher_|search_web|not available/, tool);
+  for (const [tool, row] of denied) assert.match(pointerText(row.reason, []), tool === "schedule" ? /routine/ : /mcp_cypher-antigravity_cypher_|mcp_cypher_|search_web|not available/, tool);
 });
 
 test("tool split: the prompt line names Cypher's replacements for the tools offered (and only those)", async () => {
@@ -912,22 +912,64 @@ test("peerRun: refused before agy starts (error + done errored, no agy process)"
 test("plugin missing or stale: a plugin frame, no agy process", async () => {
   const missing = harness({ pluginsDir: join(scratch, "no-plugins") });
   await missing.start();
-  assert.deepEqual(missing.lines, [{ type: "plugin", state: "missing", want: "1.0.2" }]);
+  assert.deepEqual(missing.lines, [{ type: "plugin", state: "missing", want: "1.0.3" }]);
   const old = join(scratch, "old-plugins");
   mkdirSync(join(old, "cypher-antigravity"), { recursive: true });
   writeFileSync(join(old, "cypher-antigravity", "plugin.json"), JSON.stringify({ name: "cypher-antigravity", version: "0.9.0" }));
   const stale = harness({ pluginsDir: old });
   await stale.start();
-  assert.deepEqual(stale.lines, [{ type: "plugin", state: "stale", want: "1.0.2" }]);
+  assert.deepEqual(stale.lines, [{ type: "plugin", state: "stale", want: "1.0.3" }]);
   assert.deepEqual(stale.acp(), []);
-  // 1.0.1 (600 s hook timeout) is stale too since the owner's 2026-12-12 decision: N2 needs 1.0.2's 24 h.
-  const previous = join(scratch, "plugins-1.0.1");
+  // 1.0.2 (no plugin mcp_config.json with timeoutSeconds: -1) is stale; 1.0.3 is required.
+  const previous = join(scratch, "plugins-1.0.2");
   mkdirSync(join(previous, "cypher-antigravity"), { recursive: true });
-  writeFileSync(join(previous, "cypher-antigravity", "plugin.json"), JSON.stringify({ name: "cypher-antigravity", version: "1.0.1" }));
-  assert.deepEqual(pluginState(previous), { state: "stale", want: "1.0.2" });
+  writeFileSync(join(previous, "cypher-antigravity", "plugin.json"), JSON.stringify({ name: "cypher-antigravity", version: "1.0.2" }));
+  assert.deepEqual(pluginState(previous), { state: "stale", want: "1.0.3" });
   const bundled = JSON.parse(readFileSync(join(here, "..", "agy-plugin", "plugin.json"), "utf8"));
   assert.equal(bundled.version, MIN_PLUGIN_VERSION, "the bundle ships the minimum the driver accepts");
   assert.deepEqual(pluginState(plugins), { state: "ok" });
+});
+
+test("plugin 1.0.3 mcp_config.json: no duplicate cypher server in session/new, tools run via plugin scripts/mcp.sh with plugin prefix", async () => {
+  const pluginDir = join(scratch, "plugins-full-1.0.3");
+  cpSync(PLUGIN, join(pluginDir, "cypher-antigravity"), { recursive: true });
+  assert.equal(hasPluginMcp(pluginDir), true);
+  const h = harness({ pluginsDir: pluginDir });
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const created = h.acp().find((entry) => entry.in?.method === "session/new").in.params;
+  assert.deepEqual(created.mcpServers, [], "plugin MCP handles cypher; session/new must not duplicate it");
+  assert.match(created._meta.antigravity.systemPrompt.append, /mcp_cypher-antigravity_cypher_echo|mcp_cypher-antigravity_cypher_/);
+  await h.driver.handle({ type: "send", text: 'mcp echo {"text":"via-plugin"}\nlazy echo {"text":"via-plugin-lazy"}' });
+  const done = await h.until((line) => line.event?.type === "done", "done");
+  assert.equal(done.event.status, "completed");
+  const results = h.lines.filter((line) => line.event?.type === "toolResult").map((line) => line.event.output);
+  assert.deepEqual(results, ["echo: via-plugin", "echo: via-plugin-lazy"]);
+  await h.close();
+});
+
+test("plugin 1.0.3 scripts/mcp.sh stays inert (empty tools list) when CYPHER_AGY_SOCKET is unset", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const env = { ...process.env };
+  delete env.CYPHER_AGY_SOCKET;
+  delete env.CYPHER_AGY_MCP_BRIDGE;
+  delete env.CYPHER_AGY_NODE;
+  const input = [
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-11-25" } }),
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", id: "p", method: "ping", params: {} }),
+  ].join("\n") + "\n";
+  const stdout = execFileSync("sh", [join(PLUGIN, "scripts", "mcp.sh")], { input, env, encoding: "utf8" });
+  const frames = stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(frames.length, 4);
+  assert.equal(frames[0].id, 1);
+  assert.equal(frames[0].error.code, -32601);
+  assert.equal(frames[1].id, 2);
+  assert.equal(frames[1].result.protocolVersion, "2025-11-25");
+  assert.deepEqual(frames[2], { jsonrpc: "2.0", id: 3, result: { tools: [] } });
+  assert.deepEqual(frames[3], { jsonrpc: "2.0", id: "p", result: {} });
 });
 
 test("signed out: an auth frame with agy's methods instead of a session", async () => {
@@ -1465,8 +1507,8 @@ test("a child held to its profile (planner): agy's write tools and tools outside
     assert.equal(denied.decision, "deny");
     assert.match(denied.reason, /not available here: this run's profile limits it to /);
     assert.match(denied.reason, /read_file/);
-    assert.match(denied.reason, /mcp_cypher_bash/);
-    assert.ok(!/write_file,|edit_file,|mcp_cypher_goal_complete/.test(denied.reason.split("limits it to ")[1]), denied.reason);
+    assert.match(denied.reason, /mcp_cypher-antigravity_cypher_bash/);
+    assert.ok(!/write_file,|edit_file,|goal_complete/.test(denied.reason.split("limits it to ")[1]), denied.reason);
   }
   assert.deepEqual(hooks[3], { decision: "auto_approve" });
   assert.deepEqual(ran(h), ["read_file"]);
@@ -1487,7 +1529,7 @@ test("a chat with no tool list (an ordinary chat) is not limited", async () => {
 
 test("schedule: a workspace chat (save_routine offered) is pointed at it; a project chat is told to ask the user for a routine; never the goal tools", async () => {
   for (const [tools, expected] of [
-    [cypherTools("bash", "save_routine", "goal_complete"), /save one with mcp_cypher_save_routine/],
+    [cypherTools("bash", "save_routine", "goal_complete"), /save one with mcp_cypher-antigravity_cypher_save_routine/],
     [cypherTools("bash", "goal_complete"), /Cypher's Routines feature: they can create a routine in one of their Cypher workspaces/],
   ]) {
     const h = harness({ tools });
@@ -1598,11 +1640,11 @@ test("A21: every hook deny reads as Cypher's decision for the model; the owner's
   assert.equal(agyDenyUnwrap("plain"), "plain");
 });
 
-test("A6: the 3-minute cap is told up front: bash's, subagent's, and codemode's descriptions over tools/list, and the prompt note", async () => {
-  assert.equal(AGY_MCP_CALL_CAP_MS, 180_000);
+test("3-minute MCP cap warnings are removed from bash/codemode and toolSplitNote; wait is advertised and subagent keeps its background default note", async () => {
   const h = harness({
     tools: async () => [
       { ...echoTool, name: "bash", description: "Run a command." },
+      { ...echoTool, name: "wait", description: "Wait synchronously." },
       { ...echoTool, name: "subagent", description: "Delegate." },
       { ...echoTool, name: "codemode", description: "Run a JS script." },
       echoTool,
@@ -1612,23 +1654,27 @@ test("A6: the 3-minute cap is told up front: bash's, subagent's, and codemode's 
   await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
   const listed = (await h.driver.socketRequest({ type: "tools/list" })).tools;
   const description = (name) => listed.find((tool) => tool.name === name).description;
-  assert.match(description("bash"), /^Run a command\.\n\nOn Antigravity a single call is cut at 3 minutes: run longer work in the background with `&`/);
-  assert.match(description("subagent"), /cut at 3 minutes: a subagent run with async=false must finish within that/);
-  assert.match(description("codemode"), /^Run a JS script\.\n\nOn Antigravity a single call is cut at 3 minutes: keep scripts focused/);
-  assert.equal(description(echoTool.name), echoTool.description, "a tool the cap does not bite is unchanged");
+  assert.equal(description("bash"), "Run a command.", "no 3-minute cap note on bash");
+  assert.equal(description("wait"), "Wait synchronously.", "no 3-minute cap note on wait");
+  assert.equal(description("codemode"), "Run a JS script.", "no 3-minute cap note on codemode");
+  assert.match(description("subagent"), /background by default \(async=true\)/);
+  assert.ok(!description("subagent").includes("3 minutes"), "no 3-minute cap note on subagent");
+  assert.equal(description(echoTool.name), echoTool.description, "other tools unchanged");
   const append = h.acp().find((entry) => entry.in?.method === "session/new").in.params._meta.antigravity.systemPrompt.append;
-  assert.match(append, /a single call is cut at 3 minutes: run longer work in the background/);
+  assert.ok(!append.includes("3 minutes"), "no 3-minute cap text in prompt append");
+  assert.match(append, /wait for long-running commands, background jobs, CI, or external conditions with mcp_cypher_wait/);
   assert.match(append, /mcp_cypher_codemode.*`read`, `ls`, `grep`, `find`, `bash`/);
   await h.close();
-  assert.ok(!toolSplitNote(["request_permission"]).includes("3 minutes"), "no bash, no cap line");
-  assert.ok(!toolSplitNote(["request_permission"]).includes("mcp_cypher_codemode"), "no codemode, no script clause");
+  assert.ok(!toolSplitNote(["request_permission"]).includes("3 minutes"));
+  assert.ok(!toolSplitNote(["request_permission"]).includes("codemode"));
   const cmNote = toolSplitNote(["codemode"]);
-  assert.match(cmNote, /mcp_cypher_codemode/);
+  assert.match(cmNote, /mcp_cypher-antigravity_cypher_codemode/);
   assert.match(cmNote, /`read`, `ls`, `grep`, `find`, `bash`/);
-  assert.ok(!cmNote.includes("3 minutes"), "codemode split note stays concise; cap note lives in AGY_CAP_NOTES");
+  assert.ok(!cmNote.includes("3 minutes"));
   assert.ok(!cmNote.includes("goal"), "no goal tools for scheduling");
-  assert.ok(AGY_CAP_NOTES.bash.includes(`${AGY_MCP_CALL_CAP_MS / 60_000} minutes`));
-  assert.ok(AGY_CAP_NOTES.codemode.includes(`${AGY_MCP_CALL_CAP_MS / 60_000} minutes`));
+  assert.equal(AGY_CAP_NOTES.bash, undefined);
+  assert.equal(AGY_CAP_NOTES.codemode, undefined);
+  assert.ok(AGY_CAP_NOTES.subagent.includes("async=true"));
 });
 
 test("piToolModel and toolChat().factoryContext.model carry input: [text, image] for Pi's read tool (explicit, session fallback, and absent)", async () => {

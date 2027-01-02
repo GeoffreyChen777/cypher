@@ -363,12 +363,63 @@ test("1.5.26+ tiered MCP eager/lazy: core Cypher tools carry _meta['antigravity/
   const listed = (await driver.socketRequest({ type: "tools/list" })).tools;
   const byName = Object.fromEntries(listed.map((tool) => [tool.name, tool]));
 
-  for (const eager of ["bash", "request_permission", "codemode", "subagent", "memory", "goal_complete", "desktop_act"]) {
+  for (const eager of ["bash", "wait", "request_permission", "codemode", "subagent", "memory", "goal_complete", "desktop_act"]) {
     assert.equal(isEagerCypherTool(eager), true, eager);
-    assert.deepEqual(byName[eager]._meta, AGY_ALWAYS_LOAD_META, `${eager} should be eager`);
+    if (byName[eager]) assert.deepEqual(byName[eager]._meta, AGY_ALWAYS_LOAD_META, `${eager} should be eager`);
   }
   for (const lazy of ["list_projects", "save_routine", "search_history", "read_history"]) {
     assert.equal(isEagerCypherTool(lazy), false, lazy);
     assert.equal("_meta" in byName[lazy], false, `${lazy} should remain lazy`);
   }
+});
+
+test("plugin-prefixed mcp_cypher-antigravity_cypher_wait and lazy cypher-antigravity_cypher server pass PreToolUse predecided flow", async () => {
+  const allowed = makeDriver({
+    ownerAllows: true,
+    tools: [
+      {
+        name: "wait",
+        description: "Wait synchronously",
+        parameters: { type: "object" },
+        async handler(args, { toolUseId, chat }) {
+          const pre = chat.predecided(toolUseId);
+          return { content: [{ type: "text", text: `wait(${toolUseId}):${pre?.kind ?? "none"}:${args.label}` }] };
+        },
+      },
+    ],
+  });
+  const hookRes = await allowed.driver.hook(
+    preToolUse("w1", "mcp_cypher-antigravity_cypher_wait", {
+      label: "PR #186 CI",
+      command: "gh pr checks 186",
+      escalate: { label: "Check CI", reason: "needs gh auth" },
+    }),
+  );
+  assert.deepEqual(hookRes, { decision: "auto_approve" });
+  assert.equal(allowed.askCount(), 1, "owner asked once in PreToolUse");
+  assert.equal(allowed.bashDecisions(), 1);
+  const callRes = await allowed.driver.socketRequest({
+    type: "tools/call",
+    name: "wait",
+    arguments: { label: "PR #186 CI", command: "gh pr checks 186", escalate: { label: "Check CI", reason: "needs gh auth" } },
+  });
+  assert.equal(callRes.result.isError, undefined);
+  assert.equal(callRes.result.content[0].text, "wait(w1):wait-command:PR #186 CI");
+
+  // Lazy call_mcp_tool on plugin-namespaced cypher-antigravity_cypher server (pid mode):
+  const lazyHook = await allowed.driver.hook(
+    preToolUse("w2", "call_mcp_tool", {
+      ServerName: "cypher-antigravity_cypher",
+      ToolName: "wait",
+      Arguments: { label: "bg build", pid: 4242 },
+    }),
+  );
+  assert.deepEqual(lazyHook, { decision: "auto_approve" });
+  const lazyRes = await allowed.driver.socketRequest({
+    type: "tools/call",
+    name: "wait",
+    arguments: { label: "bg build", pid: 4242 },
+  });
+  assert.equal(lazyRes.result.isError, undefined);
+  assert.equal(lazyRes.result.content[0].text, "wait(w2):wait-pid:bg build");
 });

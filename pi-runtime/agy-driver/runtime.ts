@@ -46,7 +46,7 @@ const AGY_PRINT_API = "antigravity-print";
  * `request_permission` stays: its grants are the ones the hook's decisions read. The subagent tool
  * and its messaging tools (N5) are the shared ones; agy's own subagents are denied.
  */
-export const AGY_CHECKED_TOOLS = ["bash", "request_permission"];
+export const AGY_CHECKED_TOOLS = ["bash", "wait", "request_permission"];
 
 /**
  * Read-only Cypher checked tools callable ONLY inside `codemode` scripts (never exposed in

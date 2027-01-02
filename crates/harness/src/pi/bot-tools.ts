@@ -625,7 +625,7 @@ const TOOLS: ToolDef[] = [
 /** The permission extension's root entry (pi-runtime/policy/grants.ts). */
 const ROOT_ENTRY = "cypher-permissions.root";
 /** Pi's own tools a bot gets with Work directly (cypher_proto::BOT_DIRECT_TOOLS). */
-const DIRECT_TOOLS = new Set(["bash", "read", "write", "edit", "grep", "find", "ls", "request_permission"]);
+const DIRECT_TOOLS = new Set(["bash", "wait", "read", "write", "edit", "grep", "find", "ls", "request_permission"]);
 /** The gate may wait on the owner's approval (up to 10 minutes). */
 const GATE_TIMEOUT_MS = 11 * 60_000;
 
@@ -688,7 +688,7 @@ function workDirectly(
     try {
       const verdict = await callBotTool(
         "direct_tool",
-        { tool: event.toolName, command: field("command"), path: field("path") ?? field("file_path") },
+        { tool: event.toolName, command: field("command"), path: field("path") ?? field("file_path") ?? field("log_path") },
         GATE_TIMEOUT_MS,
       );
       if (verdict.text === "allow" && !verdict.isError) {

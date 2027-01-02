@@ -183,6 +183,7 @@ icon_assets![
     // The Botboard's Schedule and Network: a clock for routines and tasks
     // (Run now uses PLAY below), and two linked rings for a connection.
     (CLOCK, "clock-circle"),
+    (HOURGLASS, "hourglass"),
     (LINK, "link"),
     (WIFI_OFF, "wifi-off"),
     (CLOSE_CIRCLE, "close-circle"),

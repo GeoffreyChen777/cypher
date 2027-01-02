@@ -44,7 +44,9 @@ final class ToolCatalogueTests: XCTestCase {
             for name in row.names ?? [] {
                 var fields: [String: AnyHashable] = [:]
                 if let command = row.commands?.first { fields["command"] = command }
-                for spelled in [name, "mcp__cypher__\(name)", "mcp_cypher_\(name)"] {
+                for spelled in [
+                    name, "mcp__cypher__\(name)", "mcp_cypher-antigravity_cypher_\(name)", "mcp_cypher_\(name)",
+                ] {
                     let call = unknown(spelled, fields)
                     XCTAssertEqual(call.toolDisplay.row, row.key, spelled)
                     XCTAssertEqual(call.chipLabel, row.label, spelled)
@@ -98,7 +100,9 @@ final class ToolCatalogueTests: XCTestCase {
             seed ^= seed << 17
             return seed
         }
-        for prefix in ["", "mcp__", "mcp__srv__", "mcp_", "mcp_cypher_", "mcp__cypher__"] {
+        for prefix in [
+            "", "mcp__", "mcp__srv__", "mcp_", "mcp_cypher-antigravity_cypher_", "mcp_cypher_", "mcp__cypher__",
+        ] {
             for _ in 0..<2000 {
                 let length = Int(next() % 24)
                 let name = prefix + String((0..<length).map { _ in alphabet[Int(next() % UInt64(alphabet.count))] })
@@ -152,5 +156,55 @@ final class ToolCatalogueTests: XCTestCase {
             ])
         XCTAssertEqual(todo.chipLabel, "Tasks")
         XCTAssertEqual(todo.chipDetail, "1/2 done")
+        let waitCall = unknown(
+            "mcp_cypher-antigravity_cypher_wait",
+            ["label": "PR #186 CI", "command": "gh pr checks 186"])
+        XCTAssertEqual(waitCall.chipLabel, "Wait")
+        XCTAssertEqual(waitCall.chipDetail, "PR #186 CI")
+        XCTAssertEqual(waitCall.chipSymbol, "hourglass")
+        XCTAssertFalse(waitCall.chipDetailIsCode)
+        XCTAssertTrue(waitCall.isWaitTool)
+        XCTAssertEqual(
+            RenderToolCall.parseWaitLiveProgress("Waiting · PR #186 CI · 1m 20s (check #8)\nbuild pending"),
+            "1m 20s · check #8")
+        XCTAssertEqual(
+            RenderToolCall.parseWaitLiveProgress("Waiting · a · b · 12s (check #1)"),
+            "12s · check #1")
+        XCTAssertEqual(
+            RenderToolCall.parseWaitLiveProgress("Waiting · Slurm job · 1h 5m 10s (check #40)"),
+            "1h 5m 10s · check #40")
+        XCTAssertEqual(
+            RenderToolCall.parseWaitLiveProgress("Waiting · Cooldown · 15s / 30s"),
+            "15s / 30s")
+        XCTAssertNil(RenderToolCall.parseWaitLiveProgress("Waiting · Cooldown · 15s / secret"))
+        XCTAssertNil(RenderToolCall.parseWaitLiveProgress("random stdout"))
+        XCTAssertNil(RenderToolCall.parseWaitLiveProgress("Waiting · x · 12s (check #0)"))
+        XCTAssertNil(RenderToolCall.parseWaitLiveProgress("Waiting · x · secret_token (check #2)"))
+
+        var liveWait = waitCall
+        liveWait.progress = "Waiting · PR #186 CI · 10s (check #1)\npending"
+        let liveItem = ToolItem(id: "w1", call: liveWait, isError: false, resolved: false)
+        XCTAssertEqual(liveItem.liveProgress, "10s · check #1")
+        let doneItem = ToolItem(id: "w1", call: liveWait, isError: false, resolved: true)
+        XCTAssertNil(doneItem.liveProgress)
+
+        var liveWait2 = waitCall
+        liveWait2.progress = "Waiting · PR #186 CI · 20s (check #2)\nrunning"
+        let rowsFor = { (call: RenderToolCall, status: MessageStatus, resolved: Bool) -> [TranscriptRow] in
+            let entry = MessageEntry.fixture(
+                "m1",
+                parts: [.tool(id: "w1", call: call, isError: false, resolved: resolved)],
+                status: status)
+            return buildRows([entry])
+        }
+        let rows1 = rowsFor(liveWait, .streaming, false)
+        let rows2 = rowsFor(liveWait2, .streaming, false)
+        XCTAssertNotEqual(rows1.first?.version, rows2.first?.version)
+        let abortedRows = rowsFor(liveWait2, .aborted, false)
+        if case .toolGroup(let tools, _) = abortedRows.first?.kind {
+            XCTAssertNil(tools.first?.liveProgress)
+        } else {
+            XCTFail("expected toolGroup row")
+        }
     }
 }

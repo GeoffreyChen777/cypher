@@ -110,8 +110,8 @@ cp "$SPEC"/claude-driver/*.ts "$SPEC/claude-driver/main.mjs" "$SPEC/claude-drive
 mkdir -p "$STAGE/agy-driver" "$STAGE/agy-plugin/scripts"
 cp "$SPEC"/agy-driver/*.ts "$SPEC/agy-driver/main.mjs" "$SPEC/agy-driver/hook-bridge.mjs" "$SPEC/agy-driver/hook-watchdog.mjs" \
   "$SPEC/agy-driver/mcp-bridge.mjs" "$SPEC/agy-driver/package.json" "$STAGE/agy-driver/"
-cp "$SPEC/agy-plugin/plugin.json" "$SPEC/agy-plugin/hooks.json" "$STAGE/agy-plugin/"
-cp "$SPEC/agy-plugin/scripts/gate.sh" "$STAGE/agy-plugin/scripts/"
+cp "$SPEC/agy-plugin/plugin.json" "$SPEC/agy-plugin/hooks.json" "$SPEC/agy-plugin/mcp_config.json" "$STAGE/agy-plugin/"
+cp "$SPEC/agy-plugin/scripts/gate.sh" "$SPEC/agy-plugin/scripts/mcp.sh" "$STAGE/agy-plugin/scripts/"
 # Desktops up to 0.4.10 write a chat's live permission level only when the
 # Runtime has `extensions/cypher-permissions/level.ts` (harness spawn.rs
 # `follows_live_levels`), the library's old place. Keep that file, as a
@@ -288,7 +288,7 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" CYPHER_STAGED_SCRATCH="$OUT_DIR" \
 "$STAGE/bin/node" --test "$SPEC/tools/goal.test.mjs"
 # ask_user (docs/design/commands.md §4): pi-ask-user 0.17.2's own run on a Cypher-hosted Pi
 # (fixtures/pi-ask-user-0.17.2.json) on the Pi adapter and the Claude driver.
-"$STAGE/bin/node" --test "$SPEC/tools/ask-user.test.mjs"
+"$STAGE/bin/node" --test "$SPEC/tools/ask-user.test.mjs" "$SPEC/tools/wait.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/extensions/cypher-subagents.staged.test.mjs"
 # Feeds the patched Responses stream.
