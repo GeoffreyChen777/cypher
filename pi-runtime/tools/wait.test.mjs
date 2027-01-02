@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -275,18 +276,28 @@ test("command mode times out cleanly when condition is never met", async () => {
 test("command mode respects AbortSignal immediately and kills running subprocess without leftovers", async () => {
   const { chat } = stubChat();
   const ac = new AbortController();
-  const tool = waitTool({ minIntervalS: 0.05, minTimeoutS: 1 });
-  const started = Date.now();
-  const pending = tool.handler(
-    { label: "long check", command: "sleep 30", interval: 2, timeout: 60 },
-    { toolUseId: "ab1", chat, signal: ac.signal },
-  );
-  setTimeout(() => ac.abort(), 150);
-  const res = await pending;
-  const elapsed = Date.now() - started;
-  assert.equal(res.isError, true);
-  assert.match(res.content[0].text, /Wait aborted: long check/);
-  assert.ok(elapsed < 3000, `abort should resolve promptly (took ${elapsed}ms)`);
+  const readyServer = createServer((socket) => {
+    socket.destroy();
+    if (!ac.signal.aborted) ac.abort();
+  });
+  await new Promise((resolvePromise) => readyServer.listen(0, "127.0.0.1", resolvePromise));
+  const port = readyServer.address().port;
+  try {
+    const childCode = `const net = require('net'); const hold = net.createServer().listen(0, '127.0.0.1', () => { const c = net.connect(${port}, '127.0.0.1', () => c.end()); }); process.on('SIGTERM', () => { hold.close(); process.exit(0); });`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(childCode)}`;
+    const tool = waitTool({ minIntervalS: 0.05, minTimeoutS: 1 });
+    const started = Date.now();
+    const res = await tool.handler(
+      { label: "long check", command, interval: 2, timeout: 60 },
+      { toolUseId: "ab1", chat, signal: ac.signal },
+    );
+    const elapsed = Date.now() - started;
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, /Wait aborted: long check/);
+    assert.ok(elapsed < 5000, `abort should resolve promptly (took ${elapsed}ms)`);
+  } finally {
+    await new Promise((resolvePromise) => readyServer.close(() => resolvePromise()));
+  }
 });
 
 test("command mode denies immediately when permission check refuses", async () => {
@@ -311,27 +322,48 @@ test("command mode denies immediately when permission check refuses", async () =
 test("pid mode waits for real child exit and reads authorized log_path tail", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cypher-wait-test-"));
   const logFile = join(dir, "job.log");
+  let child;
   try {
     writeFileSync(logFile, "starting...\nstep 1\n");
-    const child = spawn(process.execPath, ["-e", `setTimeout(() => { require('fs').appendFileSync(${JSON.stringify(logFile)}, 'finished ok\\n'); }, 150);`], {
-      stdio: "ignore",
-    });
+    child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `process.stdin.on('end', () => { require('fs').appendFileSync(${JSON.stringify(logFile)}, 'finished ok\\n'); process.exit(0); }); process.stdin.resume();`,
+      ],
+      { stdio: ["pipe", "ignore", "ignore"] },
+    );
     assert.ok(child.pid && isProcessAlive(child.pid));
 
     const { chat, calls } = stubChat({ cwd: dir, enforcing: true, authorizeOk: true });
     const progressUpdates = [];
-    const tool = waitTool({ minIntervalS: 0.05, minTimeoutS: 1 });
+    let released = false;
+    const tool = waitTool({ minIntervalS: 0.02, minTimeoutS: 1 });
     const res = await tool.handler(
-      { label: "bg job", pid: child.pid, log_path: logFile, interval: 0.05, timeout: 10 },
-      { toolUseId: "pid1", chat, progress: (u) => progressUpdates.push(u.content[0].text) },
+      { label: "bg job", pid: child.pid, log_path: logFile, interval: 0.02, timeout: 10 },
+      {
+        toolUseId: "pid1",
+        chat,
+        progress: (u) => {
+          progressUpdates.push(u.content[0].text);
+          if (!released) {
+            released = true;
+            child.stdin.end();
+          }
+        },
+      },
     );
     assert.equal(res.isError, undefined);
     assert.equal(calls.authorize, 1, "log_path read permission checked once");
+    assert.ok(progressUpdates.length >= 1, "emits live progress while child is alive");
     assert.equal(res.structuredContent.status, "exited");
     assert.equal(res.structuredContent.pid, child.pid);
     assert.match(res.content[0].text, /Wait exited: bg job/);
     assert.match(res.content[0].text, /finished ok/);
   } finally {
+    try {
+      child?.kill();
+    } catch {}
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -399,11 +431,10 @@ test("duration mode counts down with live progress and supports abort", async ()
     sleep: async (_ms, signal) =>
       new Promise((resolvePromise) => {
         signal?.addEventListener("abort", () => resolvePromise(false), { once: true });
+        queueMicrotask(() => ac.abort());
       }),
   });
-  const pending = abortTool.handler({ label: "abort delay", duration: 60 }, { toolUseId: "dur2", chat, signal: ac.signal });
-  setTimeout(() => ac.abort(), 10);
-  const aborted = await pending;
+  const aborted = await abortTool.handler({ label: "abort delay", duration: 60 }, { toolUseId: "dur2", chat, signal: ac.signal });
   assert.equal(aborted.isError, true);
   assert.match(aborted.content[0].text, /Wait aborted: abort delay/);
 });
